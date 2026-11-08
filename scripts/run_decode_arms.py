@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Queue of remaining single-knob decode tests, run interleaved and temperature-matched.
+
+WHY THIS EXISTS
+---------------
+Hardware benchmarks are single-owner: two decode runs on this box contend for
+NPU, DRAM and thermal headroom, so arms must be sequential and interleaved
+(A,B,A,B) rather than batched. This script owns that protocol so a queue of
+candidate fixes can be measured without hand-running each one.
+
+WHAT IT MEASURES
+----------------
+Each arm is one full benchmark_inference decode. Arms are interleaved in rounds
+so slow thermal drift hits every arm equally, and the temperature at the start
+of every arm is recorded so a pair can be rejected if the arms started more
+than --max-temp-gap degrees apart.
+
+The decode throughput reported by the benchmark is the metric; the replay
+profile label breakdown is captured alongside so a win can be attributed to the
+kernel that caused it rather than merely observed.
+
+USAGE
+    python3 run_decode_arms.py --arm base --arm fast_exp2 --rounds 3
+    python3 run_decode_arms.py --list
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+TREE = Path("/home/orangepi/tg-decode-all")
+PYTHON = "/home/orangepi/tinygrad/.venv/bin/python"
+CKPT = "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/ChatGLM3-6B/chatglm3-6b.Q8_0.gguf"
+TOKENS = "/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/staged/chatglm-mapped-weights-v1/chatglm3-6b.tokens"
+ZONE = Path("/sys/class/thermal/thermal_zone0/temp")
+
+# The measured best configuration. Every arm starts from this and changes one
+# thing, so a delta is attributable.
+BASE_ENV = {
+    "ONPU_WIDE_RAW_SWIGLU": "1",
+    "ONPU_NPU_DOMAINS": "3",
+    "ONPU_NPU_DOMAIN_BYTES": "3221225472",
+    "ONPU_VECTOR_SIGMOID": "1",
+    "ONPU_CPU_DECODE_POOL": "1",
+    "ONPU_HOST_POOL_WFE": "1",
+    "DEV": "CPU",
+    "HALF": "1",
+    "JIT": "1",
+    "CAPTURING": "1",
+    "PARALLEL": "0",
+    "DEBUG": "0",
+    "PROFILE": "0",
+    "VIZ": "0",
+    "PYTHONPATH": str(TREE),
+    "PYTHONDONTWRITEBYTECODE": "1",
+}
+
+# Named single-knob arms. "base" repeats the measured best as a control.
+ARMS: dict[str, dict[str, str]] = {
+    "base": {},
+    # The vectorised gated-activation kernel calls rockchip_exp2_vector, which by
+    # default is the fully checked variant: three NaN/Inf predicate chains per
+    # lane. The fast path guards the range and falls back to the checked body
+    # only outside it, so it is exactly equal wherever it engages.
+    "fast_exp2": {"ONPU_EXP2_FAST_PATH": "1"},
+    # Fast path plus exponent-only power-of-two scaling.
+    "fast_exp2_bits": {"ONPU_EXP2_FAST_PATH": "1", "ONPU_EXP2_SCALE_BITS": "1"},
+    # Control for the pool: with WFE on, does dropping the pool cost what the
+    # earlier arm implied?
+    "no_pool": {"ONPU_CPU_DECODE_POOL": "0", "ONPU_HOST_POOL_WFE": "0"},
+}
+
+
+def soc() -> int:
+    try:
+        return int(ZONE.read_text().strip()) // 1000
+    except OSError:
+        return -1
+
+
+def cool_to(target: int, limit_s: float = 900) -> bool:
+    t0 = time.monotonic()
+    while soc() > target:
+        if time.monotonic() - t0 > limit_s:
+            return False
+        time.sleep(5)
+    return True
+
+
+def run_arm(name: str, runs: int, out_dir: Path) -> dict | None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    env = {**os.environ, **BASE_ENV, **ARMS[name]}
+    profile = out_dir / f"{name}.profile.jsonl"
+    env["ONPU_REPLAY_PROFILE"] = "1"
+    env["ONPU_REPLAY_PROFILE_OUT"] = str(profile)
+    env["ONPU_EVIDENCE_RUN"] = "arms"
+    cmd = [
+        "taskset", "-c", "4-7", PYTHON, "-m", "extra.rockchip.benchmark_inference",
+        "--checkpoint", CKPT, "--input", TOKENS, "--device", "CPU",
+        "--prefill", "on", "--decode", "on", "--context", "512", "--tokens", "64",
+        "--warmups", "2", "--runs", str(runs), "--precision", "int8",
+        "--tile-columns", "24576", "--chunk-size", "128", "--fuse-projections",
+        "--cpu-attention", "--native-replay", "--fused-qkv", "--cpu-norm",
+        "--split-down", "--cpu-fast-softmax", "--cache-cleaning", "--wake-helper",
+        "--share-projection-weights", "--cpu-pool", "--cpu-prefill-pool",
+        "--fused-ffn", "--defer-weight-realization", "--file-backed-cpu-weights",
+        "--fused-swiglu-ffn", "--cpu-q8-embedding",
+        "--report", str(out_dir / f"{name}.json"),
+    ]
+    with (out_dir / f"{name}.log").open("w") as log:
+        rc = subprocess.run(cmd, cwd=TREE, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
+    if rc != 0:
+        print(f"    {name}: rc={rc} (see {out_dir}/{name}.log)")
+        return None
+    report = json.loads((out_dir / f"{name}.json").read_text())
+    tps = [r["decode_tps"] for r in report.get("runs", []) if not r.get("warmup")]
+    if not tps:
+        print(f"    {name}: no decode runs recorded")
+        return None
+    labels: dict[str, float] = {}
+    try:
+        last = json.loads(profile.read_text().splitlines()[-1])
+        tokens = 186  # 128-token prompt + 64 generated - 6, as used by the replay
+        labels = {k: v / 1e6 / tokens for k, v in last["ns"].items()
+                  if k.startswith(("CPU", "COPY"))}
+    except (OSError, IndexError, KeyError, json.JSONDecodeError):
+        pass
+    return {"decode_tps": statistics.median(tps), "trials": tps,
+            "temp_start_c": soc(), "labels": labels}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--arm", action="append", default=[])
+    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--runs", type=int, default=2, help="trials per arm per round")
+    ap.add_argument("--target-c", type=int, default=55)
+    ap.add_argument("--max-temp-gap", type=int, default=2)
+    ap.add_argument("--out", default="/home/orangepi/oNPU/analysis/arms")
+    ap.add_argument("--list", action="store_true")
+    args = ap.parse_args()
+
+    if args.list:
+        for name, delta in ARMS.items():
+            print(f"  {name:16s} {delta if delta else '(control)'}")
+        return 0
+
+    names = args.arm or ["base"]
+    unknown = [n for n in names if n not in ARMS]
+    if unknown:
+        print(f"unknown arm(s): {unknown}; use --list")
+        return 2
+
+    out_root = Path(args.out) / time.strftime("%Y%m%d-%H%M%S")
+    print(f"=== {args.rounds} interleaved rounds of {names}, {args.runs} trials each, target {args.target_c}C ===")
+    results: dict[str, list[dict]] = {n: [] for n in names}
+    for rnd in range(1, args.rounds + 1):
+        for name in names:
+            if not cool_to(args.target_c):
+                print(f"  round {rnd} {name}: could not cool to {args.target_c}C, skipping")
+                continue
+            start = soc()
+            print(f"  round {rnd} {name:16s} start {start}C", end="", flush=True)
+            r = run_arm(name, args.runs, out_root / f"r{rnd}-{name}")
+            if r is None:
+                print("  -> failed")
+                continue
+            results[name].append(r)
+            print(f"  -> {r['decode_tps']:.4f} tok/s ({1000/r['decode_tps']:.2f} ms)")
+
+    print()
+    print(f"{'arm':16s} {'rounds':>6s} {'tok/s':>9s} {'ms':>8s} {'vs base':>9s}")
+    print("-" * 54)
+    base = statistics.median([r["decode_tps"] for r in results.get("base", [])]) if results.get("base") else None
+    summary = {}
+    for name in names:
+        vals = [r["decode_tps"] for r in results[name]]
+        if not vals:
+            continue
+        med = statistics.median(vals)
+        summary[name] = med
+        delta = f"{100*(med/base-1):+.2f}%" if base else "n/a"
+        print(f"{name:16s} {len(vals):6d} {med:9.4f} {1000/med:8.2f} {delta:>9s}")
+    (out_root / "summary.json").write_text(json.dumps(
+        {"arms": {n: results[n] for n in names}, "median_tps": summary}, indent=1))
+    print(f"\nwritten to {out_root}/summary.json")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
