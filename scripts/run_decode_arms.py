@@ -49,6 +49,7 @@ BASE_ENV = {
     "ONPU_VECTOR_SIGMOID": "1",
     "ONPU_CPU_DECODE_POOL": "1",
     "ONPU_HOST_POOL_WFE": "1",
+    "ONPU_EXP2_FAST_PATH": "1",
     "DEV": "CPU",
     "HALF": "1",
     "JIT": "1",
@@ -64,15 +65,12 @@ BASE_ENV = {
 # Named single-knob arms. "base" repeats the measured best as a control.
 ARMS: dict[str, dict[str, str]] = {
     "base": {},
-    # The vectorised gated-activation kernel calls rockchip_exp2_vector, which by
-    # default is the fully checked variant: three NaN/Inf predicate chains per
-    # lane. The fast path guards the range and falls back to the checked body
-    # only outside it, so it is exactly equal wherever it engages.
-    "fast_exp2": {"ONPU_EXP2_FAST_PATH": "1"},
-    # Fast path plus exponent-only power-of-two scaling.
-    "fast_exp2_bits": {"ONPU_EXP2_FAST_PATH": "1", "ONPU_EXP2_SCALE_BITS": "1"},
-    # Control for the pool: with WFE on, does dropping the pool cost what the
-    # earlier arm implied?
+    # Control for the sixth win: the old per-KV-group pool split, which leaves
+    # 2 of 4 workers idle when kv_heads < workers.
+    "kvgroup_split": {"ONPU_CPU_HEAD_SLICE": "0"},
+    # Control for the fifth win.
+    "no_fast_exp2": {"ONPU_EXP2_FAST_PATH": "0"},
+    # Control for the pool entirely.
     "no_pool": {"ONPU_CPU_DECODE_POOL": "0", "ONPU_HOST_POOL_WFE": "0"},
 }
 

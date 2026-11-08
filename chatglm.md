@@ -703,6 +703,194 @@ All trials within a pair share the same thermal starting point and the same cloc
 
 `generated_ids` are recorded per trial, and they are **identical across all 21 trials of soak-v4 and all three pairs** — `[6181, 290, 267, 1603, 5611, 2116]` — with all four wins active simultaneously. This is a stronger proof than the per-kernel `max|diff| = 0.000e+00` checks: it shows the full 64-token generation is unchanged by the attention pool, WFE, group=16, Q8 embedding and vectorised gated activation together.
 
+## MEASURED per-submission data replaces the submission-granularity model (2026-11-08)
+
+The 226-submit x 0.0937 ms attribution was a **model**. It has now been replaced by direct per-kernel measurement from the in-C replay profiler, which timestamps every call (`stats[i+2]`) inside the native replay and labels it with the kernel's `m/n/k`. This is the only instrumentation that can see decode submissions at all: `NativeReplay` executes the whole graph from one C function, so a Python-level `RockchipMatmul.__call__` wrapper — the first approach tried — structurally cannot capture them.
+
+### Per-GEMM measurement (decode, per token, 186-token run)
+
+| kernel (m_n_k) | m | MB/call | calls/token | ms/token | GB/s | % of ceiling |
+|---|---:|---:|---:|---:|---:|---:|
+| `int8_1_24576_4096` | 1 | 100.7 | 24 | 76.383 | **31.63** | 94% |
+| `int8_1_4096_4096` | 1 | 16.8 | **112** | 62.110 | **30.25** | 90% |
+| `int8_1_24576_4096` (domain 1) | 1 | 100.7 | 6 | 18.881 | 31.99 | 95% |
+| `int8_1_4608_4096` | 1 | 18.9 | 25 | 15.972 | 29.54 | 87% |
+| `int8_1_2816_4096` | 1 | 11.5 | 24 | 10.886 | **25.43** | **75%** |
+| `int8_1_4096_1536` | 1 | 6.3 | 28 | 6.044 | 29.15 | 86% |
+| `int8_1_15872_4096` | 1 | 65.0 | 1 | 2.060 | 31.56 | 93% |
+| `int8_1_4608_4096` (domain 1) | 1 | 18.9 | 3 | 1.822 | 31.07 | 92% |
+| `int8_1_2816_4096` (domain 1) | 1 | 11.5 | 4 | 1.785 | 25.85 | 76% |
+| **TOTAL** | | **5991.6** | **227** | **195.943** | **30.58** | **90.5%** |
+
+**The 5.98 GB/token figure is confirmed at 5991.6 MB.** Total NPU time 195.943 ms at 30.58 GB/s.
+
+### The model holds but slightly over-explains
+
+```
+floor 176.98 + 227 submits x 0.0937 ms = 198.25 ms modelled
+measured NPU phase                     = 195.94 ms
+error                                  =   2.31 ms (1.2%)
+```
+
+So fixed per-submission cost is the right *order* of explanation, but the model over-predicts by 2.3 ms and cannot be used to claim a precise saving.
+
+### What the measurement changes about the plan
+
+The model implied "halve submissions -> parity". The measured per-kernel rates say that is **not where the loss is**:
+
+- The **largest** submission (100.7 MB, 24 calls) already runs at **31.6 GB/s = 94% of ceiling**, and the 6-call domain-1 variant at 32.0. **Merging cannot improve these — they are effectively at the roofline.**
+- The **112 calls of `n=4096` at 16.8 MB each** are at 30.25 GB/s (90%). This is the largest call count and the largest aggregate time (62.1 ms), so it is the only volume worth attacking.
+- The **worst rate is the smallest kernel** (`n=2816`, 11.5 MB) at **25.4 GB/s = 75%** — consistent with a fixed cost dominating small transfers, exactly as the model predicted, but it only costs 10.9 ms/token in total. Fixing it perfectly would save ~2.7 ms.
+
+**Revised estimate: perfect merging of the `n=4096` group (112 calls at 90% -> 94%) saves ~2.6 ms; perfect fixing of `n=2816` saves ~2.7 ms.** Together that is ~5.3 ms against a 7.83 ms gap — close to parity but still short, and it requires merging 112 submissions with dependency and CBUF/depth constraints that previously killed wide-K `down`.
+
+The earlier 3x8192-threaded result (+5.8% cost) is now explained precisely: three narrower tasks pay the fixed term three times, and the measured fixed term is real.
+
+## The 19.3 ms NPU-phase gap is submission granularity, and the model fits to 1% (2026-11-08)
+
+With host work shown to be overlapped, the 19.32 ms by which oNPU's NPU phase exceeds the 176.98 ms DRAM floor became the only lever with enough mass. It is now attributed.
+
+### Measured inputs
+
+| quantity | value | source |
+|---|---|---|
+| submissions per token | **226.1** (57 885 / 256) | `decode_submits` in the 256-token run |
+| — per layer | **8.1** over 28 layers | derived |
+| per-submission cost model | **ms = 0.0937 + 0.031194 × MB** | prior rate fit on this board |
+| NPU phase | **196.30 ms** | profiled label |
+| physical floor | **176.98 ms** | 5.98 GB / 33.79 GB/s |
+
+### The model reproduces the measurement
+
+```
+floor 176.98  +  226.1 submits x 0.0937 ms  =  198.17 ms modelled
+measured NPU phase                          =  196.30 ms
+error                                       =    1.87 ms (1.0%)
+```
+
+The fixed per-submission term alone is **21.19 ms**, against a measured excess of 19.32 ms — it accounts for the whole gap and over-predicts slightly, so it is conservative.
+
+### Why small tasks cannot reach the ceiling
+
+Average task size is only **26.4 MB** (5.98 GB / 226.1), which the same fit puts at **28.8 GB/s = 85% of the 33.79 ceiling**. Task width dominates:
+
+| MB per task | achieved GB/s | % of ceiling | equivalent submits/token |
+|---:|---:|---:|---:|
+| 26.4 (today) | 28.8 | 85% | 226 |
+| 56 | 30.4 | 90% | 112 |
+| 112 | 31.2 | 92% | 56 |
+| 214 (one layer's whole stream) | 31.6 | 94% | 28 |
+
+### Projected effect of fewer, larger submissions
+
+Holding today's host phase (9.91 ms) constant:
+
+| scenario | subs/token | NPU ms | wall ms | vs RKLLM |
+|---|---:|---:|---:|---:|
+| today (measured) | 226 | 198.2 | 208.1 | −4.70% |
+| **halve submissions** | **112** | **187.5** | **197.4** | **+0.46%** |
+| quarter submissions | 56 | 182.2 | 192.1 | +3.20% |
+| one submit per layer | 28 | 179.6 | 189.5 | +4.63% |
+| one per layer + zero host | 28 | 179.6 | 179.6 | +10.41% |
+
+**Halving the submission count reaches parity on this model; quartering it wins by 3.2%.** That is a different order of return from host elimination, which tops out at +1.20% even with all 7.45 ms removed.
+
+### The prior attempt that constrains this
+
+An earlier session tried mirroring RKLLM's 3-thread dispatch with 3×8192-wide tasks and measured **+5.8% NPU throughput cost** — because three narrower tasks pay the fixed term three times. That result is consistent with this model and is the reason the lever must be **wider** tasks, not more threads. Whether the 226 submissions can be merged is the open question: 8.1 per layer against 28 layers implies roughly 7 non-GEMM submissions per layer alongside the weight-streaming GEMMs, and each merge must respect dependency order and the CBUF/depth limits that already forced wide-K `down` to be abandoned (k=13696 in one task was hardware-rejected with a job timeout).
+
+## CORRECTION: both engines overlap their host work — the serial-host story was wrong (2026-11-08)
+
+Earlier sections of this document say oNPU's host work "sits serially on the critical path". That is **refuted** by arithmetic against the physical floor, and the correction matters because it invalidates the plan built on it.
+
+Physical bound: 5.98 GB of INT8 weights stream per token against a 33.79 GB/s LPDDR ceiling, so **no engine on this board can finish a token faster than 176.98 ms**, whatever its tiling.
+
+| test | arithmetic | wall | verdict |
+|---|---|---:|---|
+| oNPU | floor 177.0 + cpu-time 288.9 = 465.9 ms | 206.13 | **host cannot be serial** |
+| RKLLM | floor 177.0 + cpu-time 121.3 = 298.3 ms | 198.29 | **host cannot be serial** |
+
+Total CPU-time per token exceeds the whole wall for *both* engines. Therefore **both overlap host work with NPU execution**; neither serialises it. The old claim held only for the narrow case of the pool win, and that win's gain must be explained another way (most likely bandwidth contention during spinning, which the WFE fix removed — that is a *contention* effect, not a serialisation one).
+
+### The fully populated comparison (64-token, 55 °C, per token)
+
+| | oNPU | RKLLM |
+|---|---:|---:|
+| decode wall | **206.13** (measured) | **198.29** (measured) |
+| NPU phase | **196.30** (measured label) | **176.98 – 198.29** (bounded, not separable) |
+| CPU kernels | **8.99** (measured label) | not separable |
+| COPY | **0.92** (measured label) | not separable |
+| wall − NPU phase | **9.83** | **0.00 – 21.31** |
+| NPU phase − physical floor | **19.32** | **0.00 – 21.31** |
+| cpu-s per token | **0.2889** (scheduler) | **0.1213** (scheduler) |
+| effective cores | **1.30** | **0.60** |
+
+RKLLM is a closed library: it emits no per-phase labels, so its NPU/host split is **not observable from outside**. Writing a single number there would be invention. What *is* provable is the interval, from the physical floor (177.0) to its whole wall (198.29).
+
+### Where the mass actually is
+
+| quantity | ms |
+|---|---:|
+| engine-to-engine gap | **7.84** |
+| oNPU's NPU phase above the floor | **19.32** |
+| RKLLM's wall above the floor | **21.31** |
+
+**oNPU's own NPU phase is 19.3 ms above the physical floor — 2.5× the engine-to-engine gap.** The deficit is not primarily "host overhead"; it is that oNPU's *NPU phase itself* is further from the DRAM roofline, while its host work is largely absorbed by overlap.
+
+This also explains the sixth change's null result: if host work is overlapped, removing 1.85 ms of it need not move the wall, which is exactly what was measured. It equally explains why the host-elimination route tops out at +1.20% even in theory (post-slice: 195.94 ms = 5.1035 tok/s).
+
+**Revised path: the lever is NPU-phase efficiency (19.3 ms of headroom), not host elimination (which is largely already hidden).**
+
+## SIXTH CHANGE: 4-way attention head split — implemented, bit-exact, but not an end-to-end win (2026-11-08)
+
+The previous attempt at this failed to compile (it emitted `(lo,hi).first`, which is not valid C) and was reverted. Reimplemented as a **separate** emitter, `_decode_head_slice`, which takes real integer locals `lo`/`hi` so the generated C is valid:
+
+```c
+for(int base=lo;base<hi;base+=8) {
+      const int kv=base/16;
+```
+
+Correctness preconditions encoded in the function: `per` must divide the KV group, so every `[lo, lo+per)` block lies inside one group and one key/value pointer serves it.
+
+**The default whole-group path is provably untouched** — `_decode_heads(32,2,128,512,True)` output is byte-identical to the committed baseline (verified by diffing against the main tree's emitter). The slice body also compiles clean standalone under the project's exact clang flags.
+
+Bit-exactness: pool-off vs pool-on compared at **ctx 16, 64, 128, 256, 512**, all `max|diff| = 0.000e+00`, all finite.
+
+### It removes the host work it targets
+
+| label | KV-group split | head-slice | delta |
+|---|---:|---:|---:|
+| `rockchip_cpu_attention` | 3.797 | **1.969** | **−1.829** |
+| `rockchip_quantize` | 1.646 | 1.634 | −0.012 |
+| `gated_activation_vector` | 1.480 | 1.480 | 0.000 |
+| `E_1024_4` | 1.501 | 1.475 | −0.025 |
+| `dequantize` | 0.945 | 0.952 | +0.007 |
+| **CPU+COPY** | **11.982** | **10.132** | **−1.850** |
+
+Nothing else rises — the compensating-slowdown hypothesis is **refuted**. Stand-alone measurement agreed (3.025 → 1.350 = −1.675).
+
+### But it does not show up in decode
+
+Interleaved, temperature-matched, unprofiled, 2 rounds x 2 trials at 56 °C:
+
+| round | head-slice | KV-group | delta |
+|---|---:|---:|---:|
+| 1 | 4.8172 | 4.8136 | **+0.08%** |
+| 2 | 4.8449 | 4.6927 | **+3.24%** |
+| median | 4.8311 | 4.7531 | +1.64% |
+
+**Both rounds favour the head slice and the arm ranges are disjoint, but the two rounds disagree by 40x** (+0.08% vs +3.24%). Round 2's KV-group arm at 4.6927 is 2.5% below its own round-1 value of 4.8136, which is a thermal excursion rather than a split effect. So the true effect is somewhere in **0.08% — 3.24%**, and n=2 rounds cannot resolve it. A 55 °C paired soak is required before this is called a win; the median figure of +1.64% is not trustworthy on its own.
+
+**1.85 ms of host work was removed and the wall moved 0.16 ms.** That is the important negative result, and it means the earlier assumption "host work sits serially on the critical path, so removing it must show up" is **not unconditionally true**.
+
+This does not contradict the pool win, which removed 2.86 ms of attention and did show up (+1.17% across two soak pairs). So the relationship between host time and wall time is not simply additive. Candidate explanations, none yet decided:
+
+- The profiled arms runs are not comparable to unprofiled soaks at all — their NPU label reads 262 ms against 196 ms, so a 1.8 ms host delta is inside their noise. **The A/B as configured cannot settle it**, and its unprofiled numbers have unknown spread at n=2.
+- Removing host work from a *different* stage may free a core that the NPU driver's interrupt handling was waiting on, so the saving is absorbed rather than realised.
+- The critical path may be NPU submission latency rather than total host time.
+
+**Status: implemented, correct, bit-exact, host-work-reducing — but NOT claimed as a win.** A 55 °C paired soak is required before it can be called the sixth win, and no such soak has been run.
+
 ## CPU-time accounting, both engines measured the same way (2026-11-08)
 
 Measured with `/proc/<pid>/task/<tid>/stat` utime+stime over the whole process family (`scripts/measure_cpu_time.py`), so the scheduler's own accounting decides, not a timer in user space.

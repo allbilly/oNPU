@@ -107,13 +107,13 @@ def cool_to(target: int, timeout_s: int = 1800) -> bool:
     return False
 
 
-def run_onpu(out: Path, runs: int) -> dict | None:
+def run_onpu(out: Path, runs: int, tokens: int = 64) -> dict | None:
     out.mkdir(parents=True, exist_ok=True)
     cmd = [
         "taskset", "-c", "4-7", "/home/orangepi/tinygrad/.venv/bin/python",
         "-m", "extra.rockchip.benchmark_inference",
         "--checkpoint", str(CKPT), "--input", str(TOKENS), "--device", "CPU",
-        "--prefill", "on", "--decode", "on", "--context", "512", "--tokens", "64",
+        "--prefill", "on", "--decode", "on", "--context", "512", "--tokens", str(tokens),
         "--warmups", "2", "--runs", str(runs), "--precision", "int8",
         "--tile-columns", "24576", "--chunk-size", "128", "--fuse-projections",
         "--cpu-attention", "--native-replay", "--fused-qkv", "--cpu-norm",
@@ -147,11 +147,11 @@ def run_onpu(out: Path, runs: int) -> dict | None:
     return {"trial_tps": [x["decode_tps"] for x in trials], "raw": d}
 
 
-def run_rkllm(out: Path, runs: int) -> dict | None:
+def run_rkllm(out: Path, runs: int, tokens: int = 64) -> dict | None:
     out.mkdir(parents=True, exist_ok=True)
     cmd = ["/home/orangepi/tinygrad/.venv/bin/python", str(ROOT / "run_rkllm_bench.py"),
            "--model", str(RKMODEL), "--tokens", str(TOKENS),
-           "--new-tokens", "64", "--warmups", "2", "--runs", str(runs),
+           "--new-tokens", str(tokens), "--warmups", "2", "--runs", str(runs),
            "--runner", "greedy", "--report", str(out / "rkllm-greedy.json")]
     env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
     with (out / "run.log").open("w") as log:
@@ -169,6 +169,8 @@ def main() -> int:
     ap.add_argument("--target-c", type=int, default=55,
                     help="cool to this temperature before every measurement")
     ap.add_argument("--runs", type=int, default=5, help="measured trials per measurement")
+    ap.add_argument("--tokens", type=int, default=64,
+                    help="output tokens per request; 64 is oNPU's best case, 256 is realistic")
     ap.add_argument("--pairs", type=int, default=3)
     ap.add_argument("--out", default=str(ROOT / "runs/soak-coldstart-20261108-v1"))
     args = ap.parse_args()
@@ -212,7 +214,7 @@ def main() -> int:
                 continue
             t_before = temp_c()
             say(f"  {engine} start ({t_before}C)")
-            r = fn(out_root / f"p{i}-{engine}", args.runs)
+            r = fn(out_root / f"p{i}-{engine}", args.runs, args.tokens)
             if r:
                 r["temp_before_c"] = t_before
                 r["temp_after_c"] = temp_c()
