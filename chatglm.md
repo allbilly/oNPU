@@ -1151,6 +1151,33 @@ Verified empirically with `ONPU_NORM_QUANT=1` at decode: **call counts unchanged
 
 **So the generalisation alone does nothing.** Making it work at decode needs `try_quantize` to run under the decode pool's scope, which is a real change to pool ownership rather than a gate edit. That is the next concrete step, and its ceiling is the two ≥5 us calls plus their paired quantises: at 64–90% pass-through, roughly **1.0–1.4 ms** of the 7.45 ms host total.
 
+## The general mechanism: label savings pass to the wall only if they are ON the critical path (2026-11-09)
+
+Every disappointing result this session now has one explanation, and it is not "host work is absorbed" (that was wrong) nor "the model over-predicts" (true but vague).
+
+| change | label saving | wall saving | **passed** |
+|---|---:|---:|---:|
+| pool + WFE | 2.712 ms | 2.450 ms | **90%** |
+| attention head slice | 2.461 ms | 1.580 ms | **64%** |
+| grouped_down GEMM | 1.100 ms | ~0.100 ms | **~10%** |
+
+The distinguishing property is whether the work sits **between two dependent NPU submissions**:
+
+- **Attention and the pre-submit kernels do.** Attention runs after the attention GEMM and before the output projection — a serial link in the chain. Quantize, `E_1024_4` (RoPE) and dequantize each sit immediately adjacent to an NPU submit. Removing their time shortens the serial chain, and 64–90% of it reaches the wall.
+- **The three `ffn_down` parts do not.** They share one input activation and have slack against each other. Merging them into one grouped chain measured **30.98–31.09 GB/s against 30.25** for the separate calls, saving 1.1 ms of label time per token — but only ~0.1 ms of wall, because the merge removed *slack*, not *latency*, and added a `grouped_dequantize` step (6972 calls at 4.7 µs).
+
+### The test to apply before building anything
+
+> Not "how much time does this kernel use" but **"is it between two dependent NPU submits?"**
+
+If yes, expect 64–90% pass-through. If no, expect ~10% and the change is not worth building. This would have correctly predicted the failure of `grouped_down`, `tile8192`, and the submission-merge model, all of which removed time from work that had slack.
+
+### Consequence for the path
+
+By that test, the remaining host labels **are** on the path, so host work is a legitimate target — but the total is only 7.45 ms and no single item exceeds 1.4 ms. Meanwhile the NPU phase is 96% of the token and itself off the roofline by 8.53 ms of recoverable rate (route B).
+
+**Route B remains the one with real mass: 2.60 ms from widening the 112 `4096_4096` calls, already measured at 31.57 GB/s versus 30.25.** But note the grouped chain reached 30.98–31.09 GB/s for the *same* three down parts, so part of that 2.60 ms overlaps what grouping already delivered — the honest incremental expectation is ~1.5 ms, not 2.60.
+
 ## The parity budget, stated as a target rather than a decomposition (2026-11-09)
 
 oNPU's NPU phase alone (**195.94 ms**) is already **below RKLLM's entire token** (198.27 ms). That makes the budget trivially clear:
