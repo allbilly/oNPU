@@ -776,6 +776,24 @@ That explains its rate:
 
 **The tail runs 19% slower than the main tile despite doing identical work per byte.** It is the single worst offender against the fitted model (+1.30 ms/token of excess over `0.05455 + 0.0308734×MB`), and matching it to the main tile's rate would save **≈2.7 ms/token** — more than the grouped-down merge achieved, and it is the second-largest label after the two big ones.
 
+### ATTEMPTED FALSIFICATION: the isolated-shape probe was invalid (2026-11-09)
+
+The falsification test specified above was built and run, and it **failed to measure anything**, so it is recorded as a negative result rather than evidence:
+
+```
+n=2816   11.5 MB  median 2.4147 ms   4.78 GB/s  (14.1%)
+n=4096   16.8 MB  median 2.3183 ms   7.24 GB/s  (21.4%)
+n=4608   18.9 MB  median 2.3740 ms   7.95 GB/s  (23.5%)
+n=8192   33.6 MB  median 2.3756 ms  14.12 GB/s  (41.8%)
+n=24576 100.7 MB  median 2.3673 ms  42.52 GB/s (125.8%)
+```
+
+**Every shape takes ~2.37 ms regardless of volume, and `n=24576` reports 125.8% of the 33.79 GB/s ceiling — physically impossible.** The probe therefore measured a fixed per-call cost, not a weight stream: `(x @ w.T).realize()` on plain tensors does not dispatch through the qualified INT8 path (`int8_body` requires `m<=64`, `supported_depth(k)` with k in `NATURAL_DEPTHS` or 512..4096, `n<=8192` at `m==1`, **and the packed weight layout**). A generic `Tensor @` lowered to something else entirely.
+
+The implausible rate is the tell: any isolated GEMM faster than the DRAM roofline means it never streamed the weights. The script has been removed rather than kept as a misleading tool.
+
+**Consequence: the shape-versus-scheduling question is still open.** Answering it needs a probe that drives `raw_int8_matmul` with a real packed queue, which is substantially more plumbing than a `Tensor @`. The in-model per-kernel numbers cannot separate the two explanations because the 2816 tile never runs outside its layer.
+
 ### Why this is a real target and not just a tail artefact
 
 A 2816-wide tile is narrower than the 4096-wide kernels above it yet faster than none of them: `4096_4096` (16.8 MB) runs 30.25, `4608_4096` (18.9 MB) runs 29.70, `4096_1536` (6.3 MB) runs 29.15 — all better than 25.49 at 11.5 MB. So its slowness is not explained by size alone; it is specific to this shape. Candidate causes worth testing, none yet measured:
