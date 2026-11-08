@@ -134,7 +134,7 @@ def run_onpu(out: Path, runs: int) -> dict | None:
            # Fourth win: decode attention onto the parked pool. WFE is mandatory --
            # spinning idle workers steal bandwidth from the main thread's
            # bandwidth-bound kernels and cost more than the 2x head split saves.
-           "ONPU_CPU_DECODE_POOL": "1", "ONPU_HOST_POOL_WFE": "1",
+           "ONPU_CPU_DECODE_POOL": "1", "ONPU_HOST_POOL_WFE": "1", "ONPU_EXP2_FAST_PATH": "1",
            "CAPTURING": "1", "PARALLEL": "0", "DEBUG": "0", "PROFILE": "0",
            "VIZ": "0", "PYTHONPATH": str(TREE), "PYTHONDONTWRITEBYTECODE": "1"}
     with (out / "backend.log").open("w") as log:

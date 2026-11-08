@@ -728,6 +728,41 @@ The NPU phase is **196.30 ms for 5.98 GB = 30.5 GB/s, 90.2% of the 33.79 GB/s LP
 
 The deficit is therefore **the host phase, essentially in its entirety**: 9.91 ms of CPU+COPY against an 8.53 ms gap, with only 0.27 ms of dispatch outside it. Removing ~86% of CPU+COPY reaches parity; removing all of it wins by 1.4 ms. NPU headroom (~17 ms against the 33.79 GB/s wall) is a second, independent route, but no tiling change has ever beaten that wall, so the host path is the one to pursue.
 
+### FIFTH WIN: fast exp2 on the gated activation, +0.47% (2026-11-08)
+
+`ONPU_EXP2_FAST_PATH=1` in the measured-best configuration, 2 interleaved temperature-matched rounds at 56 °C, 2 trials per arm per round:
+
+| round | base | fast_exp2 |
+|---|---:|---:|
+| 1 | 4.7762 | **4.8033** |
+| 2 | 4.7858 | **4.8037** |
+| median (4 trials each) | 4.7810 | **4.8035** |
+
+**+0.47%**, and the sign is consistent in both rounds with non-overlapping arm values in each.
+
+Attribution from the replay profiles is unambiguous — one kernel moved, everything else is noise:
+
+| label | base | fast_exp2 | delta |
+|---|---:|---:|---:|
+| **`rockchip_gated_activation_vector`** | **2.469** | **1.481** | **−0.988** |
+| `rockchip_cpu_attention` | 3.945 | 3.911 | −0.034 |
+| `rockchip_quantize` | 1.636 | 1.635 | −0.001 |
+| `E_1024_4` | 1.509 | 1.513 | +0.003 |
+| `rockchip_dequantize` | 0.935 | 0.955 | +0.019 |
+| `E_32_32_2_2` | 0.667 | 0.668 | +0.001 |
+| `E_3424_4` | 0.292 | 0.291 | −0.001 |
+| **CPU+COPY** | **13.194** | **12.123** | **−1.071** |
+
+The targeted kernel dropped 40% and nothing else moved. Exactness was verified beforehand at both the normal and the fallback input range (`max abs diff 0.000e+00`, see the section above), so this is a like-for-like swap, not a precision trade.
+
+### Next lead after exp2: quantize costs 12x its arithmetic floor
+
+`rockchip_quantize` is **1.223 ms/token over 227 calls = 5.4 us per call**, i.e. ~8 calls per layer. It is already vectorised (`rockchip_quantize_vector`, `char4` stores), so this is not the scalar-per-lane defect that the four wins exploited.
+
+A decode quantize row is k=4096 floats → 4096 int8, i.e. 1024 float4 loads and 1024 char4 stores. At the A76's 2 float4/cycle that is ~1024 cycles ≈ **0.45 us at 2.256 GHz**. Measured is 5.4 us — **roughly 12x the arithmetic floor**.
+
+That gap is per-call overhead, not math, which means the lever here is **reducing the number of quantize calls** (fusing callers) rather than making each faster. Halving the call count would be worth ~0.6 ms. This is a hypothesis from the timing arithmetic, not yet measured — the direct test is a microbenchmark of one call at the real shape, and it must run when no decode is in flight because it is timing-sensitive.
+
 ### Next candidate: the fast exp2 path is bit-exact and reaches the hot kernel (2026-11-08)
 
 The vectorised gated-activation kernel introduced this session calls `rockchip_exp2_vector`, and that helper has **two implementations selected by `ONPU_EXP2_FAST_PATH`, which defaults to 0**:

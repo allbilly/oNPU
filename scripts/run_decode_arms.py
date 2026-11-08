@@ -119,7 +119,9 @@ def run_arm(name: str, runs: int, out_dir: Path) -> dict | None:
         print(f"    {name}: rc={rc} (see {out_dir}/{name}.log)")
         return None
     report = json.loads((out_dir / f"{name}.json").read_text())
-    tps = [r["decode_tps"] for r in report.get("runs", []) if not r.get("warmup")]
+    # The report stores the trial list under "trials"; "runs" is only the count.
+    trials = report.get("trials") or []
+    tps = [t["decode_tps"] for t in trials if t.get("decode_tps") and not t.get("warmup")]
     if not tps:
         print(f"    {name}: no decode runs recorded")
         return None
