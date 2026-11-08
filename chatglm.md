@@ -703,17 +703,27 @@ All trials within a pair share the same thermal starting point and the same cloc
 
 `generated_ids` are recorded per trial, and they are **identical across all 21 trials of soak-v4 and all three pairs** — `[6181, 290, 267, 1603, 5611, 2116]` — with all four wins active simultaneously. This is a stronger proof than the per-kernel `max|diff| = 0.000e+00` checks: it shows the full 64-token generation is unchanged by the attention pool, WFE, group=16, Q8 embedding and vectorised gated activation together.
 
-## Soak-v5: 4.8609 tok/s, −3.61% vs RKLLM (2026-11-08)
+## Soak-v5 final: n=3, −3.80% (2026-11-08)
 
-First 55 °C cold-start pair with all five wins active (group=16, vectorised Q8 embedding, vectorised gated activation, attention pool + WFE, fast exp2):
+Three complete 55 °C cold-start pairs with all five wins active (group=16, vectorised Q8 embedding, vectorised gated activation, attention pool + WFE, fast exp2), five trials per arm:
 
-| arm | tok/s | ms |
-|---|---:|---:|
-| oNPU | **4.8609** | **205.72** |
-| RKLLM | 5.0430 | 198.29 |
-| gap | **−3.61%** | 7.43 ms |
+| pair | oNPU | RKLLM | ratio | gap |
+|---|---:|---:|---:|---:|
+| 1 | 4.8609 | 5.0430 | 0.9639 | −3.61% |
+| 2 | 4.8154 | 5.0540 | 0.9528 | −4.72% |
+| 3 | 4.8513 | 5.0400 | 0.9626 | −3.74% |
+| **median** | **4.8513** | **5.0430** | **0.9626** | **−3.80%** |
 
-Trial detail (trial 0 is the warmup; the NPU drops to 800 MHz from trial 5):
+```
+oNPU  4.8513 tok/s  206.13 ms
+RKLLM 5.0430 tok/s  198.29 ms
+gap   −3.80%  (7.83 ms)
+paired ratio median 0.9626, spread 0.9528..0.9639 (sd 0.0061)
+```
+
+The spread is the tightest of any soak this session (sd 0.0061 against 0.0096 and 0.0157), so the reference is now stable enough to detect sub-1% changes.
+
+Trial detail for pair 1 (trial 0 warmup; NPU drops to 800 MHz from trial 5):
 
 | trial | tok/s | NPU clock |
 |---|---:|---|
@@ -723,20 +733,20 @@ Trial detail (trial 0 is the warmup; the NPU drops to 800 MHz from trial 5):
 | 5 | 4.8360 | 1 GHz → **800 MHz** |
 | 6 | 4.8304 | 800 MHz → 800 MHz |
 
-The three 1 GHz trials give 4.8625 median, so clock bucketing moves the result by only 0.03% — the recorded median is not flattered. `generated_ids` again unchanged.
+The three 1 GHz trials give 4.8625, so clock bucketing moves pair 1 by only 0.03%. `generated_ids` unchanged.
 
 ### Session progression
 
-| configuration | tok/s | vs RKLLM |
-|---|---:|---:|
-| baseline | 4.5099 | −10.50% |
-| + group=16 fused GQA | 4.6195 | −8.33% |
-| + vectorised Q8 embedding | 4.7281 | −6.17% |
-| + vectorised gated activation | 4.7711 | −5.32% |
-| + attention pool with WFE | 4.8313 | −4.12% |
-| **+ fast exp2** | **4.8609** | **−3.61%** |
+| configuration | tok/s | ms | vs RKLLM |
+|---|---:|---:|---:|
+| baseline | 4.5099 | 221.73 | −10.57% |
+| + group=16 fused GQA | 4.6195 | 216.47 | −8.40% |
+| + vectorised Q8 embedding | 4.7281 | 211.50 | −6.24% |
+| + vectorised gated activation | 4.7711 | 209.60 | −5.39% |
+| + attention pool with WFE | 4.8313 | 206.98 | −4.20% |
+| **+ fast exp2** | **4.8513** | **206.13** | **−3.80%** |
 
-**+7.78% total. Gap 22.0 ms → 7.43 ms.**
+**+7.57% total. Gap 22.0 ms → 7.83 ms.** Five wins, all bit-exact, all from reading emitted code and removing redundant or serialised work.
 
 ## The remaining budget is the binding constraint (2026-11-08)
 
