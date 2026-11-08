@@ -184,7 +184,49 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-## The 2-part `ffn_down` port: RUNS end-to-end, is faster, and corrupts output (2026-11-09)
+## The proposed "group 8192+5504 with 4096 scales" step is self-contradictory (2026-11-09)
+
+The next step proposed was: *"Extend `ONPU_GROUPED_DECODE_DOWN` to cover the 8192+5504 split so per-4096-block activation scales are preserved while the submits merge in one grouped PC chain (exactness by construction)."*
+
+**Those two requirements cannot hold together**, and checking the grouped kernel's contract shows why:
+
+```
+weight.shape = (groups, n/32, k/32, 32, 32)
+constraints : 1<=groups<=128, n<=4096, supported_depth(k)
+```
+
+One grouped call carries **one `n` and one `k` for every group**; each group has its own scale. Therefore:
+
+| want | consequence |
+|---|---|
+| 2 parts of 8192 and 5504 | **2 scale blocks** — one per part |
+| scales retained per 4096 block | **4 groups** of k=4096, i.e. exactly what `grouped_down` already does |
+
+A part 8192 channels wide has **one** activation scale across those 8192 channels by definition. There is no arrangement that both halves the part count and preserves 4096-block scales. The instruction was internally inconsistent.
+
+### And the one exact variant is a large loss
+
+`grouped_down` already merges the three full k=4096 parts (measured in the profile: `rockchip_grouped_int8_3_1_4096_4096_3` present alongside a `4096_1536` tail). The only `ffn_down` submission left ungrouped is the **k=1408 tail (padded 1536)**, and it cannot join a k=4096 group unless its k is zero-padded to 4096:
+
+| | MB/layer | MB/token |
+|---|---:|---:|
+| tail now (k=1536 padded) | 6.3 | 176 |
+| tail padded to k=4096 | 16.8 | 471 |
+| **dead traffic added** | **+10.5** | **+294** |
+
+At 31 GB/s that dead traffic costs **+9.47 ms/token** on zeroed weight rows — against a merge gain of ~0.1 ms, as `grouped_down` already demonstrated. **Not viable.**
+
+### Verdict
+
+The `ffn_down` submission structure is already optimal for the constraints:
+
+1. three k=4096 parts → one grouped PC chain (done, ~0.1 ms of wall)
+2. the k=1408 tail stays separate — grouping it costs 9.47 ms in padding
+3. halves of 8192/5504 would be 2 scale blocks, which the previous turn measured to corrupt output at token 0
+
+**All three arrangements are now measured or bounded, and none is a win.** Tree verified clean: decode **4.8331 / 4.8506**, ids matching, 36 tests passed.
+
+## The 2-part `ffn_down` port: RUNS end-to-end, is faster, and corrupts output (2026-11-09)## The 2-part `ffn_down` port: RUNS end-to-end, is faster, and corrupts output (2026-11-09)
 
 The port is complete and measured. It works mechanically, it is slightly faster, and **it produces wrong tokens** — which is precisely the non-bit-exact divergence that needs sign-off, now quantified rather than predicted.
 
