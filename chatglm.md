@@ -1119,6 +1119,45 @@ Verified empirically with `ONPU_NORM_QUANT=1` at decode: **call counts unchanged
 
 **So the generalisation alone does nothing.** Making it work at decode needs `try_quantize` to run under the decode pool's scope, which is a real change to pool ownership rather than a gate edit. That is the next concrete step, and its ceiling is the two ≥5 us calls plus their paired quantises: at 64–90% pass-through, roughly **1.0–1.4 ms** of the 7.45 ms host total.
 
+## The parity budget, stated as a target rather than a decomposition (2026-11-09)
+
+oNPU's NPU phase alone (**195.94 ms**) is already **below RKLLM's entire token** (198.27 ms). That makes the budget trivially clear:
+
+```
+oNPU wall   204.78 = NPU 195.94 + host 7.45 + unaccounted 1.39
+RKLLM wall  198.27
+budget for host+unaccounted = 198.27 - 195.94 = 2.33 ms
+currently 8.84 ms  ->  must fall 74%
+```
+
+At the measured 90% pass-through, reaching parity needs **7.23 ms of host labels removed — 97% of the 7.45 ms that exists.**
+
+### The three ways parity is actually reachable
+
+| route | assumption | wall | tok/s | vs RKLLM |
+|---|---|---:|---:|---:|
+| **A. host → 0** | all 7.45 ms removed, NPU unchanged | 197.33 | 5.0676 | **+0.47%** |
+| **B. NPU → 32.0 GB/s** | host unchanged, rate +1.42 GB/s | 196.07 | 5.1001 | **+1.11%** |
+| **C. both, host halved** | NPU 187.24 + host 3.72 | 192.35 | 5.1988 | **+3.07%** |
+
+**Parity requires EITHER essentially all host work OR ~1.4 GB/s more NPU rate.** Either alone lands under +1.2%, which is inside the ±0.45% soak resolution — so in practice both are needed to have a demonstrable margin.
+
+### Route B is the one never properly attempted
+
+Route A has been worked to exhaustion (five separate attempts, best 0.6 ms). Route B requires lifting the average from 30.58 to ≥32.0 GB/s, i.e. within 0.6% of the best kernel's 32.18. The per-kernel table says exactly where that lives:
+
+| kernel | calls/tok | GB/s | gap to 32.18 | ms recoverable |
+|---|---:|---:|---:|---:|
+| `4096_4096` | 112 | 30.25 | 1.93 | **3.29** |
+| `2816_4096` | 28 | 25.49 | 6.69 | 2.26 (blocked: needs `n≤8192` lifted) |
+| `4608_4096` | 28 | 29.70 | 2.48 | 1.20 |
+| `4096_1536` | 28 | 29.15 | 3.03 | 0.53 |
+| `24576_4096` | 30 | 31.70 | 0.48 | 0.83 |
+
+Total 8.53 ms, of which **5.02 ms is in the three unblocked kernels** — more than the 7.23 ms that route A demanded of host work, and none of it requires touching a dispatcher or a pool.
+
+**The concrete next experiment on route B:** the 112 `4096_4096` calls are the largest single item (3.29 ms). They are all `m=1, n=4096, k=4096`. The qualified contract permits `n ≤ 8192` at `m=1`, so two adjacent independent `n=4096` submissions could be issued as one `n=8192` — which the model says runs at ~31.5 GB/s instead of 30.25. This has not been tried; the grouped-down attempt merged them inside one PC chain (worth 0.6 ms) rather than widening the tile.
+
 ### WORKED AND FAILED: the fused norm+quant cannot run at decode (2026-11-09)
 
 I pursued the one remaining live lead and it is now closed. Three separate gates had to be cleared, and the third exposes a real bug rather than a configure.
