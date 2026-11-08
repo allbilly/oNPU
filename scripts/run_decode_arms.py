@@ -63,8 +63,14 @@ BASE_ENV = {
 }
 
 # Named single-knob arms. "base" repeats the measured best as a control.
-ARMS: dict[str, dict[str, str]] = {
+ARMS: dict[str, dict] = {
     "base": {},
+    # Replace the 24576+2816 split with 8192-wide decode tiles. Per-call data
+    # says the 2816 tail pays a fixed +0.0677 ms it cannot avoid at k=4096, and
+    # 8192 is the largest width the m==1 contract allows, so 27392 becomes
+    # 8192+8192+8192+2816 -- still a tail, but the model says the wider main
+    # tiles should reach the 32.35 GB/s asymptote.
+    "tile8192": {"cli": ["--decode-tile-columns", "8192"]},
     # Merge the three leading 4096-wide ffn_down parts into one grouped PC chain.
     # Measured per-kernel data says the 112 n=4096 k=4096 submits run at 30.25 GB/s
     # against 31.99 for the best kernel, so they carry the largest recoverable
@@ -97,7 +103,8 @@ def cool_to(target: int, limit_s: float = 900) -> bool:
 
 def run_arm(name: str, runs: int, out_dir: Path) -> dict | None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, **BASE_ENV, **ARMS[name]}
+    spec = ARMS[name]
+    env = {**os.environ, **BASE_ENV, **{k: v for k, v in spec.items() if k != "cli"}}
     profile = out_dir / f"{name}.profile.jsonl"
     env["ONPU_REPLAY_PROFILE"] = "1"
     env["ONPU_REPLAY_PROFILE_OUT"] = str(profile)
@@ -114,6 +121,7 @@ def run_arm(name: str, runs: int, out_dir: Path) -> dict | None:
         "--fused-ffn", "--defer-weight-realization", "--file-backed-cpu-weights",
         "--fused-swiglu-ffn", "--cpu-q8-embedding",
         "--report", str(out_dir / f"{name}.json"),
+        *spec.get("cli", []),
     ]
     with (out_dir / f"{name}.log").open("w") as log:
         rc = subprocess.run(cmd, cwd=TREE, env=env, stdout=log, stderr=subprocess.STDOUT).returncode

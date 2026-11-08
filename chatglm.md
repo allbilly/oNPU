@@ -804,6 +804,22 @@ The earlier synthetic probe was invalid. Rather than rebuild it, the **per-call 
 
 The excess is **flat per call**, independent of size, so it behaves like an extra dispatch rather than a bandwidth penalty. In-layer (0.4525 ms/call) is only 2.8% above the best isolated call (0.4401), confirming the cost is intrinsic to the kernel and not added by its neighbour.
 
+### TESTED: `--decode-tile-columns 8192` is slower, so the model over-predicts again (2026-11-09)
+
+The per-call fit predicted that replacing `24576 + 2816` with 8192-wide tiles would save ~2.2 ms, because the 2816 tail's +0.0677 ms fixed excess would be spread across wider tiles. `n = 8192` is inside the qualified `m == 1` cap, so this was directly testable with the existing `--decode-tile-columns` flag.
+
+| round | base | tile8192 | delta |
+|---|---:|---:|---:|
+| 1 | 4.8445 | 4.8313 | −0.27% |
+| 2 | 4.8460 | 4.8420 | −0.08% |
+| median | 4.8452 | 4.8367 | **−0.18%** |
+
+**Both rounds are negative. The hypothesis is refuted.**
+
+The lesson is about the model, not the tile: the 24576 tile's measured *minimum* call rate is **32.18 GB/s**, the best of any kernel and essentially the fitted 32.35 asymptote. It is already at the ceiling, so splitting it cannot help, and the two extra fixed costs make it slightly worse. The model's own residual on that tile (+0.0378 ms) was the same size as the predicted gain — which should have been a warning that the prediction was inside its own error.
+
+**Consequence: the 2816 tail's 1.90 ms is not recoverable by retiling.** The only remaining shape-legal option would be a single 27392-wide submission, which the `n <= 8192` contract forbids, and the wide-K route at that size has already been hardware-rejected (job timeout).
+
 ### What that implies, and why it is not a 1.90 ms win
 
 `0.0677 ms × 28 calls = 1.90 ms/token`, which is a real and sizeable target. **But merging the tail into the 24576 tile is not available:** that would need a 27392-wide submission, and the qualified contract caps `n <= 8192` at `m == 1` (and 4096 for `m > 1`). The 24576 tile already works only because it is a separate, explicitly qualified path.
