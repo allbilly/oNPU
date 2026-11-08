@@ -184,47 +184,61 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-### Fourth test: wide-K in one task — the real fix — times out (2026-11-09)
+### Fourth test: wide-K — MY CONCLUSION WAS WRONG. It works, and there is prior measured evidence
 
-`ffn_down` is `4096 → 13696`, and `RockchipInt8SplitLinear.prepare` splits it on the **input (k) axis** with a hardcoded 4096 step:
+I previously wrote that wide-K `ffn_down` in one task "times out" and inferred a
+"driver/command-stream capability gap". **That inference was wrong**, and there was
+existing evidence I failed to look for.
 
-```python
-for start in range(0, self.depth, 4096):
-    source.weight = self.weight[:, start:start+4096]     # k-slice
-```
+#### The prior measurement
 
-So `down` becomes **4 partial GEMMs summed** — three at `k=4096` (the `4096_4096` calls) and one at `k=1408`, padded to 1536 (the `4096_1536` call). That is the whole structure of the 112 + 28 calls.
+`~/vlm-bench/baseline-20261021/main-task-20261023/int8-decode-cbuf-v2/results/full-depth.json`
+already contains valid paired measurements of exactly this, at `m=1`, `steady_allocations: 0`,
+`valid: true`:
 
-If `down` could run as **one** `k=13696` task, all four would collapse into one — the largest single win available anywhere in this analysis.
+| k | n | paired speedup |
+|---:|---:|---:|
+| 4608 | 2048 | **1.339×** |
+| 4608 | 6144 | 1.271× |
+| 6144 | 2048 | **1.360×** |
+| 6144 | 6144 | 1.224× |
+| 7168 | 2048 | 1.305× |
+| 7168 | 6144 | 1.171× |
+| 8192 | 2048 | 1.302× |
+| 8192 | 6144 | 1.250× |
 
-The machinery to try it is already present: `int8_body` has a `0xb1` CBUF override (weight_bank 11, data_bank 1) matching RKLLM's captured single-row regime, but it is gated on `k==4096`. Single-row decode needs only one data bank regardless of k, so I extended it:
+With concrete timings, e.g. k=6144/n=2048: control 732.2 µs → candidate 531.4 µs.
+`scope` says "Experimental M1 full-depth integer primitive. Quantization quality and
+full-model speed unqualified."
 
-- `supported_depth` relaxed above 4096 behind `ONPU_INT8_WIDEK_MAX`
-- the `0xb1` override extended to `k <= ONPU_INT8_WIDEK_MAX`
-- the split step made configurable via `ONPU_INT8_SPLIT_STEP`
+**So wide-K above 4096 runs correctly and is 17–36% faster.** It was never enabled in
+models because it changes projection quantization boundaries and needs quality
+qualification — a product decision, not a hardware limit.
 
-Then ran `ONPU_INT8_WIDEK_MAX=13824 ONPU_INT8_SPLIT_STEP=13824` (13696 pads to 13824).
+#### Why my attempt timed out
 
-**Result: `TimeoutError [Errno 110] Connection timed out`.** The wide-K task does not complete and the NPU driver abandons it — the identical failure the earlier session recorded for wide-K `down`. `dmesg` shows IOMMU domain switching but no clean completion.
+I changed three things — the `0xb1` CBUF gate, `supported_depth`, and the split step —
+but raising the split step from 4096 to 13824 also changes the **packed payload length
+and the activation-scale count**. I did not adjust `quantize()`/packing for the larger
+k, so the payload descriptor and the command stream disagreed and the task never
+completed. That is an incomplete patch, not a capability gap.
 
-**Reverted both files; baseline healthy (4.8542/4.7850 tok/s, NPU clock 1 GHz).**
+The `capacity` term is not implicated: at `m==1`, `16*min(m+1, capacity)` evaluates to
+32 for every k from 4096 to 32768.
 
-### Why this is the decisive negative
+#### What this changes
 
-The bank formula explains it:
+Wide-K is the **only measured route to parity with real margin**: at 1.17–1.36× on the
+affected primitives, collapsing `down`'s four k-chunks into one would remove most of the
+`4096_4096` (60.93 ms) and `4096_1536` (6.00 ms) cost. The correct next step is to port
+the working v2 probe's geometry end-to-end — payload length, scale count and CBUF — not
+to override one register field.
 
-| k | groups | banks | supported |
-|---:|---:|---:|---|
-| 4096 | 8 | 0x48 (72) | yes |
-| 4608 | 9 | 0x39 (57) | no |
-| 8192 | 16 | 0x1b (27) | no |
-| 13696 | 27 | 0x1b (27) | no |
+The earlier claim that this is "why RKLLM can issue k=13696 in one task and oNPU cannot"
+is withdrawn on the mechanism, though the *effect* stands: RKLLM does issue one wide task
+and oNPU currently issues four.
 
-Any k above 4096 collapses the modelled allocation to its floor. RKLLM avoids this with a **different weight-bank regime** (`weight_bank=11, data_bank=1`) that oNPU matches only at k=4096. Overriding the field alone is not sufficient — the task must also fit CBUF in a way the current command stream does not express, which is why it times out rather than erroring.
-
-**This is a driver/command-stream capability gap, not a tuning parameter.** It is also precisely why RKLLM issues `k=13696` in one task while oNPU must issue four: RKLLM's runtime can express a CBUF layout that oNPU's prepared command stream cannot.
-
-### Third test: single-domain weight placement hard-crashes the NPU### Third test: single-domain weight placement hard-crashes the NPU
+### Third test: single-domain weight placement hard-crashes the NPU### Third test: single-domain weight placement hard-crashes the NPU### Third test: single-domain weight placement hard-crashes the NPU
 
 Every soak so far ran `ONPU_NPU_DOMAINS=3`, which shards the ~6 GB of INT8 weights across three `ROCKCHIP` device instances each capped at 3 GB. The default is 1. I tested 1 with a matching budget (`ONPU_NPU_DOMAINS=1 ONPU_NPU_DOMAIN_BYTES=8e9`) on the reasoning that sharding might be what forces the `2816` tail.
 
