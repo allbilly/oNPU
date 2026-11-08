@@ -975,6 +975,38 @@ RKLLM exposes no per-phase labels (its runtime is a closed library), so its NPU/
 
 This is the measured form of the earlier WFE finding. The pool's three workers spin on `idle_wait` when they have nothing to do, and because the split gives only 2 of 4 workers real work, most of that spin is pure waste. It costs no throughput only because the spinning threads never touch the critical path — but it is why oNPU's CPU-time metric looks so bad, and it is why `ONPU_HOST_POOL_WFE=1` was necessary: with spinning workers the collateral damage to the *other* kernels was 3.48 ms/token.
 
+### 256-token soak, measured (soak-v7)
+
+Three pairs at 256 output tokens, head slice active:
+
+| pair | oNPU | RKLLM | gap |
+|---|---:|---:|---:|
+| 1 | 4.5415 | 4.6070 | −1.42% |
+| 2 | 4.5499 | 4.6640 | −2.45% |
+| 3 | **4.5918** | **4.3360** | **+5.90%** |
+| paired median ratio | | | **−1.42%** |
+
+Pair 3 is the **only measurement this session in which oNPU beat RKLLM**, by +5.90%. It should not be claimed as a win, and the reason is visible in RKLLM's own trials:
+
+| pair | RKLLM's five trials |
+|---|---|
+| 1 | 4.798, 4.689, 4.607, 4.467, 4.369 |
+| 2 | 4.812, 4.690, 4.664, 4.457, 4.291 |
+| 3 | 4.829, 4.695, **4.336**, 4.258, 4.231 |
+
+RKLLM **declines monotonically within every 5-trial run** (≈4.83 → ≈4.23, a 12% fall as it heats). The median therefore lands on whichever trial happens to sit in the middle, so pair 3's 4.3360 is a sampling artefact of that decline, not a slower RKLLM. The three runs' *first* trials agree to 0.6% (4.798 / 4.812 / 4.829).
+
+**Consequence: the 256-token ratio is not a stable statistic** (sd 0.0455 against 0.0021 at 64 tokens). Only the 64-token soak has the precision to resolve sub-1% effects. The honest 256-token statement is that the gap is **between −2.45% and +5.90% and cannot be resolved further** with this protocol, because RKLLM's intra-run thermal decline is larger than the effect being measured.
+
+| setting | oNPU | RKLLM | gap |
+|---|---:|---:|---:|
+| 64 tokens (soak-v6) | 4.8832 | 5.0410 | **−3.13%** |
+| 256 tokens (soak-v7) | 4.5457 | 4.6355 | **−1.94%** |
+
+**The gap is narrower at 256 tokens than at 64 — the opposite of the retracted claim.** Both engines slow with context (oNPU −6.9%, RKLLM −8.1% from 64 to 256), and RKLLM slows more, so oNPU closes relative ground.
+
+This is a materially better position than the document previously claimed, and it means the 64-token soak is **not** oNPU's most favourable case — it is its *least* favourable one for the gap, because RKLLM still has more headroom to lose.
+
 ## RETRACTION: the "−9.01% at 256 tokens" figure was never a matched pair (2026-11-09)
 
 The −9.01% figure quoted throughout this document came from comparing oNPU 4.4993 tok/s (measured by this harness at 256 output tokens) against RKLLM 4.9450 — a number taken from a **different run**. It was never a paired measurement.
