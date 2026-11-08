@@ -1151,6 +1151,47 @@ Verified empirically with `ONPU_NORM_QUANT=1` at decode: **call counts unchanged
 
 **So the generalisation alone does nothing.** Making it work at decode needs `try_quantize` to run under the decode pool's scope, which is a real change to pool ownership rather than a gate edit. That is the next concrete step, and its ceiling is the two ≥5 us calls plus their paired quantises: at 64–90% pass-through, roughly **1.0–1.4 ms** of the 7.45 ms host total.
 
+## The 112 `4096_4096` calls are 84 down parts + 28 attn_out — and the down part is already merged (2026-11-09)
+
+The "2.60 ms from widening `4096_4096` to `8192`" figure I carried for several turns is **not available**. Breaking the 112 calls down by what they actually are:
+
+| component | calls/token | input | mergeable? |
+|---|---:|---|---|
+| `ffn_down` parts | **84** | same swiglu activation | yes — and **already merged** |
+| `attn_output` proj | **28** | attention output | no partner |
+
+**Verification against the measured label:**
+
+| | ms |
+|---|---:|
+| 28 attn_out @ 30.25 GB/s | 15.53 |
+| 84 down parts @ 30.25 GB/s (separate) | 46.60 |
+| **sum** | **62.13** |
+| **measured `4096_4096` label** | **62.11** |
+
+Exact. So the 62.11 ms label is 15.53 ms of attn_out plus 46.60 ms of down parts.
+
+`ONPU_GROUPED_DECODE_DOWN` already merged the 84 down calls and measured **30.98–31.09 GB/s**, banking **1.10 ms** of label time — which delivered only ~0.1 ms of wall because those parts had slack (see the critical-path mechanism above).
+
+### The remaining 28 calls cannot be widened
+
+`attn_output` is a single projection with one input. There is nothing to pair it with, so it cannot become an `8192` tile. Widening it to the measured 31.57 GB/s would be worth 0.65 ms *if* a partner existed — and none does.
+
+**So the widening route is empty: 0.00 ms available.** My earlier 2.60 ms estimate double-counted the down parts that grouping had already taken, and attributed them to a mechanism (widening) that was never what grouping did.
+
+### Corrected lever inventory — everything is now closed or blocked
+
+| lever | ceiling | status |
+|---|---:|---|
+| submit floor (all 227) | +0.87% | merges captured 0.1 ms of 8.24 ms |
+| widen `4096` → `8192` | **0.00 ms** | **empty — attn_out has no partner, down already merged** |
+| `2816_4096` tail | 1.90 ms | **blocked** — needs `n≤8192` lifted; wide-K timed out |
+| typical-vs-best spread | 3.73 ms | **not addressable** — thermal/scheduling variance |
+| host work | +0.47% | 5 attempts, best 0.6 ms |
+| norm+quant fusion | 1.4 ms | **segfault** at rows=1 |
+
+**Every lever with ≥1 ms of potential is now either blocked by a hardware limit or measured to deliver ~10% of its label value.** The only two that would move the needle — lifting `n≤8192` for single-row decode, and eliminating the typical-vs-best spread — are respectively a hardware constraint and a physical variance floor, not code changes.
+
 ## The NPU phase decomposed by per-call minimum: the floor is only 4% (2026-11-09)
 
 Fitting `min-time = a + b×MB` across the six kernel shapes (using each kernel's *fastest* observed call, which excludes scheduling noise) gives the tightest decomposition yet:
