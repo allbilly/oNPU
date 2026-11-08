@@ -1151,6 +1151,53 @@ Verified empirically with `ONPU_NORM_QUANT=1` at decode: **call counts unchanged
 
 **So the generalisation alone does nothing.** Making it work at decode needs `try_quantize` to run under the decode pool's scope, which is a real change to pool ownership rather than a gate edit. That is the next concrete step, and its ceiling is the two ≥5 us calls plus their paired quantises: at 64–90% pass-through, roughly **1.0–1.4 ms** of the 7.45 ms host total.
 
+## TESTED: eliminating the 2816 tail by raising the 24576 column bound is SLOWER (2026-11-09)
+
+The `2816` tail exists for one reason: `24576 + 2816 = 27392`, and the decode column bound is **24576**. That is a 11.5% overrun. The measured upper bound for removing it was **2.47 ms**:
+
+| | ms/layer | ms/token |
+|---|---:|---:|
+| today: 24576 tile @31.70 + 2816 tail @25.49 | 3.6278 | 101.58 |
+| merged: 112.2 MB in one tile @31.70 | 3.5394 | 99.10 |
+| **saving** | **0.0884** | **2.47** |
+
+The `24576` bound appears in **four** places, all of which had to be raised:
+
+| file:line | bound | meaning |
+|---|---|---|
+| `rockchip.py:166` | decode tile ≤ 24576 | packing width |
+| `rockchip_int8.py:132` | quantize rows ≤ 24576 | columns being quantized |
+| `rockchip_int8.py:268` | matmul `n` ≤ 24576 at `rows==1` | submission width |
+| `rockchip_int8.py:469` | chunk limit 24576 | payload split |
+
+I made all four configurable and ran `--decode-tile-columns 27392` with the bounds raised. It **runs and is bit-exact** (`generated_ids` match), and it does change the packing — a new `1_10240_4096` kernel appears and the 2816 tail drops from 28/token to 2/token.
+
+**But it is slower:**
+
+| arm | decode tok/s |
+|---|---:|
+| current (24576 + 2816 tail) | **4.8554 / 4.8515** |
+| raised bound (one 27392 tile) | **4.7388 / 4.8079** |
+
+The 24576 bound is not arbitrary — it is the width at which the packing, the quantizer and the submission path all agree. Forcing 27392 produces a 10240-wide remainder tile that runs worse than the 2816 tail it replaces.
+
+**Reverted all four bounds.** Tree verified afterwards: 4.8554/4.8515 tok/s, `test_rockchip_int8.py` 11 passed.
+
+### This closes the last blocked lever
+
+The 2.47 ms was the largest item I could still name, and it is now measured to be negative. The inventory is complete:
+
+| lever | ceiling | outcome |
+|---|---:|---|
+| submit floor (all 227) | +0.87% | 0.1 ms captured of 8.24 ms |
+| widen `4096`→`8192` | 0.00 ms | empty — 84 of 112 already merged, attn_out has no partner |
+| **eliminate 2816 tail** | **2.47 ms** | **−1.0% (slower), bit-exact, reverted** |
+| typical-vs-best spread | 3.73 ms | variance, not code |
+| host work (all) | +0.47% | best 0.6 ms in 5 attempts |
+| norm+quant fusion | 1.4 ms | segfault at rows=1 |
+
+**No addressable lever remains with positive measured value.**
+
 ## The 112 `4096_4096` calls are 84 down parts + 28 attn_out — and the down part is already merged (2026-11-09)
 
 The "2.60 ms from widening `4096_4096` to `8192`" figure I carried for several turns is **not available**. Breaking the 112 calls down by what they actually are:
