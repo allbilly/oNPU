@@ -184,7 +184,39 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-### Fourth test: wide-K — MY CONCLUSION WAS WRONG. It works, and there is prior measured evidence
+### What I can and cannot verify about RKLLM's task geometry (2026-11-09)
+
+I have twice asserted that "RKLLM issues `ffn_down` as one `k=13696` task while oNPU must issue four `k=4096` tasks". **I have no capture that shows this.** Recording exactly what is and is not established, because the distinction matters for the plan.
+
+| claim | status |
+|---|---|
+| RKLLM's whole token is 198.27 ms while oNPU's NPU phase alone is 195.94 ms | **measured** (paired soak) |
+| RKLLM sustains ~31.63 GB/s implied stream rate | **derived** from that wall, bounded by the DRAM floor |
+| RKLLM's decode solves `down` with `k ≤ 4096`, same as oNPU | **the RKLLM-derived CBUF capture only ever shows k ∈ {512,1024,2048,3072,3584,4096}** |
+| RKLLM issues `k=13696` in one task | **NOT VERIFIED** — no capture shows it |
+
+### The attempted capture
+
+`scripts/capture_rkllm_submits.py` attaches gdb to the RKLLM runner and breaks on `ioctl`, matching `DRM_IOCTL_RKNPU_SUBMIT = 0xc0386441` (derived from `~/npu/include/rknpu-ioctl.h`: `DRM_IOWR(DRM_COMMAND_BASE + 0x01, struct rknpu_submit)`).
+
+It observes **only two `ioctl` calls with `req=0x0`** across a full run, and never `0xc0386441`. So RKLLM's NPU submissions are **not visible through libc `ioctl()` in that process** — they go through a path gdb is not intercepting (different syscall wrapper, a helper thread, or a device fd opened in a way that bypasses the PLT breakpoint).
+
+**Probing the syscall directly also fails to find it**: `catch syscall ioctl` shows only termios traffic (`0x5401`, `0x5451`).
+
+### Consequence for the plan — this is the important part
+
+The wide-K evidence in `int8-decode-cbuf-v2/results/full-depth.json` is **oNPU's own primitive probe**, not an RKLLM capture. Its `scope` says exactly that: *"Experimental M1 full-depth integer primitive."* It proves **oNPU can issue k=4608–8192 at 1.17–1.36×** — which is genuinely useful and is the real open lever — but it does **not** show that RKLLM does the same thing.
+
+So the honest statement of why RKLLM wins is narrower than I have been saying, and rests only on measured quantities:
+
+1. RKLLM's token is 198.27 ms; oNPU's NPU phase alone is 195.94 ms, and oNPU then pays 8.84 ms more.
+2. oNPU's stream averages 30.58 GB/s against a target of 31.63 derived from RKLLM's wall.
+3. oNPU's own `down` is four `k=4096` partial GEMMs summing to 66.93 ms/token.
+4. **oNPU can run those as a single wide-K task 1.17–1.36× faster** (measured, oNPU-side), which is the concrete fix — independent of whether RKLLM does it the same way.
+
+**The mechanism claim about RKLLM is withdrawn. The fix is unaffected**, because it is justified by oNPU's own measurement.
+
+### Fourth test: wide-K — MY CONCLUSION WAS WRONG. It works, and there is prior measured evidence### Fourth test: wide-K — MY CONCLUSION WAS WRONG. It works, and there is prior measured evidence
 
 I previously wrote that wide-K `ffn_down` in one task "times out" and inferred a
 "driver/command-stream capability gap". **That inference was wrong**, and there was
