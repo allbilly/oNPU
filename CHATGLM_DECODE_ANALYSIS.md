@@ -184,7 +184,65 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-### What I can and cannot verify about RKLLM's task geometry (2026-11-09)
+## Wide-K measured: the real limit is k ≤ 11264, NOT 4096 (2026-11-09)
+
+I built an isolated primitive probe (`scripts/probe_widek_exact.py`) that submits one int8 matmul at a given `(k, n)` and compares against an independent int32 product. This separates "does wide-K work" from "does the model pipeline handle it", which my previous attempts conflated.
+
+### The boundary, measured
+
+| k | n | result |
+|---:|---:|---|
+| 4608 | 4096 | **exact** |
+| 6144 | 4096 | **exact** |
+| 8192 | 4096 | **exact** |
+| 10240 | 4096 | **exact** |
+| **11264** | 4096 | **exact** |
+| **11776** | 4096 | **TimeoutError** |
+| 12288 | 4096 | TimeoutError |
+| 13824 | 4096 | TimeoutError |
+| 8192 | 24576 | **exact** |
+
+Also exact at k=8192, n=4096 through `TinyJit` replay including alternating −128/127 activations.
+
+**The wall is k ≤ 11264 = 22 groups of 512 channels.** Above that the submit times out. This is a CBUF capacity boundary, and — importantly — **`supported_depth()`'s 4096 cap is conservative by 2.75×**. Wide-K works far above it.
+
+Note the direction of my earlier error: I assumed the limit was 4096 (as `supported_depth` says) and then assumed 13824 was reachable. Both wrong. The true boundary is 11264, and 13824 — what `down` needs — is **above** it.
+
+### What this means for `down`
+
+`ffn_down` needs `k = padded_depth(13696) = 13824`, which exceeds the wall. So the single-task idea cannot work as stated. But `down` **can** be split into two parts, each under the wall:
+
+| split | padded | both ≤ 11264 | exact at primitive |
+|---|---|---|---|
+| 8192 + 5504 | 8192 + 5632 | **yes** | **both exact** |
+
+That would make `down` **2 partial GEMMs instead of 4** — halving the count.
+
+### The end-to-end attempt fails, and the reason is specific
+
+Running the model with `ONPU_INT8_SPLIT_STEP=8192 ONPU_INT8_WIDEK_MAX=11264` times out, and the placement report shows why:
+
+```
+"fused_swiglu_ffn_blocks": 0
+```
+
+**The fused SwiGLU FFN path declined**, dropping to the plain FFN. The split step feeds `RockchipInt8SplitLinear`, whose grouped/fused packing assumes 4096-wide parts (`all(part.depth==4096 ...)` at `rockchip_int8.py:537`). Changing the step breaks that predicate, the fused path disables itself, and the fallback path then submits geometry it cannot complete.
+
+So the port needs more than a step change: the **grouped_down predicate, the fused FFN gate, and the payload/scale layout must all be updated to the new part widths together.** That is the real scope, and it is exactly what the instruction warned about — register/geometry changes without the payload changes.
+
+### Status
+
+| element | state |
+|---|---|
+| isolated wide-K exactness | **verified** to k=11264 |
+| true k ceiling | **11264 (22 × 512)**, not 4096 |
+| `down` as one task (k=13824) | **impossible** — above the wall |
+| `down` as two tasks (8192+5504) | exact at primitive, **model port incomplete** |
+| model port | **blocked** on grouped_down predicate + fused FFN gate + payload layout |
+
+**Tree reverted and healthy: 4.8614 / 4.8684 tok/s.**
+
+### What I can and cannot verify about RKLLM's task geometry (2026-11-09)### What I can and cannot verify about RKLLM's task geometry (2026-11-09)
 
 I have twice asserted that "RKLLM issues `ffn_down` as one `k=13696` task while oNPU must issue four `k=4096` tasks". **I have no capture that shows this.** Recording exactly what is and is not established, because the distinction matters for the plan.
 
