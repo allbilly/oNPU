@@ -703,6 +703,58 @@ All trials within a pair share the same thermal starting point and the same cloc
 
 `generated_ids` are recorded per trial, and they are **identical across all 21 trials of soak-v4 and all three pairs** — `[6181, 290, 267, 1603, 5611, 2116]` — with all four wins active simultaneously. This is a stronger proof than the per-kernel `max|diff| = 0.000e+00` checks: it shows the full 64-token generation is unchanged by the attention pool, WFE, group=16, Q8 embedding and vectorised gated activation together.
 
+## CPU-time accounting, both engines measured the same way (2026-11-08)
+
+Measured with `/proc/<pid>/task/<tid>/stat` utime+stime over the whole process family (`scripts/measure_cpu_time.py`), so the scheduler's own accounting decides, not a timer in user space.
+
+### A. Wall and kernel phases, per token (oNPU at 55 °C, n=3 paired)
+
+| | oNPU | RKLLM |
+|---|---:|---:|
+| decode wall | **206.13 ms** | **198.29 ms** |
+| NPU phase (profiled) | 196.30 | — |
+| CPU kernels (profiled) | 8.99 | — |
+| COPY (profiled) | 0.92 | — |
+| trailing host work (wall − NPU) | 9.83 | — |
+
+RKLLM exposes no per-phase labels (its runtime is a closed library), so its NPU/host split is not decomposable from outside. Only the totals are comparable, and that is enough: **RKLLM's whole 198.29 ms token is faster than oNPU's NPU phase plus a single millisecond.**
+
+### B. Scheduler CPU-time accounting (identical method, 256 output tokens)
+
+| | oNPU | RKLLM |
+|---|---:|---:|
+| decode tok/s | 4.4993 | 4.9450 |
+| median cpu-seconds per wall-second | **1.300** | **0.600** |
+| cpu-seconds per token | **0.2889** | **0.1213** |
+| ⇒ ms of single-core work per token | **289 ms** | **121 ms** |
+| max concurrent CPU threads | 5 | **1** |
+| threads seen | 8 | 5 |
+
+**oNPU burns 2.4× the CPU-time per token that RKLLM does**, and spreads it over up to 5 concurrent threads against RKLLM's 1.
+
+### C. Where oNPU's CPU time actually goes
+
+| | cpu-s/token | share |
+|---|---:|---:|
+| real kernel work (CPU+COPY, profiled) | 0.0099 | **4%** |
+| spin / idle-wait by pool workers | 0.2790 | **96%** |
+
+This is the measured form of the earlier WFE finding. The pool's three workers spin on `idle_wait` when they have nothing to do, and because the split gives only 2 of 4 workers real work, most of that spin is pure waste. It costs no throughput only because the spinning threads never touch the critical path — but it is why oNPU's CPU-time metric looks so bad, and it is why `ONPU_HOST_POOL_WFE=1` was necessary: with spinning workers the collateral damage to the *other* kernels was 3.48 ms/token.
+
+## The gap widens with context, and that is attention (2026-11-08)
+
+Same machine, same session, measuring 64 vs 256 output tokens:
+
+| | 64 tok out | 256 tok out | change |
+|---|---:|---:|---:|
+| oNPU tok/s | 4.8513 | 4.4993 | **−7.3%** |
+| RKLLM tok/s | 5.0430 | 4.9450 | −1.9% |
+| gap | −3.80% | **−9.01%** | — |
+
+**oNPU degrades 3.7× faster per extra token of context than RKLLM.** The cause is structural: CPU decode attention re-reads and re-dots the entire KV window on every token, so its cost grows linearly with context, and that cost sits on the critical path. RKLLM pays almost nothing for the same growth.
+
+This reframes the target. The 64-token benchmark the soak uses is the **most favourable** context for oNPU. At a realistic decode length the deficit is closer to 9% than 4%, so a fix that only closes the 64-token gap would not hold. Attention is therefore both the largest single host label (3.911 ms at 64 tokens, 32%) and the one that compounds.
+
 ## Soak-v5 final: n=3, −3.80% (2026-11-08)
 
 Three complete 55 °C cold-start pairs with all five wins active (group=16, vectorised Q8 embedding, vectorised gated activation, attention pool + WFE, fast exp2), five trials per arm:
