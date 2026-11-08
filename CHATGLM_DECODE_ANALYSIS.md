@@ -184,7 +184,25 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-### The one measured counterfactual
+### Third test: single-domain weight placement hard-crashes the NPU
+
+Every soak so far ran `ONPU_NPU_DOMAINS=3`, which shards the ~6 GB of INT8 weights across three `ROCKCHIP` device instances each capped at 3 GB. The default is 1. I tested 1 with a matching budget (`ONPU_NPU_DOMAINS=1 ONPU_NPU_DOMAIN_BYTES=8e9`) on the reasoning that sharding might be what forces the `2816` tail.
+
+**It does not run.** The process exits silently with **zero output**, and the kernel log shows repeated resets:
+
+```
+RKNPU: soft reset, num: 6
+RKNPU: soft reset, num: 6
+RKNPU: soft reset, num: 6
+```
+
+This is the same failure mode that made wide-K `down` (k=13696 in one task) unusable. So the 3-domain sharding is **load-bearing, not a tuning choice** — a single ~6 GB domain overruns the NPU and triggers a driver reset.
+
+The NPU recovered cleanly afterwards (clock back to 1 GHz, decode 4.8421/4.8249 tok/s).
+
+**Consequence: the `2816` tail cannot be attacked by changing where weights live.** Combined with two failed retilings, all three ways of removing it are now measured: raising the n-cap (slower), splitting 13696+13696 (slower), and single-domain placement (hard crash).
+
+### The one measured counterfactual### The one measured counterfactual
 
 Since the target (31.63 GB/s) is inside oNPU's envelope (best kernel 32.25), parity is
 reachable *in principle*. The absolute envelope of this kernel set:
