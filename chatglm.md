@@ -1119,6 +1119,36 @@ Verified empirically with `ONPU_NORM_QUANT=1` at decode: **call counts unchanged
 
 **So the generalisation alone does nothing.** Making it work at decode needs `try_quantize` to run under the decode pool's scope, which is a real change to pool ownership rather than a gate edit. That is the next concrete step, and its ceiling is the two ≥5 us calls plus their paired quantises: at 64–90% pass-through, roughly **1.0–1.4 ms** of the 7.45 ms host total.
 
+### WORKED AND FAILED: the fused norm+quant cannot run at decode (2026-11-09)
+
+I pursued the one remaining live lead and it is now closed. Three separate gates had to be cleared, and the third exposes a real bug rather than a configure.
+
+**Gate 1 — hardcoded shape.** `register_norm`/`try_quantize` required `shape[-1]==896` and 128 rows (MiniCPM's geometry). Generalised: the kernel body already took `rows/depth/padded`, so only the gate and entry points changed. Also relaxed `ndim==2` to accept decode's `(1,1,4096)`.
+
+**Gate 2 — reachability.** Even generalised, `register_norm` was never called: `RockchipRMSNorm.__call__` requires `math.prod(x.max_shape[:-1]) >= 16`, and decode has 1 row, so it falls through to the ordinary `nn.RMSNorm`. `ONPU_CPU_RMS_ALL_ROWS` exists to bypass exactly that condition.
+
+**Gate 3 — the parallel dispatcher is mandatory, not optional.** `try_quantize` requires `SharedHostPool.scope()`, which only prefill enters (decode uses `AttentionPool`). I hypothesised the dispatcher was just an optional accelerator because the generated kernel has a `for(i in 0..4) part()` fallback, and allowed `address=0`.
+
+**That segfaults.** With `ONPU_NORM_QUANT=1 ONPU_CPU_RMS_ALL_ROWS=1` the process dies with SIGSEGV:
+
+```
+1332885 Segmentation fault   ONPU_NORM_QUANT=1 ONPU_CPU_RMS_ALL_ROWS=1 ...
+```
+
+The generated body partitions by `rows` (`begin = rows*worker/4`), so with `rows==1` three partitions get an empty range and the padding loop writes outside the single row. The `address==0` fallback is only safe when `rows >= 4`. **Reverted.**
+
+### Status
+
+| gate | state |
+|---|---|
+| 1. hardcoded 896 shape | **cleared** (generalised) |
+| 2. reachable at decode | requires `ONPU_CPU_RMS_ALL_ROWS=1` |
+| 3. needs shared-pool dispatcher | **blocked — serial fallback segfaults at rows=1** |
+
+The tree is restored and verified: decode 4.8560/4.8410 tok/s, `generated_ids` matching, `test_rockchip_int8.py` 11 passed. The `ONPU_NORM_QUANT` flag remains off by default so the crash is not reachable.
+
+**So the fusion route is closed too, unless the partitioned body is rewritten to handle `rows < 4`.** That is a change to generated C with a segfault history, and its ceiling was only 1.0–1.4 ms of a 6.3 ms gap — a poor risk/reward against a kernel that already crashed once.
+
 ### What 64–90% pass-through actually buys, kernel by kernel
 
 | label | ms | wall if removed @64% | @90% |
