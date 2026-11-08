@@ -749,6 +749,51 @@ The 176.98 ms "physical floor" applied 5.98 GB/token against the 33.79 GB/s bus.
 
 That halves the apparent opportunity. Against a 7.83 ms gap it is still enough — but only just, and it assumes *every* kernel runs at the best rate observed anywhere.
 
+## The submission-cost model, refitted to measured per-kernel data (2026-11-09)
+
+The earlier model used `a = 0.0937 ms, b = 0.031194 ms/MB` from a prior board-wide rate fit. Refitting the *same functional form* to the nine measured per-kernel points for this workload gives a materially different and much more trustworthy pair:
+
+```
+per-call ms = a + b * MB
+a = 0.05455 ms        (fixed per-submission cost)
+b = 0.0308734 ms/MB   (asymptotic rate 32.39 GB/s)
+R^2 = 0.9995
+```
+
+| kernel | MB | measured ms | fit ms | residual | GB/s |
+|---|---:|---:|---:|---:|---:|
+| `24576_4096` | 100.7 | 3.1826 | 3.1635 | +0.0191 | 31.6 |
+| `4096_4096` | 16.8 | 0.5546 | 0.5732 | −0.0187 | 30.3 |
+| `24576_4096` d1 | 100.7 | 3.1468 | 3.1635 | −0.0167 | 32.0 |
+| `4608_4096` | 18.9 | 0.6389 | 0.6381 | +0.0008 | 29.6 |
+| `2816_4096` | 11.5 | 0.4536 | 0.4096 | +0.0440 | 25.4 |
+| `4096_1536` | 6.3 | 0.2159 | 0.2491 | −0.0332 | 29.2 |
+| `15872_4096` | 65.0 | 2.0600 | 2.0613 | −0.0013 | 31.6 |
+| `4608_4096` d1 | 18.9 | 0.6073 | 0.6381 | −0.0307 | 31.1 |
+| `2816_4096` d1 | 11.5 | 0.4462 | 0.4096 | +0.0367 | 25.8 |
+
+**R² = 0.9995** across a 16× range of task sizes. The fixed term is real and the form is right.
+
+### Two consequences that change the plan
+
+**1. The binding limit is not the DRAM ceiling.** The fitted asymptote is **32.39 GB/s = 96% of the 33.79 ceiling**. No amount of task merging gets past that, so the "177 ms floor" this document used earlier is unreachable — the practical floor is `5991.6 MB / 32.39 GB/s = 185.0 ms`.
+
+**2. The real fixed cost is 55 µs, not 94 µs.** Recomputing the merge path differentially from the measured 195.94 ms NPU phase (`saving = (227 − N) × 0.05455`):
+
+| scenario | N submits | NPU ms | wall ms | vs RKLLM |
+|---|---:|---:|---:|---:|
+| today | 227 | 195.94 | 204.78 | −3.13% |
+| halve | 112 | 189.67 | 198.51 | **−0.07%** |
+| quarter | 56 | 186.61 | 195.45 | **+1.49%** |
+| one per layer | 28 | 185.09 | 193.92 | +2.29% |
+| theoretical N→0 | 0 | 183.56 | 192.40 | +3.11% |
+| **fit absolute floor** | — | 184.98 | 193.82 | **+2.35%** |
+| RKLLM | — | — | 198.37 | 0.00% |
+
+**Halving submissions lands at −0.07% — parity, not a win.** Quartering wins by 1.49%. The best case the model permits is **+2.35%**, not the +10% the earlier fit implied, because the old `a = 0.0937` overstated the fixed cost by 72%.
+
+Both scenarios require the same work: merge the 112 `4096_4096` calls and the `2816_4096` down tail, under CBUF/depth limits that previously rejected wide-K `down` (k=13696) with a hardware timeout.
+
 ## MEASURED per-submission data replaces the submission-granularity model (2026-11-08)
 
 The 226-submit x 0.0937 ms attribution was a **model**. It has now been replaced by direct per-kernel measurement from the in-C replay profiler, which timestamps every call (`stats[i+2]`) inside the native replay and labels it with the kernel's `m/n/k`. This is the only instrumentation that can see decode submissions at all: `NativeReplay` executes the whole graph from one C function, so a Python-level `RockchipMatmul.__call__` wrapper — the first approach tried — structurally cannot capture them.
