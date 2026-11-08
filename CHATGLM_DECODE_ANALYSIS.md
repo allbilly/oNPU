@@ -184,6 +184,32 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
+## Benchmark tree RESTORED: 9 red tests now pass (2026-11-09)
+
+The damage I did by overwriting `rockchip_replay.py` in the uncommitted benchmark tree is repaired. Root cause of each remaining failure and the fix:
+
+| test file | failures | fix |
+|---|---:|---|
+| `test_rockchip_sdk_prefill.py` | 4 | `rockchip_quantize_sdk` added to the alias-gated full-write set |
+| `test_rockchip_erf_gelu_ffn.py` | 5 | `rockchip_int8_erf_gelu_pack` / `_gelu_pack` added to the same set |
+
+The contract the tests encode: these pack kernels write a **block layout** that only fills the whole output view when the extra-pack alias is enabled, so `_full_write` must return False without the alias and True with it.
+
+### Verification — every suite green
+
+| suite | result |
+|---|---|
+| `test_rockchip_replay_guards` | **25 passed** |
+| `test_rockchip_erf_gelu_ffn` | **24 passed**, 1 skipped |
+| `test_rockchip_sdk_prefill` | **9 passed**, 1 skipped, 11 subtests |
+| `test_rockchip_int8` | **11 passed**, 6 skipped, 8 subtests |
+| `test_rockchip_cpu_softcap_attention` | **3 passed** |
+| `test_rockchip_narrow_cbuf` | **3 passed**, 29 subtests |
+
+Benchmark still runs and is bit-exact: decode **4.8235 / 4.8575 tok/s**, `generated_ids` = `[6181, 290, 267, 1603, 5611, 2116]` matching the reference.
+
+Committed to the main tree as `3a1b2e1c9`. **The benchmark tree is back in a working state with no known regressions.**
+
 ## Wide-K measured: the real limit is k ≤ 11264, NOT 4096 (2026-11-09)
 
 I built an isolated primitive probe (`scripts/probe_widek_exact.py`) that submits one int8 matmul at a given `(k, n)` and compares against an independent int32 product. This separates "does wide-K work" from "does the model pipeline handle it", which my previous attempts conflated.
