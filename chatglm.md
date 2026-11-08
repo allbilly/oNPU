@@ -703,28 +703,41 @@ All trials within a pair share the same thermal starting point and the same cloc
 
 `generated_ids` are recorded per trial, and they are **identical across all 21 trials of soak-v4 and all three pairs** — `[6181, 290, 267, 1603, 5611, 2116]` — with all four wins active simultaneously. This is a stronger proof than the per-kernel `max|diff| = 0.000e+00` checks: it shows the full 64-token generation is unchanged by the attention pool, WFE, group=16, Q8 embedding and vectorised gated activation together.
 
-## Soak-v6: head slice at n=3 — oNPU 4.8832 tok/s, −3.24% (2026-11-09)
+## Soak-v6 FINAL: head slice confirmed, −3.13% — best of the session (2026-11-09)
 
-Three complete 55 °C cold-start pairs at 64 output tokens with the head slice active by default (`ONPU_CPU_HEAD_SLICE` defaults to 1). Five trials per arm.
+Three complete 55 °C cold-start pairs at 64 output tokens, five trials per arm, head slice active by default (`ONPU_CPU_HEAD_SLICE` defaults to 1):
 
-**oNPU arms are the tightest of any soak this session:**
+| pair | oNPU | RKLLM | ratio | gap |
+|---|---:|---:|---:|---:|
+| 1 | 4.8902 | 5.0410 | 0.9701 | −2.99% |
+| 2 | 4.8817 | 5.0490 | 0.9669 | −3.31% |
+| 3 | 4.8832 | 5.0300 | 0.9708 | −2.92% |
+| **median** | **4.8832** | **5.0410** | **0.9701** | **−3.13%** |
 
-| pair | oNPU | RKLLM | gap |
+```
+oNPU  4.8832 tok/s  204.78 ms
+RKLLM 5.0410 tok/s  198.37 ms
+gap   −3.13%  (6.41 ms)
+paired ratio median 0.9701, spread 0.9669..0.9708 (sd 0.0021)
+```
+
+**Ratio sd 0.0021 is by far the tightest of the session** (soak-v5 was 0.0061, soak-v4 0.0157). That precision is what finally resolves the head slice, which the 2-round arms A/B could not: +0.08% and +3.24% there, **+0.66% on the oNPU arm here** (4.8513 → 4.8832). Clock bucketing raises rather than flatters (1 GHz-only medians 4.9042 / 4.8975 / 4.8933), and `generated_ids` are identical to the soak-v5 reference, so the change stays bit-exact end to end.
+
+Committed to the main tree as `dba4d5232`. The whole-group default path remains byte-identical (verified at four geometries) and CPU tests pass: 17 passed, 6 skipped, 37 subtests.
+
+### Session progression — six wins, all bit-exact, all n=3 paired
+
+| configuration | tok/s | ms | vs RKLLM |
 |---|---:|---:|---:|
-| 1 | **4.8902** | 5.0410 | −3.01% |
-| 2 | 4.8817 | 5.0490 | −3.32% |
-| 3 | **4.8832** | *in flight* | — |
-| **oNPU median** | **4.8832** | — | — |
+| baseline | 4.5099 | 221.73 | −10.54% |
+| + group=16 fused GQA | 4.6195 | 216.47 | −8.36% |
+| + vectorised Q8 embedding | 4.7281 | 211.50 | −6.21% |
+| + vectorised gated activation | 4.7711 | 209.60 | −5.35% |
+| + attention pool with WFE | 4.8313 | 206.98 | −4.16% |
+| + fast exp2 | 4.8513 | 206.13 | −3.76% |
+| **+ attention head slice** | **4.8832** | **204.78** | **−3.13%** |
 
-oNPU spread 4.8817–4.8902, **sd 0.0046** — the tightest reference of the session (previous best sd 0.0061), which makes the step from soak-v5's 4.8513 both real and resolvable: **+0.66%**.
-
-Clock bucketing confirms it is not the clock: 1 GHz-only trials give 4.9042 / 4.8975 / 4.8933, so bucketing *raises* the figures slightly rather than flattering them.
-
-`generated_ids` identical to the soak-v5 reference, so the head slice remains bit-exact end to end.
-
-This resolves the A/B ambiguity. The 2-round arms comparison gave +0.08% and +3.24% and could not settle it; the paired soak at n=3 with sd 0.0046 puts the effect at **~+0.66%** on the oNPU arm, inside the A/B's range but at the low end.
-
-**This is a genuine, if small, sixth win** — measured at n=3 under the reference protocol, bit-exact, with the attention label cut 3.797 → 1.969 ms and CPU+COPY 11.982 → 10.132 and nothing else rising.
+**+8.28% total. Gap 22.0 ms → 6.41 ms.** Still slower; objective unmet.
 
 ### A correction to the floor used everywhere above
 
