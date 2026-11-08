@@ -749,6 +749,43 @@ The 176.98 ms "physical floor" applied 5.98 GB/token against the 33.79 GB/s bus.
 
 That halves the apparent opportunity. Against a 7.83 ms gap it is still enough — but only just, and it assumes *every* kernel runs at the best rate observed anywhere.
 
+## The worst kernel is the gate+up TAIL tile, and it is 19% off its own sibling (2026-11-09)
+
+Re-aggregating the profiled record by kernel name across NPU domains (the earlier per-label listing double-counted the `1:`/`2:` domain prefixes) gives the verified per-token decomposition:
+
+| kernel | MB/call | calls/token | ms/token | MB/token | GB/s | % ceiling |
+|---|---:|---:|---:|---:|---:|---:|
+| `24576_4096` | 100.7 | 30 | **95.265** | 3019.9 | 31.70 | 94% |
+| `4096_4096` | 16.8 | 112 | **62.110** | 1879.0 | 30.25 | 90% |
+| `4608_4096` | 18.9 | 28 | 17.794 | 528.5 | 29.70 | 88% |
+| **`2816_4096`** | 11.5 | 28 | **12.671** | 323.0 | **25.49** | **75%** |
+| `4096_1536` | 6.3 | 28 | 6.044 | 176.2 | 29.15 | 86% |
+| `15872_4096` | 65.0 | 1 | 2.060 | 65.0 | 31.56 | 93% |
+| **TOTAL** | | **227** | **195.943** | **5991.6** | **30.58** | **90.5%** |
+
+### What `2816` actually is
+
+`24576 + 2816 = 27392 = 2 × 13696`. ChatGLM's fused gate+up projection is 27392 wide, tiled as a **24576 main tile plus a 2816 tail tile**. So `2816_4096` is not the ffn_down tail as previously assumed in this document — **it is the gate+up tail**, and it streams the same activations as its 100.7 MB sibling while moving only 11.5 MB.
+
+That explains its rate:
+
+| tile | MB/call | GB/s | % ceiling |
+|---|---:|---:|---:|
+| gate+up main | 100.7 | 31.70 | 94% |
+| **gate+up tail** | **11.5** | **25.49** | **75%** |
+
+**The tail runs 19% slower than the main tile despite doing identical work per byte.** It is the single worst offender against the fitted model (+1.30 ms/token of excess over `0.05455 + 0.0308734×MB`), and matching it to the main tile's rate would save **≈2.7 ms/token** — more than the grouped-down merge achieved, and it is the second-largest label after the two big ones.
+
+### Why this is a real target and not just a tail artefact
+
+A 2816-wide tile is narrower than the 4096-wide kernels above it yet faster than none of them: `4096_4096` (16.8 MB) runs 30.25, `4608_4096` (18.9 MB) runs 29.70, `4096_1536` (6.3 MB) runs 29.15 — all better than 25.49 at 11.5 MB. So its slowness is not explained by size alone; it is specific to this shape. Candidate causes worth testing, none yet measured:
+
+- 2816 is not a power of two and may not fill the CBUF weight-bank allocation as the 4096-multiple tiles do.
+- It is the *second* tile of a fused projection, so it may pay a per-layer dependency stall behind the 24576 tile rather than streaming independently.
+- It may issue fewer parallel tasks, leaving cores idle across a shorter transfer.
+
+Falsification test: run the same 2816×4096 geometry standalone from the submission tracer and compare its isolated rate with its in-layer rate. If isolated it reaches ~30 GB/s, the loss is a scheduling/dependency effect, not a shape effect.
+
 ## SEVENTH WIN: grouped ffn_down merge, +0.43% — the first submission merge (2026-11-09)
 
 The refitted model said the lever was merging the 112 `4096_4096` submissions. Crucially, **that mechanism already existed in the tree and had never been enabled**: `ONPU_GROUPED_DECODE_DOWN`, which collapses the three leading 4096-wide `ffn_down` parts into a single grouped PC chain.
