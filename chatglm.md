@@ -703,6 +703,41 @@ All trials within a pair share the same thermal starting point and the same cloc
 
 `generated_ids` are recorded per trial, and they are **identical across all 21 trials of soak-v4 and all three pairs** — `[6181, 290, 267, 1603, 5611, 2116]` — with all four wins active simultaneously. This is a stronger proof than the per-kernel `max|diff| = 0.000e+00` checks: it shows the full 64-token generation is unchanged by the attention pool, WFE, group=16, Q8 embedding and vectorised gated activation together.
 
+## Soak-v5: 4.8609 tok/s, −3.61% vs RKLLM (2026-11-08)
+
+First 55 °C cold-start pair with all five wins active (group=16, vectorised Q8 embedding, vectorised gated activation, attention pool + WFE, fast exp2):
+
+| arm | tok/s | ms |
+|---|---:|---:|
+| oNPU | **4.8609** | **205.72** |
+| RKLLM | 5.0430 | 198.29 |
+| gap | **−3.61%** | 7.43 ms |
+
+Trial detail (trial 0 is the warmup; the NPU drops to 800 MHz from trial 5):
+
+| trial | tok/s | NPU clock |
+|---|---:|---|
+| 2 | 4.8609 | 1 GHz → 1 GHz |
+| 3 | 4.8625 | 1 GHz → 1 GHz |
+| 4 | 4.8693 | 1 GHz → 1 GHz |
+| 5 | 4.8360 | 1 GHz → **800 MHz** |
+| 6 | 4.8304 | 800 MHz → 800 MHz |
+
+The three 1 GHz trials give 4.8625 median, so clock bucketing moves the result by only 0.03% — the recorded median is not flattered. `generated_ids` again unchanged.
+
+### Session progression
+
+| configuration | tok/s | vs RKLLM |
+|---|---:|---:|
+| baseline | 4.5099 | −10.50% |
+| + group=16 fused GQA | 4.6195 | −8.33% |
+| + vectorised Q8 embedding | 4.7281 | −6.17% |
+| + vectorised gated activation | 4.7711 | −5.32% |
+| + attention pool with WFE | 4.8313 | −4.12% |
+| **+ fast exp2** | **4.8609** | **−3.61%** |
+
+**+7.78% total. Gap 22.0 ms → 7.43 ms.**
+
 ## The remaining budget is the binding constraint (2026-11-08)
 
 The completed 55 °C paired soak (n=3, below) puts oNPU at **4.8313 tok/s (206.98 ms) against RKLLM 5.0390 (198.45 ms) = −4.12%, gap 8.53 ms**, down from 22.0 ms at session start.
@@ -754,6 +789,8 @@ Attribution from the replay profiles is unambiguous — one kernel moved, everyt
 | **CPU+COPY** | **13.194** | **12.123** | **−1.071** |
 
 The targeted kernel dropped 40% and nothing else moved. Exactness was verified beforehand at both the normal and the fallback input range (`max abs diff 0.000e+00`, see the section above), so this is a like-for-like swap, not a precision trade.
+
+End-to-end exactness was also checked: all **64 generated ids are identical** across `base` and `fast_exp2` in both rounds.
 
 ### Next lead after exp2: quantize costs 12x its arithmetic floor
 
