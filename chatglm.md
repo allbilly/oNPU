@@ -810,6 +810,38 @@ That explains its rate:
 
 **The tail runs 19% slower than the main tile despite doing identical work per byte.** It is the single worst offender against the fitted model (+1.30 ms/token of excess over `0.05455 + 0.0308734×MB`), and matching it to the main tile's rate would save **≈2.7 ms/token** — more than the grouped-down merge achieved, and it is the second-largest label after the two big ones.
 
+### CORRECTION: `--decode-tile-columns 8192` never tested the 4096 group (2026-11-09)
+
+I earlier reported this arm as refuting the retiling hypothesis (−0.18%). Reading the per-kernel call counts shows it tested something else.
+
+| kernel | base calls | tile8192 calls |
+|---|---:|---:|
+| `24576_4096` | 1494 | 996 |
+| `8192_4096` | 0 | **1743** |
+| `7680_4096` | 0 | 249 |
+| **`4096_4096`** | **27888** | **27888** |
+
+`24576 = 8192 × 3`, so the flag **split the already-wide 24576 tile into three 8192s** — the opposite of widening:
+
+| | MB/call | GB/s | submissions |
+|---|---:|---:|---:|
+| `24576_4096` | 100.7 | **31.70** | 1 |
+| `8192_4096` | 33.6 | 31.57 | 3 |
+
+Same rate, three times the submissions, hence −0.18%. **The `4096_4096` group — 27888 calls at 30.25 GB/s, the actual target — was untouched.** So the arm did not test "widen 4096 → 8192", and my conclusion that retiling is closed was wrong.
+
+### The live lead, with a measured rate basis
+
+`8192_4096` ran at **31.57 GB/s** in that same arm against `4096_4096`'s **30.25–30.36**. Same bytes, 4.0% better:
+
+| | ms/token now | at 31.57 GB/s | saving |
+|---|---:|---:|---:|
+| `4096_4096` (62.110 ms @ 30.25) | 62.110 | 59.513 | **2.60 ms** |
+
+2.60 ms of a 6.3 ms gap. The work is to have pairs of independent `n=4096, k=4096, m=1` projections issued as one `n=8192` — permitted by the qualified contract (`n ≤ 8192` at `m == 1`) and **not** what `--decode-tile-columns` does, because that flag governs only the wide 24576 projection.
+
+**This is the one live lead whose rate gain is measured rather than modelled.**
+
 ### MEASURED: the 2816 tail's loss is a fixed 67.7 us dispatch, not its shape (2026-11-09)
 
 The earlier synthetic probe was invalid. Rather than rebuild it, the **per-call timing already present in the native replay** was exposed: the profiler writes `stats[i+2]` per call and `self.labels[i]` identifies each one, so recording the individual samples (new opt-in `ONPU_REPLAY_CALLS_OUT`) gives the real distribution instead of a summed average.
