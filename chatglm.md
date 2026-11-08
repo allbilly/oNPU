@@ -1151,6 +1151,49 @@ Verified empirically with `ONPU_NORM_QUANT=1` at decode: **call counts unchanged
 
 **So the generalisation alone does nothing.** Making it work at decode needs `try_quantize` to run under the decode pool's scope, which is a real change to pool ownership rather than a gate edit. That is the next concrete step, and its ceiling is the two ≥5 us calls plus their paired quantises: at 64–90% pass-through, roughly **1.0–1.4 ms** of the 7.45 ms host total.
 
+## The NPU phase decomposed by per-call minimum: the floor is only 4% (2026-11-09)
+
+Fitting `min-time = a + b×MB` across the six kernel shapes (using each kernel's *fastest* observed call, which excludes scheduling noise) gives the tightest decomposition yet:
+
+```
+a = 0.0363 ms per call       (per-submission floor)
+b = 0.030602 ms/MB           (asymptotic 32.68 GB/s = 96.7% of the 33.79 ceiling)
+```
+
+| | ms | share of NPU |
+|---|---:|---:|
+| submit floor (0.0363 × 227) | **8.24** | **4.2%** |
+| weight stream (0.030602 × 5991.6 MB) | 183.35 | 95.8% |
+| model total | 191.60 | |
+| measured NPU phase | 195.94 | |
+| residual | −4.35 (−2.2%) | |
+
+**The per-submission floor is only 4.2% of the NPU phase.** This retires the submission-merging thesis properly: even eliminating *all* 227 submits' floor leaves 187.70 ms of NPU, worth **+0.87%** — and the measured merges delivered 0.1 ms, consistent with only part of that 4.2% being recoverable.
+
+### The remaining loss is "typical slower than best"
+
+Comparing each kernel's median call against its own minimum:
+
+| kernel | min ms | p50 ms | spread | ms/token lost |
+|---|---:|---:|---:|---:|
+| `4096_4096` | 0.5320 | 0.5434 | 2.1% | 1.27 |
+| `24576_4096` | 3.1228 | 3.1669 | 1.4% | 1.32 |
+| `4608_4096` | 0.6011 | 0.6326 | 5.2% | 0.88 |
+| `2816_4096` | 0.4401 | 0.4454 | 1.2% | 0.15 |
+| others | | | | 0.11 |
+| **TOTAL** | | | | **3.73** |
+
+### The absolute envelope of this kernel set
+
+| | NPU | GB/s |
+|---|---:|---:|
+| measured | 195.94 | 30.58 |
+| floor removed + every call at its own best | **183.97** | **32.57** |
+
+If *both* were achieved, wall = 192.81 ms → **5.1865 tok/s (+2.82%)**. That is the ceiling of the current kernel set, and it requires two things neither of which any change has achieved: zero submit floor, and every call matching its best-case speed.
+
+**So parity is reachable in principle (+2.82%) but only by extracting the entire 3.4% rate gap plus the 4.2% floor.** The measured merges captured 0.1 ms of the 8.24 ms floor, and no change has touched the typical-vs-best spread, because that spread is thermal/scheduling variance rather than anything addressable in code.
+
 ## The general mechanism: label savings pass to the wall only if they are ON the critical path (2026-11-09)
 
 Every disappointing result this session now has one explanation, and it is not "host work is absorbed" (that was wrong) nor "the model over-predicts" (true but vague).
