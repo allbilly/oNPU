@@ -1081,6 +1081,44 @@ Holding today's host phase (9.91 ms) constant:
 
 An earlier session tried mirroring RKLLM's 3-thread dispatch with 3×8192-wide tasks and measured **+5.8% NPU throughput cost** — because three narrower tasks pay the fixed term three times. That result is consistent with this model and is the reason the lever must be **wider** tasks, not more threads. Whether the 226 submissions can be merged is the open question: 8.1 per layer against 28 layers implies roughly 7 non-GEMM submissions per layer alongside the weight-streaming GEMMs, and each merge must respect dependency order and the CBUF/depth limits that already forced wide-K `down` to be abandoned (k=13696 in one task was hardware-rejected with a job timeout).
 
+### Per-call measurement of the host kernels: the win is call COUNT, not arithmetic
+
+Exposing per-call samples (not just per-label sums) and grouping by position in the layer shows what the host kernels actually are:
+
+| CPU kernel | calls/token | median per call | total ms/token |
+|---|---:|---:|---:|
+| `rockchip_quantize` | 227 | 5.8 us | 1.218 |
+| `rockchip_cpu_attention` | 28 | 42.0 us | 1.178 |
+| **`E_1024_4`** | **282** | **0.9 us** | **1.105** |
+| `gated_activation_vector` | 28 | 39.4 us | 1.103 |
+| `rockchip_dequantize` | 227 | 2.0 us | 0.715 |
+| `E_32_32_2_2` | 28 | 17.5 us | 0.498 |
+
+**`E_1024_4` at 0.9 us per call is pure launch latency**, not arithmetic: it moves 49 KB, which is ~1.6 us at 30 GB/s, and it measures *below* that. **Vectorising its math would save nothing.** The same is true of `quantize` (5.8 us/call against a ~0.45 us arithmetic floor) and `dequantize`. Three of the four largest host kernels are dispatch-bound, so their cost scales with **call count**, not with per-call work.
+
+Splitting `E_1024_4` by duration is decisive:
+
+| bucket | calls/token | ms/token |
+|---|---:|---:|
+| < 1 us (launch floor) | 167 | 0.121 |
+| 1–5 us | 58 | 0.150 |
+| **≥ 5 us** | **58** | **0.835** |
+
+**76% of the label is in 20% of the calls.** Tracing those 58 by position: exactly **two per layer at 12–17 us**, each sitting immediately before a `rockchip_quantize` and immediately after `r_1024_4` — i.e. the RMSNorm scale reciprocal preceding quantisation. The other 224 calls per token are sub-5 us launch overhead on tiny tensors.
+
+### The fused kernel for this already exists, but cannot run at decode
+
+`rockchip_norm_quantize` (in `rockchip_norm_quant.py`) already fuses normalise + quantise in one pass, which would remove those 2 × `E_1024_4` **and** the paired `rockchip_quantize` per layer — up to 4 calls per layer, 112 per token.
+
+It is gated off for ChatGLM for two reasons, both now identified:
+
+1. **Hardcoded shape.** `register_norm` and `try_quantize` required `source.shape[-1]==896` and exactly 128 rows — MiniCPM's geometry, not ChatGLM's 4096. **Generalised this session**: the kernel body already took `rows/depth/padded` as parameters, so only the gate and the two entry points needed changing. That edit is in place.
+2. **Requires the shared prefill pool.** `try_quantize` returns `None` unless `_current.get() is not None and state.pool.active`, i.e. inside `SharedHostPool.scope()`, which only prefill enters. **Decode uses `AttentionPool`, not the shared pool**, so the fused path still declines.
+
+Verified empirically with `ONPU_NORM_QUANT=1` at decode: **call counts unchanged (282 `E_1024_4`, 227 `quantize`)**, so the fusion did not engage. Decode throughput 4.8280/4.8235 — no change, consistent with the gate declining.
+
+**So the generalisation alone does nothing.** Making it work at decode needs `try_quantize` to run under the decode pool's scope, which is a real change to pool ownership rather than a gate edit. That is the next concrete step, and its ceiling is the two ≥5 us calls plus their paired quantises: at 64–90% pass-through, roughly **1.0–1.4 ms** of the 7.45 ms host total.
+
 ### What 64–90% pass-through actually buys, kernel by kernel
 
 | label | ms | wall if removed @64% | @90% |
