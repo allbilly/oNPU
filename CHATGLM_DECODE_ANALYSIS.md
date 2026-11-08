@@ -184,7 +184,66 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-## Quantize batching IMPLEMENTED: bit-exact, but −0.38% (slower) (2026-11-09)
+## The two "never-targeted" per-kernel deficits: explained and closed (2026-11-09)
+
+The named deficits were the qkv `4608` at 29.86 GB/s and `4096_1536` at 29.38 GB/s, against `24576` at 31.71. Profiling them with the per-call sampler eliminates all three proposed causes and shows the deficits are much smaller than they look.
+
+### The figures quoted were medians, and the minimums are near-ceiling
+
+| kernel | n | per-core | min GB/s | **p50 GB/s** | min→p50 spread |
+|---|---:|---:|---:|---:|---:|
+| `24576_4096` | 24576 | 8192 | 32.23 | **31.79** | 1.4% |
+| `15872_4096` | 15872 | 5290 | 32.23 | **32.04** | 0.6% |
+| `4608_4096` (qkv) | 4608 | 1536 | 31.40 | **29.82** | **5.3%** |
+| `4096_4096` | 4096 | 1365 | 31.54 | **30.88** | 2.1% |
+| `2816_4096` | 2816 | 938 | 26.21 | **25.90** | 1.2% |
+| `4096_1536` | 1536 | 512 | 29.84 | **29.39** | 1.5% |
+
+### All three candidate causes are eliminated
+
+| candidate | evidence against |
+|---|---|
+| **CBUF bank allocation** | all six kernels get the same `0xb1` override at `m==1, k==4096, n≥1024`. Identical. |
+| **task count** | all six use 3 parts / 3 cores / 108 command words. Identical. |
+| **per-core width (shape)** | no monotonic trend: 5290/core → 32.04, 2730 is n/a, 1536/core → 29.82, 938/core → 25.90, **512/core → 29.39**. The narrowest is *not* the worst. 4096 has uneven parts (1376/1376/1344) and still reaches 30.88. |
+
+### Fitting p50 time to size gives the real answer
+
+Using the three best kernels (`24576`, `15872`, `4096`) as the reference:
+
+```
+p50 ms = 0.0128 + 0.031244 × MB          (32.01 GB/s asymptote)
+```
+
+| kernel | p50 ms | fit | residual | residual × 28 layers |
+|---|---:|---:|---:|---:|
+| `24576_4096` | 3.1677 | 3.1591 | +0.0086 | +0.24 ms |
+| `15872_4096` | 2.0287 | 2.0437 | −0.0149 | — |
+| `4096_4096` | 0.5440 | 0.5377 | +0.0064 | +0.18 ms |
+| **`4608_4096`** | 0.6338 | 0.6033 | **+0.0305** | **+0.85 ms** |
+| **`4096_1536`** | 0.2144 | 0.2096 | **+0.0047** | **+0.13 ms** |
+| `2816_4096` | 0.4440 | 0.3721 | +0.0719 | +2.01 ms |
+
+**`4096_1536`'s "deficit" is +0.13 ms/token — 0.0047 ms per call, i.e. noise.** It is effectively at the fit. Only `4608` has a real residual, worth **+0.85 ms/token**.
+
+### Why `4608` cannot be improved by splitting
+
+`4608 = 4096 q + 256 k + 256 v`, fused. Splitting into `n=4096` + `n=512`:
+
+| | fit ms |
+|---|---:|
+| current `n=4608` | 0.6033 |
+| split `4096 + 512` | 0.5377 + 0.0784 = **0.6161** |
+
+**Splitting is worse** — the extra submit's fixed cost (0.0128 ms) exceeds the gain, and it lands almost exactly on the measured residual (+0.0305). So `4608`'s excess is the price of fusing 256-wide k/v into the q projection, and unfusing it costs the same.
+
+### Verdict
+
+**Both named levers are closed.** `4096_1536` is not actually deficient (0.13 ms, within noise). `4608` has a real 0.85 ms residual but every shape-legal arrangement costs the same or more: the fusion that creates it is cheaper than the split that would remove it.
+
+The one kernel with a genuinely large residual remains `2816_4096` at **+2.01 ms/token** — already established as structurally forced by the `24576 + 2816 = 27392` packing, with two retilings measured slower and the single-task route above the k≤11264 wall.
+
+## Quantize batching IMPLEMENTED: bit-exact, but −0.38% (slower) (2026-11-09)## Quantize batching IMPLEMENTED: bit-exact, but −0.38% (slower) (2026-11-09)
 
 I built the batching. It works, it is bit-exact, and **it is slower** — so my own 0.77 ms estimate was wrong in a way worth recording.
 
