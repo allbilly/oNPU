@@ -1081,6 +1081,25 @@ Holding today's host phase (9.91 ms) constant:
 
 An earlier session tried mirroring RKLLM's 3-thread dispatch with 3×8192-wide tasks and measured **+5.8% NPU throughput cost** — because three narrower tasks pay the fixed term three times. That result is consistent with this model and is the reason the lever must be **wider** tasks, not more threads. Whether the 226 submissions can be merged is the open question: 8.1 per layer against 28 layers implies roughly 7 non-GEMM submissions per layer alongside the weight-streaming GEMMs, and each merge must respect dependency order and the CBUF/depth limits that already forced wide-K `down` to be abandoned (k=13696 in one task was hardware-rejected with a job timeout).
 
+### What 64–90% pass-through actually buys, kernel by kernel
+
+| label | ms | wall if removed @64% | @90% |
+|---|---:|---:|---:|
+| `rockchip_cpu_attention` | 1.350 | 203.69 | 203.34 |
+| `rockchip_quantize` | 1.219 | 203.77 | 203.45 |
+| `E_1024_4` (RoPE) | 1.106 | 203.84 | 203.55 |
+| `gated_activation_vector` | 1.104 | 203.84 | 203.56 |
+| `dequantize` | 0.705 | 204.10 | 203.92 |
+| `E_32_32_2_2` | 0.499 | 204.23 | 204.10 |
+| COPY (all) | 0.874 | 204.32 | 203.76 |
+| rest | 0.589 | 204.41 | 204.06 |
+| **ALL host** | **7.446** | **199.78** | **197.85** |
+| RKLLM | — | 198.27 | 198.27 |
+
+**No single host kernel is worth more than 1.2 ms even at 90% pass-through**, and the largest possible win — deleting all of them — lands at 197.85 ms against RKLLM's 198.27, a 0.21% margin. That is inside the 0.0021 ratio sd of the soak, i.e. not resolvable as a win.
+
+So the corrected position is: host work *is* on the critical path at 64–90%, which un-does the "capped at +1.20%, therefore forget host" reasoning — but the sum of all host work is still only 7.4 ms against a 6.3 ms gap, and no individual item exceeds 1.4 ms. **Host remains a real but individually-insufficient route**, and closing it requires essentially all of it, not one kernel.
+
 ## CORRECTION 2: host work is 64–90% on the critical path — "largely absorbed" was wrong (2026-11-09)
 
 An earlier section of this document concluded that host work is "overlapped, not serial", and that host elimination therefore "tops out at +1.20%". **That conclusion is wrong**, and it was reached by conflating two different quantities.
