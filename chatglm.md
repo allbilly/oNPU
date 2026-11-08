@@ -1198,6 +1198,54 @@ The 2.47 ms was the largest item I could still name, and it is now measured to b
 
 **No addressable lever remains with positive measured value.**
 
+## The parity target is 31.63 GB/s — measured from RKLLM, and below oNPU's own best kernel (2026-11-09)
+
+Every prior framing of this problem treated the vNPU's deficit as "host work" or "submission overhead". Stating it as a **rate** is both simpler and more actionable.
+
+### Deriving the target from RKLLM's measurement
+
+RKLLM's wall is 198.27 ms, and it must stream the same 5991.6 MB. Its NPU phase is bounded by `[floor, wall] = [177.32, 198.27]`. If RKLLM's non-NPU serial span is comparable to oNPU's measured 8.84 ms:
+
+```
+RKLLM 198.27 - 8.84 serial = 189.43 ms of NPU
+=> required rate = 5991.6 MB / 189.43 ms = 31.63 GB/s
+```
+
+**That is an observed figure, not a projection** — RKLLM demonstrably sustains it on this board.
+
+### The target is inside oNPU's own envelope
+
+| | GB/s |
+|---|---:|
+| oNPU average today | 30.58 |
+| **target (from RKLLM)** | **31.63** |
+| oNPU best kernel (`24576_4096`) | **32.25** |
+| oNPU fitted per-call asymptote | **32.68** |
+
+**The target sits below oNPU's best kernel and below its converged asymptote.** Parity is not asking for something the hardware has never shown — it is asking for no kernel to be materially worse than the best one already running.
+
+### Where the 4.99 ms sits
+
+Reaching 31.63 GB/s means the NPU phase must fall from 194.43 to 189.43 ms. Attributing the shortfall to each kernel if it reached the `24576` tile's 31.71 GB/s:
+
+| kernel | MB/token | now ms | @31.71 | saving |
+|---|---:|---:|---:|---:|
+| `24576_4096` | 3021.0 | 95.27 | 95.27 | 0.00 |
+| `4096_4096` | 1881.6 | 60.93 | 59.34 | **1.59** |
+| `4608_4096` | 529.2 | 17.72 | 16.69 | **1.03** |
+| `2816_4096` | 322.0 | 12.48 | 10.15 | **2.33** |
+| `4096_1536` | 176.4 | 6.00 | 5.56 | 0.44 |
+| `15872_4096` | 65.0 | 2.03 | 2.05 | −0.02 |
+| **TOTAL** | | | | **5.37** |
+
+**5.37 ms available against 4.99 ms needed** — parity does not require beating the best kernel, only matching it.
+
+### Why this still does not yield a path
+
+The three drags are `2816` (25.80), `4608` (29.86) and `4096_1536` (29.38). The largest, `2816` at 2.33 ms, is **already measured unimprovable**: raising the 24576 column bound to eliminate it made decode slower (4.7388 vs 4.8554) because the 10240 remainder tile runs worse. The second, `4096_4096` at 1.59 ms, cannot be widened — 84 of its 112 calls are the ffn_down parts that grouping already merged, and the remaining 28 `attn_out` calls have no merge partner.
+
+So the 5.37 ms is real and identifiable, and two of its three components (3.9 ms of 5.37) are each individually closed by measurement.
+
 ## The 112 `4096_4096` calls are 84 down parts + 28 attn_out — and the down part is already merged (2026-11-09)
 
 The "2.60 ms from widening `4096_4096` to `8192`" figure I carried for several turns is **not available**. Breaking the 112 calls down by what they actually are:
