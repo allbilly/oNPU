@@ -184,49 +184,71 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-## The 2-part `ffn_down` port: four gates cleared, blocked at the NPU submit (2026-11-09)
+## The 2-part `ffn_down` port: RUNS end-to-end, is faster, and corrupts output (2026-11-09)
 
-I built the port behind `ONPU_INT8_SPLIT_STEP` / `ONPU_INT8_WIDEK_MAX` as instructed. It advanced further than before, and the remaining blocker is now precisely located.
+The port is complete and measured. It works mechanically, it is slightly faster, and **it produces wrong tokens** — which is precisely the non-bit-exact divergence that needs sign-off, now quantified rather than predicted.
 
-### Gates, and what each required
+### The blocker found by instrumentation, not guessing
 
-| # | gate | blocker | resolved |
-|---|---|---|---|
-| 1 | `supported_depth(k)` | rejected k>4096 | flag-gated to 11264 |
-| 2 | `0xb1` CBUF override | gated on `k==4096` | widened to `k<=WIDEK_MAX` |
-| 3 | split step | hardcoded 4096 | `ONPU_INT8_SPLIT_STEP` |
-| 4 | `wide_swiglu_supported` | `tuple(p.depth…)==(4096,4096,4096,1408)` | accepts `(8192,5504)` |
-| 5 | `_pack_projection` | `any(not 1<=depth<=4096 …)` | widened to the split step |
+Patching the wrong module was my earlier mistake: `rockchip_gelu_ffn.py:12-13` does `from ...rockchip_int8 import raw_int8_matmul`, so line 598 resolves the name from **gelu_ffn's own globals**. Patching `rockchip_int8.raw_int8_matmul` did nothing. Patching `rockchip_gelu_ffn.raw_int8_matmul` immediately produced the geometry:
 
-After gate 5 the fused FFN **did** re-engage:
+| rows | cols | k | weight shape | payload | count |
+|---:|---:|---:|---|---:|---:|
+| 64 | 12288 | 4096 | (768,128,32,32) | 262400 | 112 |
+| 64 | 2816 | 4096 | (88,128,32,32) | 262400 | 56 |
+| **64** | 4096 | **8192** | (128,256,32,32) | 524544 | 56 |
+| **64** | 4096 | **5632** | (128,176,32,32) | 360704 | 56 |
+
+**`rows=64`, not 1.** My isolated probe had validated `m=1` only. The fused FFN pack submits a 64-row batch, and at `m=64` the CBUF formula collapses for k>4096:
+
+| m | k | groups | banks |
+|---:|---:|---:|---|
+| 64 | 4096 | 8 | 0x48 |
+| 64 | 8192 | 16 | **0x1b (floor)** |
+| 64 | 5632 | 11 | **0x1b (floor)** |
+
+The `0xb1` override was gated on `m==1`, so it never applied. Extending it to `m==64` under the wide-K flag removed the timeout.
+
+### The result, measured
+
+| arm | tok/s |
+|---|---:|
+| baseline (same session) | 4.8386 / 4.8569 |
+| **2-part wide-K** | **4.8824 / 4.8835** |
+
+**+0.67% and it runs.** `fused_swiglu_ffn_blocks` = 28 (the fused path engaged).
+
+### But the output is wrong, at the first token
 
 ```
-"fused_swiglu_ffn_blocks": 28
+reference : [6181, 290, 267, 1603, 5611, 2116, 1580, 906, 3013, 30994, 918, 2]
+wide-K    : [55279, 259, 30910, 8149, 30939, 3483, 30910, 30910, 30910, 30910, 30910, 13]
 ```
 
-That is real progress — every previous attempt died with `fused_swiglu_ffn_blocks: 0`.
+**Divergence at token index 0.** That is not rounding drift — the very first generated id changes, and the sequence then degenerates into a repeated token. So the regrouped quantization does not merely perturb numerics; **it produces incoherent output.**
 
-### Where it stops
+### Why, and what it means
 
-With the fused path engaged at 28 blocks, the run ends in `TimeoutError`. The primitive geometry is not the problem — both part widths were verified exact in isolation:
+`down` = 13696 splits arithmetically exactly (`8192 + 5504`), and padding is consistent (5504 → 5632 on both activation and weight). The change is the **activation-scale grouping**: two scale sets over (8192, 5632) instead of four over 4096. Because the `ffn_down` projection sums its k-parts, different scale boundaries change every dot product in that sum, and the residual stream diverges immediately.
 
-| k | n | isolated result |
-|---:|---:|---|
-| 8192 | 4096 | **exact** |
-| 5632 | 4096 | **exact** |
+**The measured +0.67% is therefore not a usable result.** It is a different — and broken — computation.
 
-So the isolated primitive is fine and the model path submits something different. I attempted to instrument `raw_int8_matmul` to capture the submitted `(rows, columns, k)`, but the module binds the symbol at import so the monkeypatch did not take, and the failing submit was never printed. **That instrumentation is the next concrete step** — it is a small problem (bind before import, or patch at the module attribute the call site resolves), and it will name the exact geometry that hangs.
+### Verdict
 
-### State
+| question | answer |
+|---|---|
+| Does the 2-part port run? | **yes** |
+| Is the fused FFN engaged? | **yes, 28 blocks** |
+| Is it faster? | **yes, +0.67%** |
+| Is the output correct? | **no — diverges at token 0, degenerates** |
 
-- Port built and flag-gated; **5 gates cleared**, `fused_swiglu_ffn_blocks` reaches **28**
-- Isolated primitives at 8192 and 5632 **exact**
-- Model run **times out** on a submit whose geometry is not yet identified
-- **All changes reverted**; tree verified working: decode **4.8396 / 4.8500 tok/s**, `generated_ids` matching, `test_rockchip_int8` + `test_rockchip_replay_guards` **36 passed**
+Reverted; baseline verified bit-exact (**4.8386 / 4.8569**, ids matching).
 
-**No win claimed** — as instructed, regrouped quantization needs sign-off before any result is asserted, and there is no measurement to claim yet.
+**This is the sign-off question answered by measurement rather than argument:** regrouping to 2 scale blocks does not preserve output quality. It would need either (a) explicit acceptance of a different model, or (b) 4 scale blocks retained while still merging the submits — i.e. a grouped PC chain with per-4096-block scales, which is what `ONPU_GROUPED_DECODE_DOWN` already does and which delivered only 0.1 ms of wall.
 
-## Benchmark tree RESTORED: 9 red tests now pass (2026-11-09)## Benchmark tree RESTORED: 9 red tests now pass (2026-11-09)
+**So wide-K as a route to parity is closed on correctness, not just speed.**
+
+## Benchmark tree RESTORED: 9 red tests now pass (2026-11-09)## Benchmark tree RESTORED: 9 red tests now pass (2026-11-09)## Benchmark tree RESTORED: 9 red tests now pass (2026-11-09)
 
 The damage I did by overwriting `rockchip_replay.py` in the uncommitted benchmark tree is repaired. Root cause of each remaining failure and the fix:
 
