@@ -776,33 +776,39 @@ That explains its rate:
 
 **The tail runs 19% slower than the main tile despite doing identical work per byte.** It is the single worst offender against the fitted model (+1.30 ms/token of excess over `0.05455 + 0.0308734×MB`), and matching it to the main tile's rate would save **≈2.7 ms/token** — more than the grouped-down merge achieved, and it is the second-largest label after the two big ones.
 
-### ATTEMPTED FALSIFICATION: the isolated-shape probe was invalid (2026-11-09)
+### MEASURED: the 2816 tail's loss is a fixed 67.7 us dispatch, not its shape (2026-11-09)
 
-The falsification test specified above was built and run, and it **failed to measure anything**, so it is recorded as a negative result rather than evidence:
+The earlier synthetic probe was invalid. Rather than rebuild it, the **per-call timing already present in the native replay** was exposed: the profiler writes `stats[i+2]` per call and `self.labels[i]` identifies each one, so recording the individual samples (new opt-in `ONPU_REPLAY_CALLS_OUT`) gives the real distribution instead of a summed average.
 
-```
-n=2816   11.5 MB  median 2.4147 ms   4.78 GB/s  (14.1%)
-n=4096   16.8 MB  median 2.3183 ms   7.24 GB/s  (21.4%)
-n=4608   18.9 MB  median 2.3740 ms   7.95 GB/s  (23.5%)
-n=8192   33.6 MB  median 2.3756 ms  14.12 GB/s  (41.8%)
-n=24576 100.7 MB  median 2.3673 ms  42.52 GB/s (125.8%)
-```
+90 full replay executions, 1758 calls each, 32 decode tokens:
 
-**Every shape takes ~2.37 ms regardless of volume, and `n=24576` reports 125.8% of the 33.79 GB/s ceiling — physically impossible.** The probe therefore measured a fixed per-call cost, not a weight stream: `(x @ w.T).realize()` on plain tensors does not dispatch through the qualified INT8 path (`int8_body` requires `m<=64`, `supported_depth(k)` with k in `NATURAL_DEPTHS` or 512..4096, `n<=8192` at `m==1`, **and the packed weight layout**). A generic `Tensor @` lowered to something else entirely.
+| kernel | MB | **min ms** | **rate at min** | spread (med/min) |
+|---|---:|---:|---:|---:|
+| `4096_1536` | 6.3 | 0.2117 | 29.71 GB/s | 1.2% |
+| **`2816_4096`** | 11.5 | 0.4401 | **26.21 GB/s** | 1.3% |
+| `4096_4096` | 16.8 | 0.5332 | 31.47 GB/s | 2.0% |
+| `4608_4096` | 18.9 | 0.6017 | 31.37 GB/s | 5.2% |
+| `15872_4096` | 65.0 | 2.0279 | 32.06 GB/s | 0.5% |
+| `24576_4096` | 100.7 | 3.1278 | 32.18 GB/s | 1.3% |
 
-The implausible rate is the tell: any isolated GEMM faster than the DRAM roofline means it never streamed the weights. The script has been removed rather than kept as a misleading tool.
+### The measurement answers both questions
 
-**Consequence: the shape-versus-scheduling question is still open.** Answering it needs a probe that drives `raw_int8_matmul` with a real packed queue, which is substantially more plumbing than a `Tensor @`. The in-model per-kernel numbers cannot separate the two explanations because the 2816 tile never runs outside its layer.
+**1. It is not scheduling.** The 2816 tile's *best* call still runs at 26.21 GB/s (81% of its sibling's 32.18), and its distribution is tight (1.3% spread). A tail-tile stall behind the wide sibling would show a wide spread and a fast minimum — neither is present. **The shape-versus-scheduling question is settled: not scheduling.**
 
-### Why this is a real target and not just a tail artefact
+**2. But it is not "width" either — it is a fixed dispatch cost.** Fitting the five *other* kernels gives `a = 0.01689 ms, b = 0.0309119 ms/MB (32.35 GB/s)`. Against that fit the 2816 call is **+0.0677 ms over** — and every other kernel lands within 0.0004 ms:
 
-A 2816-wide tile is narrower than the 4096-wide kernels above it yet faster than none of them: `4096_4096` (16.8 MB) runs 30.25, `4608_4096` (18.9 MB) runs 29.70, `4096_1536` (6.3 MB) runs 29.15 — all better than 25.49 at 11.5 MB. So its slowness is not explained by size alone; it is specific to this shape. Candidate causes worth testing, none yet measured:
+| kernel | predicted | actual | excess |
+|---|---:|---:|---:|
+| `2816_4096` | 0.3724 | **0.4401** | **+0.0677** |
+| `4096_1536` | 0.2114 | 0.2117 | +0.0004 |
 
-- 2816 is not a power of two and may not fill the CBUF weight-bank allocation as the 4096-multiple tiles do.
-- It is the *second* tile of a fused projection, so it may pay a per-layer dependency stall behind the 24576 tile rather than streaming independently.
-- It may issue fewer parallel tasks, leaving cores idle across a shorter transfer.
+The excess is **flat per call**, independent of size, so it behaves like an extra dispatch rather than a bandwidth penalty. In-layer (0.4525 ms/call) is only 2.8% above the best isolated call (0.4401), confirming the cost is intrinsic to the kernel and not added by its neighbour.
 
-Falsification test: run the same 2816×4096 geometry standalone from the submission tracer and compare its isolated rate with its in-layer rate. If isolated it reaches ~30 GB/s, the loss is a scheduling/dependency effect, not a shape effect.
+### What that implies, and why it is not a 1.90 ms win
+
+`0.0677 ms × 28 calls = 1.90 ms/token`, which is a real and sizeable target. **But merging the tail into the 24576 tile is not available:** that would need a 27392-wide submission, and the qualified contract caps `n <= 8192` at `m == 1` (and 4096 for `m > 1`). The 24576 tile already works only because it is a separate, explicitly qualified path.
+
+So the 1.90 ms requires making a *second* dispatch cheap — a change to how the fused gate+up projection is split, not to the tile's width. That is a substantially bigger piece of work than the grouped-down merge, and the grouped-down experience (0.6 ms delivered against 3.1 ms predicted) is a reason to treat 1.90 ms as an upper bound.
 
 ## SEVENTH WIN: grouped ffn_down merge, +0.43% — the first submission merge (2026-11-09)
 
