@@ -184,7 +184,59 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-## Two untested levers measured: cores=1 is −44.8%, quantize batching is +0.77 ms (2026-11-09)
+## Quantize batching IMPLEMENTED: bit-exact, but −0.38% (slower) (2026-11-09)
+
+I built the batching. It works, it is bit-exact, and **it is slower** — so my own 0.77 ms estimate was wrong in a way worth recording.
+
+### The premise was wrong
+
+I had said the four parts "each re-quantize the same activation row". They do **not**: `RockchipInt8SplitLinear.npu` slices **disjoint k-chunks**:
+
+```python
+values = [part.npu(x[...,i*4096 : i*4096+part.depth]) for i,part in enumerate(self.parts)]
+```
+
+Those are four different 4096-wide blocks of a 13696-deep row, not the same row four times. My microbenchmark had batched four *identical* rows, which is why it showed 1.21 → 0.45 ms. Measured against the real profile the fusible saving was **0.384 ms/token**, not 0.77.
+
+### Implementation
+
+Behind `ONPU_INT8_BATCH_QUANTIZE`: stack the four blocks as four rows, one `quantize(flat, 4096)` launch, then rebuild each part's payload from its slice of the stacked codes and its own scale row. Required getting right:
+
+| detail | fix |
+|---|---|
+| per-part header size | `round_up(rows*4,64)` for the part, not the 4-row `big_header` |
+| per-part k | the tail is k=1536, so slice `codes_i[:,:k_i]` — a full 4096-wide block is rejected |
+| scales | real per-part scale row bitcast into the header, not `Tensor.empty` |
+
+**Result: bit-exact.** `generated_ids` = `[6181, 290, 267, 1603, 5611, 2116, 1580, 906, 3013, 30994, 918, 2, ...]` matching the reference exactly. Quantize calls dropped **227 → 143** per token, `fused_swiglu_ffn_blocks` = 28.
+
+### But it is slower
+
+| round | base | batch_quant | delta |
+|---|---:|---:|---:|
+| 1 | 4.8576 | 4.8461 | −0.24% |
+| 2 | 4.8627 | 4.8375 | −0.51% |
+| median | 4.8602 | **4.8418** | **−0.38%** |
+
+The reason is visible in the profile: the payload rebuild introduced **new elementwise kernels** that did not exist before —
+
+| new label | ms (whole run) |
+|---|---:|
+| `E_4096_2_2` | 29.97 |
+| `E_1040_2_2` | 22.46 |
+| `E_400_2_2` | 3.12 |
+| `E_512_3` | 0.37 |
+| **total new** | **55.9** |
+
+That is the `pad_to` / slice / `cat` overhead of reassembling four payloads from a stacked buffer, and it exceeds the 0.384 ms/token × 90 tokens ≈ 35 ms of saved launches. **Net loss.**
+
+### Verdict
+
+**Closed.** The batching is real, exact, and negative. Removing 84 launches is worth less than the data movement needed to feed them from one buffer — because the four blocks are disjoint and the payload layout is per-part anyway.
+
+Reverted; tree verified: decode **4.8324 / 4.8698**, ids matching, 36 tests passed.
+
+## Two untested levers measured: cores=1 is −44.8%, quantize batching is +0.77 ms (2026-11-09)## Two untested levers measured: cores=1 is −44.8%, quantize batching is +0.77 ms (2026-11-09)
 
 I had called this blocked. That was wrong — these were available and unmeasured.
 

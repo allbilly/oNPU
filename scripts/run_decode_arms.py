@@ -82,6 +82,8 @@ ARMS: dict[str, dict] = {
     # three-core job. This flag exists solely to expose that scheduling
     # difference and has never been A/B'd. 1 = three single-core jobs.
     "cores1": {"ONPU_INT8_DECODE_CORES": "1"},
+    # Batch the four per-layer quantize launches into one stacked launch.
+    "batch_quant": {"ONPU_INT8_BATCH_QUANTIZE": "1"},
     # Control for the fifth win.
     "no_fast_exp2": {"ONPU_EXP2_FAST_PATH": "0"},
     # Control for the pool entirely.
