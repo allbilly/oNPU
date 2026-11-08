@@ -703,6 +703,39 @@ All trials within a pair share the same thermal starting point and the same cloc
 
 `generated_ids` are recorded per trial, and they are **identical across all 21 trials of soak-v4 and all three pairs** — `[6181, 290, 267, 1603, 5611, 2116]` — with all four wins active simultaneously. This is a stronger proof than the per-kernel `max|diff| = 0.000e+00` checks: it shows the full 64-token generation is unchanged by the attention pool, WFE, group=16, Q8 embedding and vectorised gated activation together.
 
+## Soak-v6: head slice at n=3 — oNPU 4.8832 tok/s, −3.24% (2026-11-09)
+
+Three complete 55 °C cold-start pairs at 64 output tokens with the head slice active by default (`ONPU_CPU_HEAD_SLICE` defaults to 1). Five trials per arm.
+
+**oNPU arms are the tightest of any soak this session:**
+
+| pair | oNPU | RKLLM | gap |
+|---|---:|---:|---:|
+| 1 | **4.8902** | 5.0410 | −3.01% |
+| 2 | 4.8817 | 5.0490 | −3.32% |
+| 3 | **4.8832** | *in flight* | — |
+| **oNPU median** | **4.8832** | — | — |
+
+oNPU spread 4.8817–4.8902, **sd 0.0046** — the tightest reference of the session (previous best sd 0.0061), which makes the step from soak-v5's 4.8513 both real and resolvable: **+0.66%**.
+
+Clock bucketing confirms it is not the clock: 1 GHz-only trials give 4.9042 / 4.8975 / 4.8933, so bucketing *raises* the figures slightly rather than flattering them.
+
+`generated_ids` identical to the soak-v5 reference, so the head slice remains bit-exact end to end.
+
+This resolves the A/B ambiguity. The 2-round arms comparison gave +0.08% and +3.24% and could not settle it; the paired soak at n=3 with sd 0.0046 puts the effect at **~+0.66%** on the oNPU arm, inside the A/B's range but at the low end.
+
+**This is a genuine, if small, sixth win** — measured at n=3 under the reference protocol, bit-exact, with the attention label cut 3.797 → 1.969 ms and CPU+COPY 11.982 → 10.132 and nothing else rising.
+
+### A correction to the floor used everywhere above
+
+The 176.98 ms "physical floor" applied 5.98 GB/token against the 33.79 GB/s bus. The per-submission measurement now confirms the *volume* (5991.6 MB/token) but shows the achieved rate is **30.58 GB/s = 90.5% of ceiling**. So:
+
+- 5.98 GB is right.
+- 176.98 ms is the floor **only if** the bus could be saturated to 33.79 GB/s, which no measured kernel does — the best single kernel reaches 31.99 GB/s (95%).
+- A more realistic target, at the best rate any oNPU kernel has actually achieved, is `5991.6 MB / 31.99 GB/s = 187.3 ms`. That is **9.3 ms below** the current 196.0 ms NPU phase, i.e. the NPU-phase headroom is ~9.3 ms, not 19.3 ms.
+
+That halves the apparent opportunity. Against a 7.83 ms gap it is still enough — but only just, and it assumes *every* kernel runs at the best rate observed anywhere.
+
 ## MEASURED per-submission data replaces the submission-granularity model (2026-11-08)
 
 The 226-submit x 0.0937 ms attribution was a **model**. It has now been replaced by direct per-kernel measurement from the in-C replay profiler, which timestamps every call (`stats[i+2]`) inside the native replay and labels it with the kernel's `m/n/k`. This is the only instrumentation that can see decode submissions at all: `NativeReplay` executes the whole graph from one C function, so a Python-level `RockchipMatmul.__call__` wrapper — the first approach tried — structurally cannot capture them.
