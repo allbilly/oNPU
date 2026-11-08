@@ -154,7 +154,8 @@ Six wins, all bit-exact, +8.28%, gap 22.0 → 6.20 ms. Each verified with
 |---|---:|---|
 | submit floor (227 → fewer) | +0.87% | 0.1 ms of 8.24 ms captured |
 | widen `4096`→`8192` | 0.00 ms | **empty** — 84 of 112 calls already merged; 28 `attn_out` have no partner |
-| eliminate `2816` tail | 2.47 ms | **−1.0%, slower** (4.7388 vs 4.8554), bit-exact, reverted |
+| eliminate `2816` tail — raise n-cap to 27392 | 2.47 ms | **slower** (4.7388 vs 4.8554), bit-exact, reverted |
+| eliminate `2816` tail — split `13696+13696` | −0.06 to −3.2 ms | **slower** (4.7881 vs 4.8554), bit-exact, reverted |
 | host work (all of it) | +0.47% | best 0.6 ms in 5 attempts |
 | norm+quant fusion | 1.4 ms | **segfault** at rows=1 |
 | typical-vs-best spread | 3.73 ms | thermal/scheduling variance, not code |
@@ -163,10 +164,20 @@ Six wins, all bit-exact, +8.28%, gap 22.0 → 6.20 ms. Each verified with
 requirement.** The three largest items — `2816` at 2.33 ms, `4096_4096` at 1.59 ms, and
 the spread at 3.73 ms — are each individually closed:
 
-- **`2816` (2.33 ms) is structurally forced.** It exists because `27392 − 24576 = 2816`
-  and the decode column bound is 24576. I raised that bound in all four sites
-  (`rockchip.py:166`, quantize rows, matmul `n`, chunk limit), and the result **runs,
-  is bit-exact, and is slower** — the 10240 remainder tile beats nothing.
+- **`2816` (2.33 ms) is structurally forced, and two independent retilings both lose.**
+  It exists because `27392 − 24576 = 2816`.
+
+  1. **Raise the n-cap to 27392** (all four sites: `rockchip.py:166`, quantize rows,
+     matmul `n`, chunk limit). Runs, bit-exact, **slower**: 4.7388 vs 4.8554. The
+     10240 remainder tile beats nothing.
+  2. **Split as `13696 + 13696`** — both legal under the *existing* `n ≤ 24576` cap
+     with k=4096, so no bound needed raising. Runs, bit-exact, **slower**: 4.7881 vs
+     4.8554. The 13696 tile appears but the 24576 tile does not disappear, so the
+     split is partial and adds a tile without removing one.
+
+  Prediction for case 2 was rate-sensitive: it wins above 31.0 GB/s and loses below.
+  Measured, the 13696 tile does not reach that. **The `24576 + 2816` packing is
+  already the optimum of the shapes available.**
 - **`4096_4096` (1.59 ms) cannot be widened.** 84 of its 112 calls are `ffn_down`
   parts that `ONPU_GROUPED_DECODE_DOWN` already merged (measured 30.98–31.09 GB/s),
   and the 28 `attn_output` calls are a single projection with no partner.
