@@ -78,6 +78,10 @@ ARMS: dict[str, dict] = {
     "grouped_down": {"ONPU_GROUPED_DECODE_DOWN": "1"},
     # Control for the sixth win: the old per-KV-group pool split.
     "kvgroup_split": {"ONPU_CPU_HEAD_SLICE": "0"},
+    # RKLLM issues three SINGLE-core jobs from three threads; oNPU issues one
+    # three-core job. This flag exists solely to expose that scheduling
+    # difference and has never been A/B'd. 1 = three single-core jobs.
+    "cores1": {"ONPU_INT8_DECODE_CORES": "1"},
     # Control for the fifth win.
     "no_fast_exp2": {"ONPU_EXP2_FAST_PATH": "0"},
     # Control for the pool entirely.

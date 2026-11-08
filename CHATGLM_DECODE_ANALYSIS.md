@@ -184,7 +184,60 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-## The proposed "group 8192+5504 with 4096 scales" step is self-contradictory (2026-11-09)
+## Two untested levers measured: cores=1 is −44.8%, quantize batching is +0.77 ms (2026-11-09)
+
+I had called this blocked. That was wrong — these were available and unmeasured.
+
+### Lever 1: `ONPU_INT8_DECODE_CORES=1` — decisively negative
+
+The flag exists to expose RKLLM's three-single-core-job scheduling and had never been A/B'd. Making it run required finding a guard mismatch:
+
+```
+_matmul_parts: n <= (8192 if m==1 else 4096) * cores
+```
+
+| tile | cores=1 | cores=3 |
+|---|---|---|
+| gate+up n=24576 | **rejected** (limit 8192) | ok, 3 parts |
+| qkv n=4608 @ m=1 | ok | ok |
+| down n=4096 | ok | ok |
+| tail n=1536 | ok | ok |
+| **qkv n=4608 @ m=64** (prefill) | **rejected** (limit 4096) | ok |
+
+The last row was the real blocker and only surfaced once I put the geometry into the error message: a cores=1 descriptor at `m=64, n=4608` exceeds the 4096 prefill cap. A per-shape fallback (`ONPU_INT8_CORES1_SHAPE_FALLBACK`) lets the model run by using 3 cores for shapes that cannot fit 1.
+
+**Result:**
+
+| arm | tok/s |
+|---|---:|
+| cores=3 (default) | **4.8524 / 4.8559** |
+| cores=1 | **2.6793 / 2.6809** |
+
+**−44.8%.** cores=1 runs each GEMM on one NPU core serially; RKLLM's three single-core jobs are issued *concurrently* from three threads. Setting the core count to 1 does not reproduce that — it just narrows the weight stream 3×. **Closed, decisively.**
+
+### Lever 2: batching the redundant `rockchip_quantize` launches — +0.77 ms
+
+Profiling one layer shows runs of consecutive quantize calls, e.g. positions 106–109, each ~5.8 µs, immediately followed by 4 copies and 4 × `4096_4096` GEMMs. That is `RockchipInt8SplitLinear`: its 4 parts each quantize **the same activation row** separately, because each part is an independent `RockchipInt8Linear` with `depth=4096`.
+
+Measured cost of the redundancy (CPU side, 300 reps):
+
+| | ms |
+|---|---:|
+| 4 separate quantize launches | **1.2146** |
+| 1 batched launch (4 rows) | **0.4483** |
+| **saving** | **0.766 ms/token** |
+
+`quantize()` already supports `rows>1`, so the fix is to quantize the concatenated activation once and share the payload across the four parts.
+
+**This is the one measured, positive, exact-by-construction lever left.** 0.77 ms against a 6.20 ms gap is 12% of it — not parity, but it is real and bit-exact, unlike the regrouped-quantization port.
+
+Not yet implemented: it touches `RockchipInt8SplitLinear`, which is also the class the fused FFN and grouped path depend on, so it needs care and a full test pass rather than a rushed edit at the end of a session.
+
+### State
+
+Tree clean, decode **4.8742 / 4.8523**, `generated_ids` matching, 36 tests passed.
+
+## The proposed "group 8192+5504 with 4096 scales" step is self-contradictory (2026-11-09)## The proposed "group 8192+5504 with 4096 scales" step is self-contradictory (2026-11-09)
 
 The next step proposed was: *"Extend `ONPU_GROUPED_DECODE_DOWN` to cover the 8192+5504 split so per-4096-block activation scales are preserved while the submits merge in one grouped PC chain (exactness by construction)."*
 
