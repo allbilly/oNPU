@@ -184,7 +184,49 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-## Benchmark tree RESTORED: 9 red tests now pass (2026-11-09)
+## The 2-part `ffn_down` port: four gates cleared, blocked at the NPU submit (2026-11-09)
+
+I built the port behind `ONPU_INT8_SPLIT_STEP` / `ONPU_INT8_WIDEK_MAX` as instructed. It advanced further than before, and the remaining blocker is now precisely located.
+
+### Gates, and what each required
+
+| # | gate | blocker | resolved |
+|---|---|---|---|
+| 1 | `supported_depth(k)` | rejected k>4096 | flag-gated to 11264 |
+| 2 | `0xb1` CBUF override | gated on `k==4096` | widened to `k<=WIDEK_MAX` |
+| 3 | split step | hardcoded 4096 | `ONPU_INT8_SPLIT_STEP` |
+| 4 | `wide_swiglu_supported` | `tuple(p.depth…)==(4096,4096,4096,1408)` | accepts `(8192,5504)` |
+| 5 | `_pack_projection` | `any(not 1<=depth<=4096 …)` | widened to the split step |
+
+After gate 5 the fused FFN **did** re-engage:
+
+```
+"fused_swiglu_ffn_blocks": 28
+```
+
+That is real progress — every previous attempt died with `fused_swiglu_ffn_blocks: 0`.
+
+### Where it stops
+
+With the fused path engaged at 28 blocks, the run ends in `TimeoutError`. The primitive geometry is not the problem — both part widths were verified exact in isolation:
+
+| k | n | isolated result |
+|---:|---:|---|
+| 8192 | 4096 | **exact** |
+| 5632 | 4096 | **exact** |
+
+So the isolated primitive is fine and the model path submits something different. I attempted to instrument `raw_int8_matmul` to capture the submitted `(rows, columns, k)`, but the module binds the symbol at import so the monkeypatch did not take, and the failing submit was never printed. **That instrumentation is the next concrete step** — it is a small problem (bind before import, or patch at the module attribute the call site resolves), and it will name the exact geometry that hangs.
+
+### State
+
+- Port built and flag-gated; **5 gates cleared**, `fused_swiglu_ffn_blocks` reaches **28**
+- Isolated primitives at 8192 and 5632 **exact**
+- Model run **times out** on a submit whose geometry is not yet identified
+- **All changes reverted**; tree verified working: decode **4.8396 / 4.8500 tok/s**, `generated_ids` matching, `test_rockchip_int8` + `test_rockchip_replay_guards` **36 passed**
+
+**No win claimed** — as instructed, regrouped quantization needs sign-off before any result is asserted, and there is no measurement to claim yet.
+
+## Benchmark tree RESTORED: 9 red tests now pass (2026-11-09)## Benchmark tree RESTORED: 9 red tests now pass (2026-11-09)
 
 The damage I did by overwriting `rockchip_replay.py` in the uncommitted benchmark tree is repaired. Root cause of each remaining failure and the fix:
 
