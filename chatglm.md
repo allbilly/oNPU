@@ -791,6 +791,40 @@ So the seventh change is **bit-exact and genuinely reduces submissions (227 → 
 
 Bit-exactness holds: all 64 generated ids identical across all four A/B arms.
 
+### Reconciling the null: the merge did help, but only 0.6 ms
+
+Reading the labels by NPU **domain** rather than by kernel name (the `1:`/`2:` prefixes distinguish separate NPU domains, and comparing them as one series inflates the apparent change) gives a coherent account:
+
+| | base | grouped |
+|---|---:|---:|
+| domain 0 calls / ms/t | 98 / 138.189 | 98 / 138.334 |
+| domain 1 calls / ms/t | 206 / 124.322 | 102 / 92.137 |
+| domain 2 calls / ms/t | — | 29 / 31.339 |
+| total calls / ms/t | 304 / 262.511 | 229 / 261.811 |
+
+The merge moves the 3-part `down` family off domain 1 into a grouped chain that spans domains 1 and 2:
+
+| family | base | grouped |
+|---|---:|---:|
+| plain `4096_4096` | 83.199 ms/t | 21.371 ms/t |
+| grouped 3-way | — | 61.027 ms/t |
+| **total** | **83.199** | **82.399** |
+
+**Saving: 0.801 ms/token of profiled label time (−0.96%).** The profiled NPU label runs 34% above the unprofiled wall (262.5 vs 196.3), so that is **≈0.6 ms real, or 0.29% of the 204.78 ms wall.**
+
+That reconciles all three measurements:
+
+| measurement | delta |
+|---|---:|
+| label arithmetic (corrected) | +0.29% |
+| A/B, 2 interleaved rounds | +0.43% |
+| soak-v8, oNPU arm | +0.16% |
+| soak-v8, paired ratio | −0.04% |
+
+So the merge **is** a real improvement of about 0.3%, not zero — my framing of it as "no measurable decode change" was too strong, and the earlier claim that the freed time was "entirely absorbed" was wrong. What is true is that it is worth ~0.6 ms against a 6.4 ms gap, so it cannot be a path on its own.
+
+The correction to the model is narrower than I stated: task merging does raise the rate (grouped runs 31.09 GB/s against 30.23 for plain), but the gain is consumed by the extra domain hop and does not scale to the 3.1 ms the fixed-cost model predicted.
+
 ### What this establishes for the path
 
 The only lever with measured per-kernel evidence (submission merging) has now been **tested for the first time** — and the largest available merge, 56 of 227 submissions, produced no decode change. That is strong evidence the fixed-cost model over-predicts, and it puts the "quarter submissions to win 1.5%" projection in doubt before the next merge is attempted.
