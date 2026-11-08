@@ -184,7 +184,47 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-### Third test: single-domain weight placement hard-crashes the NPU
+### Fourth test: wide-K in one task — the real fix — times out (2026-11-09)
+
+`ffn_down` is `4096 → 13696`, and `RockchipInt8SplitLinear.prepare` splits it on the **input (k) axis** with a hardcoded 4096 step:
+
+```python
+for start in range(0, self.depth, 4096):
+    source.weight = self.weight[:, start:start+4096]     # k-slice
+```
+
+So `down` becomes **4 partial GEMMs summed** — three at `k=4096` (the `4096_4096` calls) and one at `k=1408`, padded to 1536 (the `4096_1536` call). That is the whole structure of the 112 + 28 calls.
+
+If `down` could run as **one** `k=13696` task, all four would collapse into one — the largest single win available anywhere in this analysis.
+
+The machinery to try it is already present: `int8_body` has a `0xb1` CBUF override (weight_bank 11, data_bank 1) matching RKLLM's captured single-row regime, but it is gated on `k==4096`. Single-row decode needs only one data bank regardless of k, so I extended it:
+
+- `supported_depth` relaxed above 4096 behind `ONPU_INT8_WIDEK_MAX`
+- the `0xb1` override extended to `k <= ONPU_INT8_WIDEK_MAX`
+- the split step made configurable via `ONPU_INT8_SPLIT_STEP`
+
+Then ran `ONPU_INT8_WIDEK_MAX=13824 ONPU_INT8_SPLIT_STEP=13824` (13696 pads to 13824).
+
+**Result: `TimeoutError [Errno 110] Connection timed out`.** The wide-K task does not complete and the NPU driver abandons it — the identical failure the earlier session recorded for wide-K `down`. `dmesg` shows IOMMU domain switching but no clean completion.
+
+**Reverted both files; baseline healthy (4.8542/4.7850 tok/s, NPU clock 1 GHz).**
+
+### Why this is the decisive negative
+
+The bank formula explains it:
+
+| k | groups | banks | supported |
+|---:|---:|---:|---|
+| 4096 | 8 | 0x48 (72) | yes |
+| 4608 | 9 | 0x39 (57) | no |
+| 8192 | 16 | 0x1b (27) | no |
+| 13696 | 27 | 0x1b (27) | no |
+
+Any k above 4096 collapses the modelled allocation to its floor. RKLLM avoids this with a **different weight-bank regime** (`weight_bank=11, data_bank=1`) that oNPU matches only at k=4096. Overriding the field alone is not sufficient — the task must also fit CBUF in a way the current command stream does not express, which is why it times out rather than erroring.
+
+**This is a driver/command-stream capability gap, not a tuning parameter.** It is also precisely why RKLLM issues `k=13696` in one task while oNPU must issue four: RKLLM's runtime can express a CBUF layout that oNPU's prepared command stream cannot.
+
+### Third test: single-domain weight placement hard-crashes the NPU### Third test: single-domain weight placement hard-crashes the NPU
 
 Every soak so far ran `ONPU_NPU_DOMAINS=3`, which shards the ~6 GB of INT8 weights across three `ROCKCHIP` device instances each capped at 3 GB. The default is 1. I tested 1 with a matching budget (`ONPU_NPU_DOMAINS=1 ONPU_NPU_DOMAIN_BYTES=8e9`) on the reasoning that sharding might be what forces the `2816` tail.
 
