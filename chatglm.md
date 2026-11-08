@@ -975,7 +975,25 @@ RKLLM exposes no per-phase labels (its runtime is a closed library), so its NPU/
 
 This is the measured form of the earlier WFE finding. The pool's three workers spin on `idle_wait` when they have nothing to do, and because the split gives only 2 of 4 workers real work, most of that spin is pure waste. It costs no throughput only because the spinning threads never touch the critical path — but it is why oNPU's CPU-time metric looks so bad, and it is why `ONPU_HOST_POOL_WFE=1` was necessary: with spinning workers the collateral damage to the *other* kernels was 3.48 ms/token.
 
-## The gap widens with context, and that is attention (2026-11-08)
+## RETRACTION: the "−9.01% at 256 tokens" figure was never a matched pair (2026-11-09)
+
+The −9.01% figure quoted throughout this document came from comparing oNPU 4.4993 tok/s (measured by this harness at 256 output tokens) against RKLLM 4.9450 — a number taken from a **different run**. It was never a paired measurement.
+
+Measured properly, both engines in the same 55 °C cold-start pair at 256 output tokens:
+
+| | tok/s | ms |
+|---|---:|---:|
+| oNPU | 4.5415 | 220.19 |
+| RKLLM | **4.6070** | 217.06 |
+| gap | **−1.42%** | 3.13 ms |
+
+RKLLM degrades with context too, and much more than the stale 4.9450 implied: 5.0410 at 64 tokens → 4.6070 at 256, a **−8.6%** fall. The old 4.9450 was a single warm-run value, not a 256-token decode median.
+
+So the claim "the gap widens to −9.01% at 256 tokens" is **wrong and is withdrawn**. The measured 256-token gap is **−1.42%**, which is *narrower* than the 64-token gap of −3.13%, because the head slice cut the context-scaling attention cost while RKLLM's own degradation dominates.
+
+This matters for the plan: the "context trap" reasoning that followed from −9.01% (that short-context parity would not hold, that the deficit compounds with context) was built on that error and does not survive. The measured trend is the opposite direction.
+
+## [SUPERSEDED — see the retraction above] The gap widens with context (2026-11-08)
 
 Same machine, same session, measuring 64 vs 256 output tokens:
 
