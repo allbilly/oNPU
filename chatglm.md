@@ -1081,6 +1081,43 @@ Holding today's host phase (9.91 ms) constant:
 
 An earlier session tried mirroring RKLLM's 3-thread dispatch with 3×8192-wide tasks and measured **+5.8% NPU throughput cost** — because three narrower tasks pay the fixed term three times. That result is consistent with this model and is the reason the lever must be **wider** tasks, not more threads. Whether the 226 submissions can be merged is the open question: 8.1 per layer against 28 layers implies roughly 7 non-GEMM submissions per layer alongside the weight-streaming GEMMs, and each merge must respect dependency order and the CBUF/depth limits that already forced wide-K `down` to be abandoned (k=13696 in one task was hardware-rejected with a job timeout).
 
+## CORRECTION 2: host work is 64–90% on the critical path — "largely absorbed" was wrong (2026-11-09)
+
+An earlier section of this document concluded that host work is "overlapped, not serial", and that host elimination therefore "tops out at +1.20%". **That conclusion is wrong**, and it was reached by conflating two different quantities.
+
+### The conflation
+
+| quantity | value | what it means |
+|---|---|---|
+| cpu-**time** per token | 0.2889 cpu-s in a 204.78 ms wall | >1 core busy, so *something* parallel runs |
+| host-label **wall** time | 7.446 ms | the serial span of those kernels |
+
+CPU-time counts every core-second including the pool's 96% spin, so it exceeds the wall for trivial reasons and says nothing about whether host wall time is on the critical path. Only the wall-span test settles that.
+
+### The wall-span test, on two independent changes
+
+| change | host labels fell | wall fell | **pass-through** |
+|---|---:|---:|---:|
+| pool + WFE | 2.712 ms | 2.450 ms | **90%** |
+| attention head slice | 2.461 ms | 1.580 ms | **64%** |
+
+Two independent measurements, two different mechanisms, both showing the majority of removed host work reaching the wall. **Host work is 64–90% additive, not absorbed.** The earlier "overlapped" reading was an artifact of using cpu-time where wall time was required.
+
+### What this restores, and what it breaks
+
+Corrected ceilings for full host removal from the current 7.446 ms:
+
+| assumption | wall | tok/s | vs RKLLM |
+|---|---:|---:|---:|
+| 64% pass-through | 199.78 | 5.0054 | **−0.77%** |
+| 90% pass-through | 197.85 | 5.0544 | **+0.21%** |
+
+So host elimination is **not** capped at +1.20% by an overlap effect — at 90% pass-through it reaches parity. That reopens the host route, which I had wrongly closed.
+
+But it also breaks the explanation of the seventh change: `grouped_down` removed 0.80 ms of label time and produced ~0.16–0.29%, i.e. only **20–36% pass-through**, far below the 64–90% the other two changes show. That inconsistency is unexplained, and it is the reason the 0.6 ms result cannot be treated as representative.
+
+**Net position: the host route is back open on the arithmetic, but every host kernel reduction actually attempted has delivered 0.6 ms or less.** The two clean data points come from attention, which is the one host kernel large enough for its saving to survive scheduling jitter.
+
 ## CORRECTION: both engines overlap their host work — the serial-host story was wrong (2026-11-08)
 
 Earlier sections of this document say oNPU's host work "sits serially on the critical path". That is **refuted** by arithmetic against the physical floor, and the correction matters because it invalidates the plan built on it.
