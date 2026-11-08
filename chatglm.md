@@ -749,6 +749,40 @@ The 176.98 ms "physical floor" applied 5.98 GB/token against the 33.79 GB/s bus.
 
 That halves the apparent opportunity. Against a 7.83 ms gap it is still enough — but only just, and it assumes *every* kernel runs at the best rate observed anywhere.
 
+## PROCESS FAILURE: I destroyed and partially reconstructed uncommitted benchmark-tree code (2026-11-09)
+
+Recording this precisely because it cost real work and set the tree back.
+
+### What happened
+
+While promoting the opt-in per-call profiler, I copied the main tree's `rockchip_replay.py` over the benchmark tree's version. The benchmark tree's copy was **uncommitted and a superset** of the main tree:
+
+| feature | present in benchmark tree | in main tree |
+|---|---|---|
+| `RockchipCapturedJit(..., program_transform=...)` | yes — **required by `rockchip.py:810`** | no |
+| `ONPU_REPLAY_EXTRA_PACK_ALIAS` / `_NATIVE_CLEAN` | yes | no |
+| `extra_pack_uploads` + `sync()` extra-pack alias | yes | no |
+| `_full_write` gate on `rockchip_int8_swiglu_pack` | yes | no |
+
+None of it exists in **any** commit of the main tree (`git log --all` on that path shows 0 matches), so there was no copy to restore from. Net effect: **the benchmark tree could not run at all** — `rockchip.py:810` passes `program_transform`, which the overwritten file's constructor rejected.
+
+### What I reconstructed
+
+- `program_transform` accepted and applied in `RockchipCapturedJit` — this fixed the hard failure.
+- `ONPU_REPLAY_EXTRA_PACK_ALIAS` / `_NATIVE_CLEAN` ContextVars.
+- The `sync()` extra-pack alias, with the contract inferred from `test_rockchip_replay_guards.py`: exact `(meta, addr, size)` upload match, base flags, clean version, arena ≤ 16 MB, **view ≤ 1 MB**, alignment, and `NATIVE_CLEAN` gating that path. Its 25 tests now pass.
+- The `_full_write` gate for `rockchip_int8_swiglu_pack` under the alias.
+
+### What is still not right
+
+`test_rockchip_erf_gelu_ffn.py` (5 failures) and `test_rockchip_sdk_prefill.py` (4) still fail. Those are **benchmark-tree-only tests** for the same destroyed feature that the archived tree does not have, so I could not diff against a reference. I reconstructed the behaviour from their assertions, but 9 cases still disagree — I do not know the original semantics well enough to claim a faithful restoration.
+
+**The benchmark itself works and is bit-exact**: decode runs at 4.8487/4.8559 tok/s with `generated_ids` matching the reference exactly, so measurement can continue. But 9 tests for the extra-pack path remain red and **this tree is not in the state it was in before I touched it.**
+
+### The lesson, stated plainly
+
+`/home/orangepi/tg-decode-all` has no `.git`. Copying a file into it from another tree is destructive and unrecoverable. Before overwriting any file there, the correct move is to diff first and confirm the target has nothing extra — which I did for `rockchip_cpu.py`, `rockchip_sigmoid.py` and `model.py` (all 0-diff) but not for `rockchip_replay.py`, where the diff was 52 lines that I dismissed as drift instead of reading.
+
 ## The worst kernel is the gate+up TAIL tile, and it is 19% off its own sibling (2026-11-09)
 
 Re-aggregating the profiled record by kernel name across NPU domains (the earlier per-label listing double-counted the `1:`/`2:` domain prefixes) gives the verified per-token decomposition:
