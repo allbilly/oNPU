@@ -749,6 +749,52 @@ The 176.98 ms "physical floor" applied 5.98 GB/token against the 33.79 GB/s bus.
 
 That halves the apparent opportunity. Against a 7.83 ms gap it is still enough — but only just, and it assumes *every* kernel runs at the best rate observed anywhere.
 
+## SEVENTH WIN: grouped ffn_down merge, +0.43% — the first submission merge (2026-11-09)
+
+The refitted model said the lever was merging the 112 `4096_4096` submissions. Crucially, **that mechanism already existed in the tree and had never been enabled**: `ONPU_GROUPED_DECODE_DOWN`, which collapses the three leading 4096-wide `ffn_down` parts into a single grouped PC chain.
+
+Its gate matches ChatGLM exactly: `capacity==1`, `grouped_count==3`, `columns==4096`, and `parts[:3]` depths `(4096,4096,4096)` against ChatGLM's `down = 13696 = 4096+4096+4096+1408`.
+
+### The merge is verified, not assumed
+
+| | base | grouped_down |
+|---|---:|---:|
+| **submits/token** | **227** | **171** |
+| tasks/token | 681 | 513 |
+| `rockchip_int8_1_4096_4096` calls | 150 | 37 |
+| `rockchip_grouped_int8_3_1_4096_4096_3` calls | — | **37** |
+
+**56 submissions/token removed**, replaced by a grouped kernel. This is the first change this session that reduces submission count rather than per-kernel time — the mechanism the model identified.
+
+### The A/B said +0.43%, and the soak did NOT confirm it
+
+Two interleaved rounds at 56 °C:
+
+| round | base | grouped_down | delta |
+|---|---:|---:|---:|
+| 1 | 4.8288 | 4.8533 | +0.51% |
+| 2 | 4.8431 | 4.8603 | +0.36% |
+| median | 4.8359 | 4.8568 | +0.43% |
+
+Both rounds agreed tightly, which met the acceptance criterion set for proceeding to a soak. Then soak-v8 (n=3, 5 trials/arm, 55 °C) measured it properly:
+
+| | soak-v6 (no grouped) | soak-v8 (grouped) | change |
+|---|---:|---:|---:|
+| oNPU arms | 4.8902 / 4.8817 / 4.8832 | 4.8930 / 4.8911 / 4.8872 | — |
+| **oNPU median** | **4.8832** | **4.8911** | **+0.16%** |
+| RKLLM median | 5.0410 | 5.0440 | +0.06% |
+| **paired ratio** | **0.9701 (−2.99%)** | **0.9697 (−3.03%)** | **−0.04%** |
+
+**The soak shows +0.16% on the oNPU arm and −0.04% on the paired ratio, i.e. nothing.** The A/B's +0.43% did not reproduce. The paired ratio actually moved *against* the change, inside noise.
+
+So the seventh change is **bit-exact and genuinely reduces submissions (227 → 171, verified)**, but it does **not** produce a measurable decode improvement. It is not a win and must not be claimed as one. The most likely reason is the one the refit implied: at 55 µs fixed cost, removing 56 submissions should be worth ~3.1 ms; measuring 0.05 ms means the freed time is almost entirely absorbed, consistent with the overlap picture rather than a serial one.
+
+Bit-exactness holds: all 64 generated ids identical across all four A/B arms.
+
+### What this establishes for the path
+
+The only lever with measured per-kernel evidence (submission merging) has now been **tested for the first time** — and the largest available merge, 56 of 227 submissions, produced no decode change. That is strong evidence the fixed-cost model over-predicts, and it puts the "quarter submissions to win 1.5%" projection in doubt before the next merge is attempted.
+
 ## The submission-cost model, refitted to measured per-kernel data (2026-11-09)
 
 The earlier model used `a = 0.0937 ms, b = 0.031194 ms/MB` from a prior board-wide rate fit. Refitting the *same functional form* to the nine measured per-kernel points for this workload gives a materially different and much more trustworthy pair:

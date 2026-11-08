@@ -65,8 +65,12 @@ BASE_ENV = {
 # Named single-knob arms. "base" repeats the measured best as a control.
 ARMS: dict[str, dict[str, str]] = {
     "base": {},
-    # Control for the sixth win: the old per-KV-group pool split, which leaves
-    # 2 of 4 workers idle when kv_heads < workers.
+    # Merge the three leading 4096-wide ffn_down parts into one grouped PC chain.
+    # Measured per-kernel data says the 112 n=4096 k=4096 submits run at 30.25 GB/s
+    # against 31.99 for the best kernel, so they carry the largest recoverable
+    # loss (3.29 ms/token). This flag is the existing mechanism for exactly that.
+    "grouped_down": {"ONPU_GROUPED_DECODE_DOWN": "1"},
+    # Control for the sixth win: the old per-KV-group pool split.
     "kvgroup_split": {"ONPU_CPU_HEAD_SLICE": "0"},
     # Control for the fifth win.
     "no_fast_exp2": {"ONPU_EXP2_FAST_PATH": "0"},
