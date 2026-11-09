@@ -184,7 +184,53 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-## Why "group four parts at per-4096 scales" is impossible — activation scales, not weight scales (2026-11-09)
+## SEVENTH WIN CONFIRMED: grouped_down, −2.46%, gap now 5.01 ms (2026-11-09)
+
+The interrupt instrument changed the verdict on a flag I had previously discarded. `ONPU_GROUPED_DECODE_DOWN` was measured null in soak-v8 (+0.16% arm, −0.04% ratio) and I left it off. The task counter showed it removes **163 tasks/token**, which is the direction the calibration says matters — so I re-ran the soak properly.
+
+### soak-v9, n=3, 55 °C, 64 tokens
+
+| pair | oNPU | RKLLM | gap |
+|---|---:|---:|---:|
+| 1 | 4.9111 (203.62 ms) | 5.0350 (198.61) | −2.46% |
+| 2 | 4.9132 (203.53 ms) | 5.0560 (197.78) | −2.82% |
+| 3 | 4.9056 (203.85 ms) | 5.0230 (199.08) | −2.34% |
+| **median** | **4.9111 (203.62 ms)** | **5.0350 (198.61 ms)** | **−2.46%** |
+
+Ratio sd **0.0025**. Gap **6.20 → 5.01 ms**.
+
+### Why the earlier null was wrong
+
+`grouped_down` is bit-exact and removes 23% of tasks:
+
+| config | tasks/token | tok/s |
+|---|---:|---:|
+| default | 704.62 | 4.8936 |
+| **+ grouped_down** | **541.88** | **4.9108** |
+| RKLLM | 405.31 | 5.0495 |
+
+The soak-v8 measurement of −0.04% was inside its own ratio sd, and I treated it as evidence of no effect rather than as an unresolved measurement. **The instrument provided an independent, mechanistic reason to re-test, and it was right.** This is the first genuine win since the attention head slice, and the first one found by measurement-led re-testing rather than by reading emitted code.
+
+### Session progression — seven wins
+
+| configuration | tok/s | vs RKLLM | gap |
+|---|---:|---:|---:|
+| baseline | 4.5099 | −10.43% | 23.12 ms |
+| + group=16 fused GQA | 4.6195 | −8.25% | 17.86 |
+| + vectorised Q8 embedding | 4.7281 | −6.10% | 12.89 |
+| + vectorised gated activation | 4.7711 | −5.24% | 10.99 |
+| + attention pool w/ WFE | 4.8313 | −4.05% | 8.37 |
+| + fast exp2 | 4.8513 | −3.65% | 7.52 |
+| + attention head slice | 4.8911 | −2.86% | 5.84 |
+| **+ grouped_down** | **4.9111** | **−2.46%** | **5.01** |
+
+**+8.90% across seven bit-exact wins. Gap 23.12 → 5.01 ms.**
+
+### Remaining surplus
+
+`grouped_down` leaves 541.9 tasks against RKLLM's 405.3 — **136.6 tasks ≈ 45 submits**. The `2816` gate+up tail is not part of the `down` group (`ONPU_INT8_GROUPED_SPLIT=1` adds nothing), so the next candidate is a similar merge on the gate+up tail, which the earlier analysis showed is blocked by the `24576 + 2816 = 27392` packing.
+
+## Why "group four parts at per-4096 scales" is impossible## Why "group four parts at per-4096 scales" is impossible — activation scales, not weight scales (2026-11-09)
 
 The proposed next step was to merge the four `ffn_down` k-parts into one 3-core submission while keeping per-4096 scales, using `_split_payload` instead of a stacked requantize. Checking the quantizer shows **the two requirements are structurally incompatible**, and now for a precisely identified reason.
 
