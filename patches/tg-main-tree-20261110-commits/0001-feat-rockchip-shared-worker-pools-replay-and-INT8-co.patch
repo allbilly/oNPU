@@ -1,0 +1,2955 @@
+From 1466458a8972e02e9c2bfca65d09f9b932f14650 Mon Sep 17 00:00:00 2001
+From: lead <lead@local>
+Date: Tue, 10 Nov 2026 05:00:49 +0800
+Subject: [PATCH 1/9] feat(rockchip): shared worker pools, replay and INT8 core
+ from the verified worktree
+
+Brings the accumulated (previously uncommitted) decode infrastructure into git,
+exactly as measured in the verified benchmark tree (byte-identical sources):
+
+- rockchip_pool.c/.py: parked worker pool with WFE idle (the 4-worker pool that
+  decode attention and the FFN pack dispatch onto).
+- rockchip_shared_pool.py: shared-host-pool dispatch/rewrite for 4-worker kernels.
+- rockchip_prepare_pool.py, rockchip_idle.c/.py, rockchip_static.py: preparation
+  pool, idle helper and static-projection support.
+- rockchip_cpu.py: CPU kernels (attention incl. GQA head slice + fast softmax,
+  rmsnorm, gated activation vector, pipelined unpack).
+- rockchip_replay.py: native replay of prepared CPU/Rockchip calls with guarded
+  fallback (per-call replay timing samples included).
+- rockchip_int8.py, rockchip_grouped_int8.py, rockchip_embedding.py,
+  rockchip_norm_quant.py, rockchip_softcap.py, rockchip_calibration.py,
+  rockchip_exact_prepare.py, rockchip_hadamard.py, rockchip_swiglu_ksplit.py:
+  INT8 projection/packing, grouped and residual paths, Q8 embedding, norms,
+  calibration and alternative FFN bodies.
+- ops_rockchip.py + support/rockchip_int8.py: driver/program structures, register
+  recipes and the INT8 body emitters.
+
+No behavioural change relative to the measured tree.
+---
+ tinygrad/llm/kernels/rockchip.py              | 279 ++++++++++++++---
+ tinygrad/llm/kernels/rockchip_calibration.py  |  25 ++
+ tinygrad/llm/kernels/rockchip_cpu.py          |  40 ++-
+ tinygrad/llm/kernels/rockchip_embedding.py    | 163 ++++++++++
+ .../llm/kernels/rockchip_exact_prepare.py     |  97 ++++++
+ tinygrad/llm/kernels/rockchip_grouped_int8.py |  54 +++-
+ tinygrad/llm/kernels/rockchip_hadamard.py     | 119 +++++++
+ tinygrad/llm/kernels/rockchip_idle.c          |  23 +-
+ tinygrad/llm/kernels/rockchip_idle.py         |  14 +-
+ tinygrad/llm/kernels/rockchip_int8.py         | 254 +++++++++++++--
+ tinygrad/llm/kernels/rockchip_norm_quant.py   | 119 +++++++
+ tinygrad/llm/kernels/rockchip_pool.c          |  53 +++-
+ tinygrad/llm/kernels/rockchip_pool.py         |  21 ++
+ tinygrad/llm/kernels/rockchip_prepare_pool.py | 252 +++++++++++++++
+ tinygrad/llm/kernels/rockchip_replay.py       |   4 +
+ tinygrad/llm/kernels/rockchip_shared_pool.py  |  27 +-
+ tinygrad/llm/kernels/rockchip_softcap.py      |  29 +-
+ tinygrad/llm/kernels/rockchip_static.py       |  60 +++-
+ .../llm/kernels/rockchip_swiglu_ksplit.py     | 293 ++++++++++++++++++
+ tinygrad/runtime/ops_rockchip.py              |  26 +-
+ tinygrad/runtime/support/rockchip_int8.py     |  89 +++++-
+ 21 files changed, 1911 insertions(+), 130 deletions(-)
+ create mode 100644 tinygrad/llm/kernels/rockchip_calibration.py
+ create mode 100644 tinygrad/llm/kernels/rockchip_embedding.py
+ create mode 100644 tinygrad/llm/kernels/rockchip_exact_prepare.py
+ create mode 100644 tinygrad/llm/kernels/rockchip_hadamard.py
+ create mode 100644 tinygrad/llm/kernels/rockchip_norm_quant.py
+ create mode 100644 tinygrad/llm/kernels/rockchip_prepare_pool.py
+ create mode 100644 tinygrad/llm/kernels/rockchip_swiglu_ksplit.py
+
+diff --git a/tinygrad/llm/kernels/rockchip.py b/tinygrad/llm/kernels/rockchip.py
+index 468dfcaed..9ea62d2c1 100644
+--- a/tinygrad/llm/kernels/rockchip.py
++++ b/tinygrad/llm/kernels/rockchip.py
+@@ -1,14 +1,20 @@
+ """Explicit FP16 Rockchip matrix kernels; surrounding operations retain their device."""
+ from __future__ import annotations
+ import contextlib, functools, math, statistics, struct, time, weakref
++from collections.abc import Callable
+ from dataclasses import replace
+ from tinygrad import Device, Tensor, TinyJit, dtypes, nn
+ from tinygrad.engine.jit import _TinyJit
+-from tinygrad.helpers import Target, round_up
+-from tinygrad.llm.kernels.rockchip_shared_pool import ONPU_SHARED_HOST_POOL, SharedHostPool, shared_host_pool
++from tinygrad.helpers import Target, round_up, getenv, ContextVar
++from tinygrad.llm.kernels.rockchip_shared_pool import ONPU_SHARED_HOST_POOL, SharedHostPool, shared_host_pool, erf_pool_eligible, gemma4_pool_eligible
++from tinygrad.llm.kernels.rockchip_hadamard import ONPU_INT8_HADAMARD
++from tinygrad.llm.kernels.rockchip_prepare_pool import (ONPU_GDN_PREP_POOL, ONPU_GDN_DECODE_PREP_POOL, ONPU_LFM_FLAT_POINTWISE,
++                                                          rewrite_preparation_programs)
+ from tinygrad.uop.ops import KernelInfo, Ops, ProgramInfo, UOp, resolve
+ 
+ 
++ONPU_CPU_RMS_ALL_ROWS = ContextVar('ONPU_CPU_RMS_ALL_ROWS',0)
++
+ @functools.cache
+ def _matmul(out:UOp, lhs:UOp, rhs:UOp, m:int, n:int, k:int, cores:int, column_offset:int, row_offset:int=0,
+             split_k:bool=False) -> UOp:
+@@ -154,11 +160,18 @@ class RockchipLinear:
+   Auto decisions include host/device transfers and use the original layer as the
+   timing and numerical reference. Model weights are immutable after preparation.
+   """
+-  def __init__(self, source:nn.Linear, prefill:str, decode:str, tile_columns:int=4096):
++  def __init__(self, source:nn.Linear, prefill:str, decode:str, tile_columns:int=4096,
++               decode_tile_columns:int|None=None):
+     if prefill not in ('off','auto','on') or decode not in ('off','auto','on'): raise ValueError('Invalid NPU placement')
+     if not 32<=tile_columns<=24576 or tile_columns%32: raise ValueError('Invalid NPU column tile')
++    if decode_tile_columns is not None and (not 32<=decode_tile_columns<=24576 or decode_tile_columns%32):
++      raise ValueError('Invalid NPU decode column tile')
+     self.source, self.prefill, self.decode = source, prefill, decode
+     self.tile_columns = tile_columns
++    # Prefill caps each core at n<=4096 (12288 across three cores); a packed width
++    # above that is re-chunked per phase. Decode may therefore pack separately.
++    self.decode_tile_columns = decode_tile_columns if decode_tile_columns is not None else tile_columns
++    self.decode_packed:list[Tensor] = []
+     self.weight, self.bias = source.weight, source.bias
+     self.phase:str|None = None
+     self.batch_prefill = False
+@@ -179,7 +192,18 @@ class RockchipLinear:
+       self.packed = [pack_weight(self.weight[start:start+self.tile_columns]).realize()
+                      for start in range(0,self.columns,self.tile_columns)]
+ 
+-  def release_packed(self): self.packed.clear()
++  def _tiles_for(self, phase:str|None) -> tuple[int,list[Tensor]]:
++    """Return (tile width, packed tiles) for the phase about to run."""
++    if phase=='decode' and self.decode_tile_columns!=self.tile_columns:
++      if not self.decode_packed:
++        self.decode_packed = [pack_weight(self.weight[start:start+self.decode_tile_columns]).realize()
++                              for start in range(0,self.columns,self.decode_tile_columns)]
++      return self.decode_tile_columns, self.decode_packed
++    return self.tile_columns, self.packed
++
++  def release_packed(self):
++    self.packed.clear()
++    self.decode_packed.clear()
+ 
+   def npu(self, x:Tensor) -> Tensor:
+     if self.shared_projection is not None:return self.shared_npu(x)
+@@ -187,22 +211,23 @@ class RockchipLinear:
+     shape = x.shape
+     dense = x.pad_to(x.max_shape).half().reshape(-1,x.shape[-1])
+     assert isinstance(self.depth,int) and isinstance(self.columns,int)
+-    if self.batch_prefill and x.device=='CPU' and dense.shape[0]==1024 and len(self.packed)==1:
+-      out=unpack_tiles(batched_matmul(dense,self.packed[0],self.columns))[:,:self.columns].reshape(*x.max_shape[:-1],self.columns)
++    tile_columns, packed = self._tiles_for(self.phase)
++    if self.batch_prefill and x.device=='CPU' and dense.shape[0]==1024 and len(packed)==1:
++      out=unpack_tiles(batched_matmul(dense,packed[0],self.columns))[:,:self.columns].reshape(*x.max_shape[:-1],self.columns)
+       out=out.shrink(tuple((0,s) for s in (*shape[:-1],self.columns))).cast(x.dtype)
+       return out if self.bias is None else out+self.bias
+     row_tile = min(64,65536//round_up(self.depth,32))
+-    raw = x.device=='CPU' and dense.shape[0]>1 and len(self.packed)==1 and round_up(self.columns,32)<=12288 \
++    raw = x.device=='CPU' and dense.shape[0]>1 and len(packed)==1 and round_up(self.columns,32)<=12288 \
+       and math.ceil(dense.shape[0]/row_tile)<=64
+     rows = []
+     for start in range(0,dense.shape[0],row_tile):
+       part = dense[start:start+row_tile]
+       if raw:
+-        rows.append(packed_matmul(part,self.packed[0],self.columns,raw_output=True).reshape(round_up(self.columns,32)//4,part.shape[0],4))
++        rows.append(packed_matmul(part,packed[0],self.columns,raw_output=True).reshape(round_up(self.columns,32)//4,part.shape[0],4))
+         continue
+       columns = []
+-      for i,w in enumerate(self.packed):
+-        width = min(self.tile_columns,self.columns-i*self.tile_columns)
++      for i,w in enumerate(packed):
++        width = min(tile_columns,self.columns-i*tile_columns)
+         # Three cores share the packed input and write disjoint output columns in both phases.
+         for col in range(0,width,24576 if part.shape[0]==1 else 12288):
+           end = min(width,col+(24576 if part.shape[0]==1 else 12288))
+@@ -269,7 +294,8 @@ class RockchipRMSNorm:
+   def __init__(self, source:nn.RMSNorm): self.source,self.weight,self.eps = source,source.weight,source.eps
+ 
+   def __call__(self, x:Tensor) -> Tensor:
+-    if (x.device=='CPU' and x.dtype is dtypes.float and math.prod(x.max_shape[:-1])>=16
++    if (x.device=='CPU' and x.dtype is dtypes.float
++        and (math.prod(x.max_shape[:-1])>=16 or ONPU_CPU_RMS_ALL_ROWS and x.max_shape[-1]==4096)
+         and self.weight is not None and self.weight.device=='CPU' and self.weight.dtype in (dtypes.float,dtypes.half)
+         and 4<=x.max_shape[-1]<=8192 and x.max_shape[-1]%4==0):
+       from tinygrad.llm.kernels.rockchip_cpu import rms_norm
+@@ -341,7 +367,42 @@ class RockchipFeedForward:
+     return out if self.down.bias is None else out+self.down.bias
+ 
+ 
++def trim_cpu_preparation_cache() -> int:
++  """Release unused CPU preparation allocations after configuration returns.
++
++  Live model, captured graph and NPU buffers retain their owners. This is an
++  opt-in startup operation for bounded-memory serving, outside request timings.
++  """
++  import gc
++  gc.collect()
++  allocator=Device['CPU'].allocator
++  cached=sum(size*len(values) for (size,_),values in allocator.cache.items())
++  allocator.free_cache()
++  return cached
++
++
++def prepare_cpu_shortconv_weights(model) -> int:
++  """Prepare immutable CPU coefficients before capture, retaining their stored dtype."""
++  from tinygrad.llm.model import ShortConvBlock
++  blocks=[block for block in getattr(model,'blk',[]) if isinstance(block,ShortConvBlock)]
++  if not blocks:raise ValueError('CPU short-convolution weights require ShortConv blocks')
++  weights=[]
++  for block in blocks:
++    weight=block.shortconv.conv.get('weight')
++    dim,kernel=block.shortconv.config.dim,block.shortconv.config.conv_kernel
++    if (not isinstance(weight,Tensor) or weight.device!='CPU' or weight.dtype not in (dtypes.float,dtypes.half)
++        or type(dim) is not int or type(kernel) is not int or not 4<=dim<=8192 or not 2<=kernel<=8
++        or weight.shape!=(dim,kernel)):
++      raise ValueError('Unsupported CPU short-convolution coefficient layout')
++    weights.append(weight)
++  # Realize every replacement before installing any, including failure paths.
++  prepared=[weight.contiguous().realize() for weight in weights]
++  for block,weight in zip(blocks,prepared):block.shortconv.conv['weight']=weight
++  return len(prepared)
++
++
+ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096, fuse_projections:bool=False,
++              decode_tile_columns:int|None=None,
+               cpu_attention:bool=False, native_replay:bool=False, fused_ffn:bool=False, split_down:bool=False, fused_qkv:bool=False,
+               cpu_norm:bool=False, precision:str='fp16', cpu_pool:bool=False, cpu_fast_softmax:bool=False,
+               cache_cleaning:bool=False, wake_helper:bool=False, input_scales:dict[str,Tensor]|None=None,
+@@ -353,11 +414,35 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+               npu_expert_cpu_layers:tuple[int,...]=(),npu_expert_cpu_down_layers:tuple[int,...]=(),
+               npu_expert_activation_residual:bool=False,npu_expert_weight_residual:bool=False,
+               npu_mla_prefill:bool=False,npu_mla_decode:bool=False,npu_mla_precision:str='fp16',npu_mla_projections:str='both',
+-              fused_qkv_without_norm:bool=False,fused_swiglu_ffn:bool=False,cpu_mla_projections:bool=False,
++              fused_qkv_without_norm:bool=False,fused_swiglu_ffn:bool=False,cpu_mla_projections:bool=False,cpu_mla_pack_once:bool=False,
+               fused_swiglu_decode:bool=False,cpu_erf_gelu:bool=False,
+-              fused_erf_gelu_ffn:bool=False,fused_erf_gelu_decode:bool=False,npu_prefill_attention:bool=False) -> dict:
++              fused_erf_gelu_ffn:bool=False,fused_erf_gelu_decode:bool=False,npu_prefill_attention:bool=False,
++              fused_recurrent_projections:bool=False,cpu_head_gate:bool=False,cpu_shortconv_weights:bool=False,
++              cpu_rwkv_weights:bool=False,cpu_mla_decode_pool:bool=False,cpu_exact_rows:bool=False,
++              cpu_sparse_lookup:bool=False,fused_gelu_decode:bool=False,fused_gelu_sdk_prefill:bool=False) -> dict:
+   """Replace only supported dense Linears; return measured placement decisions."""
+   if type(share_projection_weights) is not bool:raise ValueError('share_projection_weights must be a bool')
++  if type(cpu_shortconv_weights) is not bool:raise ValueError('CPU short-convolution weight selection must be a bool')
++  if type(cpu_rwkv_weights) is not bool:raise ValueError('CPU RWKV7 weight selection must be a bool')
++  if type(cpu_exact_rows) is not bool or type(cpu_sparse_lookup) is not bool:
++    raise ValueError('Exact CPU preparation selection must be a bool')
++  if (cpu_exact_rows or cpu_sparse_lookup) and not native_replay:raise ValueError('Exact CPU preparation requires native replay')
++  if cpu_exact_rows and not (cpu_pool and cpu_prefill_pool):raise ValueError('Exact CPU rows require CPU prefill workers')
++  if type(fused_gelu_decode) is not bool:raise ValueError('Fused GELU decode selection must be a bool')
++  if type(fused_gelu_sdk_prefill) is not bool:raise ValueError('SDK GELU prefill selection must be a bool')
++  if fused_gelu_sdk_prefill and (not fused_gelu_ffn or precision!='int8' or prefill=='off'):
++    raise ValueError('SDK GELU prefill requires fused_gelu_ffn and active INT8 prefill')
++  if fused_gelu_sdk_prefill and fused_gelu_decode:
++    raise ValueError('SDK GELU prefill requires the baseline decode path')
++  if fused_gelu_decode and (not fused_gelu_ffn or decode=='off'):
++    raise ValueError('Fused GELU decode requires fused_gelu_ffn and an active NPU decode phase')
++  if cpu_rwkv_weights and not (precision=='int8' and cpu_recurrent_scan and cpu_pool and cpu_prefill_pool and prefill==decode=='on'):
++    raise ValueError('Prepared RWKV7 requires active INT8 phases and CPU recurrent/prefill workers')
++  if type(fused_recurrent_projections) is not bool:raise ValueError('Fused recurrent projection selection must be a bool')
++  if fused_recurrent_projections and (not fuse_projections or precision!='int8'):
++    raise ValueError('Fused recurrent projections require fused INT8 projections')
++  for block in getattr(model,'blk',[]):
++    if isinstance(getattr(block,'recurrent_projections',None),RockchipProjections):delattr(block,'recurrent_projections')
+   if type(npu_prefill_attention) is not bool:raise ValueError('NPU prefill attention selection must be a bool')
+   if npu_prefill_attention and (not cpu_attention or prefill=='off'):
+     raise ValueError('NPU prefill attention requires CPU attention hooks and active NPU prefill')
+@@ -369,6 +454,7 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+   if type(cpu_static_gemm) is not bool:raise ValueError('Static CPU projection selection must be a bool')
+   if type(cpu_gelu) is not bool:raise ValueError('CPU GELU selection must be a bool')
+   if type(cpu_erf_gelu) is not bool:raise ValueError('CPU erf GELU selection must be a bool')
++  if type(cpu_head_gate) is not bool:raise ValueError('CPU head gate selection must be a bool')
+   if type(cpu_softcap) is not bool:raise ValueError('CPU soft cap selection must be a bool')
+   if type(fused_gelu_ffn) is not bool:raise ValueError('Fused GELU FFN selection must be a bool')
+   if type(fused_swiglu_ffn) is not bool:raise ValueError('Fused SwiGLU FFN selection must be a bool')
+@@ -383,6 +469,12 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+   if fused_swiglu_ffn and precision!='int8':raise ValueError('Fused SwiGLU FFN requires INT8 projections')
+   if type(cpu_mla_attention) is not bool:raise ValueError('CPU MLA attention selection must be a bool')
+   if type(cpu_mla_projections) is not bool:raise ValueError('CPU MLA projection selection must be a bool')
++  if type(cpu_mla_pack_once) is not bool:raise ValueError('CPU MLA packed preparation selection must be a bool')
++  if type(cpu_mla_decode_pool) is not bool:raise ValueError('CPU MLA decode pool selection must be a bool')
++  if cpu_mla_decode_pool and not (cpu_mla_projections and cpu_pool):
++    raise ValueError('CPU MLA decode pooling requires CPU projections and workers')
++  if cpu_mla_pack_once and not (cpu_mla_weights and cpu_mla_projections):
++    raise ValueError('CPU MLA packed preparation requires CPU weights and projections')
+   if cpu_mla_projections and (npu_mla_prefill or npu_mla_decode):raise ValueError('Choose CPU or NPU MLA projections')
+   if type(cpu_experts) is not bool:raise ValueError('CPU expert selection must be a bool')
+   if type(npu_experts) is not bool:raise ValueError('NPU expert selection must be a bool')
+@@ -400,6 +492,9 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+   if cpu_int8_qk and cpu_fp16_qk: raise ValueError('Choose one CPU score-dot precision')
+   if cpu_prefill_pool and not (cpu_pool and cpu_attention):raise ValueError('Prefill pooling requires CPU attention and workers')
+   if input_scales and precision!='int8': raise ValueError('Input channel scales require INT8 placement')
++  shortconv_weights=prepare_cpu_shortconv_weights(model) if cpu_shortconv_weights else 0
++  from tinygrad.llm.kernels.rockchip_rwkv import prepare_weights as prepare_rwkv_weights
++  rwkv_weights=prepare_rwkv_weights(model) if cpu_rwkv_weights else 0
+   pool = None
+   recurrent_pool = cpu_recurrent_scan and any(getattr(b,'num_v_heads',0)>=4 or
+     getattr(getattr(b,'config',None),'rwkv7',None) and getattr(b.config,'n_heads',0)>=4 for b in getattr(model,'blk',[]))
+@@ -414,19 +509,27 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+     from tinygrad.llm.kernels.rockchip_pool import attention_pool
+     try: pool = attention_pool()
+     except OSError: pass
+-  from tinygrad.llm.kernels.rockchip_recurrent import configure as configure_recurrent
++  from tinygrad.llm.kernels.rockchip_recurrent import configure as configure_recurrent, ONPU_GDN_DIRECT_DECODE
+   recurrent_blocks=configure_recurrent(model,enabled=cpu_recurrent_scan,pool=pool)
++  if cpu_rwkv_weights:
++    from tinygrad.llm.kernels.rockchip_rwkv import configure as configure_rwkv
++    configure_rwkv(model,enabled=True,pool=pool,specialize=True)
+   from tinygrad.llm.kernels.rockchip_static import configure as configure_static
+-  static_projections = configure_static(model,enabled=cpu_static_gemm)
++  static_projections = configure_static(model,enabled=cpu_static_gemm,pool=pool)
+   from tinygrad.llm.kernels.rockchip_mla import configure_weights as configure_mla_weights
+-  mla_weights = configure_mla_weights(model,enabled=cpu_mla_weights)
++  mla_weights = configure_mla_weights(model,enabled=cpu_mla_weights,materialize=not cpu_mla_pack_once)
+   from tinygrad.llm.kernels.rockchip_mla_attention import configure as configure_mla_attention
+   mla_attention = configure_mla_attention(model,enabled=cpu_mla_attention,pool=pool)
+   from tinygrad.llm.kernels.rockchip_mla_projections import configure as configure_mla_projections
+   mla_projections=configure_mla_projections(model,prefill=npu_mla_prefill,decode=npu_mla_decode,
+                                           precision=npu_mla_precision,projections=npu_mla_projections)
+   from tinygrad.llm.kernels.rockchip_mla_cpu import configure as configure_cpu_mla_projections
+-  cpu_mla_projection_blocks=configure_cpu_mla_projections(model,enabled=cpu_mla_projections)
++  cpu_mla_projection_blocks=configure_cpu_mla_projections(model,enabled=cpu_mla_projections,
++    pool=pool if cpu_mla_decode_pool or getenv('ONPU_CPU_MLA_PROJECTION_POOL',0) else None,decode_pool=cpu_mla_decode_pool)
++  if cpu_mla_decode_pool and not cpu_mla_projection_blocks:
++    raise ValueError('CPU MLA decode pooling requires supported projection tables')
++  if cpu_mla_pack_once and (not cpu_mla_projection_blocks or mla_weights!=2*cpu_mla_projection_blocks):
++    raise ValueError('CPU MLA packed preparation requires supported projection tables')
+   from tinygrad.llm.kernels.rockchip_npu_experts import configure as configure_npu_experts
+   npu_expert_blocks,npu_expert_bytes=configure_npu_experts(model,enabled=npu_experts,
+     cpu_layers=npu_expert_cpu_layers,cpu_down_layers=npu_expert_cpu_down_layers,
+@@ -435,9 +538,11 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+   expert_layers=configure_experts(model,enabled=cpu_experts,pool=pool,
+                                  prefill_rows=cpu_expert_prefill_rows)
+   from tinygrad.llm.kernels.rockchip_softcap import softcap
+-  if getattr(model,'cpu_logit_softcap',None) is softcap:delattr(model,'cpu_logit_softcap')
++  current_softcap=getattr(model,'cpu_logit_softcap',None)
++  if current_softcap is softcap or isinstance(current_softcap,functools.partial) and current_softcap.func is softcap:
++    delattr(model,'cpu_logit_softcap')
+   softcap_enabled = cpu_softcap and .125<=getattr(getattr(model,'config',None),'final_logit_softcap',0)<=128
+-  if softcap_enabled:model.cpu_logit_softcap = softcap
++  if softcap_enabled:model.cpu_logit_softcap = functools.partial(softcap,pool=pool) if pool is not None else softcap
+   gelu_blocks,erf_gelu_blocks = 0,0
+   from tinygrad.llm.kernels.rockchip_gelu import gated_gelu
+   from tinygrad.llm.kernels.rockchip_gelu_erf import gated_erf_gelu
+@@ -473,7 +578,8 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+         if precision=='int8' and value.weight.shape[1]>4096:
+           from tinygrad.llm.kernels.rockchip_int8 import RockchipInt8SplitLinear
+           selected_type = RockchipInt8SplitLinear
+-        layer = selected_type(value,prefill,decode,tile_columns)
++        layer = (selected_type(value,prefill,decode,tile_columns,decode_tile_columns)
++                 if decode_tile_columns is not None else selected_type(value,prefill,decode,tile_columns))
+         layer.batch_prefill = batch_prefill and precision=='fp16'
+         if input_scales is not None and name in input_scales:
+           setattr(layer,'input_scale',input_scales[name])
+@@ -552,8 +658,12 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+     if layer.prefill==layer.decode=='off': layer.release_packed()
+   groups = []
+   if fuse_projections:
++    from tinygrad.llm.model import GatedDeltaNetBlock
+     for block in getattr(model,'blk',[]):
+-      for name,attrs in [('attn_qkv',('attn_q','attn_k','attn_v')),('ffn_gate_up',('ffn_gate','ffn_up'))]:
++      projections = [('attn_qkv',('attn_q','attn_k','attn_v')),('ffn_gate_up',('ffn_gate','ffn_up'))]
++      if fused_recurrent_projections and isinstance(block,GatedDeltaNetBlock) and not hasattr(block,'ssm_g_a'):
++        projections.append(('recurrent_projections',('attn_qkv','attn_gate','ssm_beta','ssm_alpha')))
++      for name,attrs in projections:
+         members = tuple(member for attr in attrs if isinstance(member:=getattr(block,attr,None),RockchipLinear))
+         if len(members)!=len(attrs): continue
+         if not any(all(getattr(layer,phase)=='on' for layer in members) for phase in ('prefill','decode')): continue
+@@ -583,18 +693,24 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+   gelu_ffn_blocks = 0
+   if fused_gelu_ffn or any(getattr(block,'fused_gelu_ffn',None) is not None for block in getattr(model,'blk',[])):
+     from tinygrad.llm.model import TransformerBlock
++    from tinygrad.llm.gemma3n import Gemma3nBlock
++    from tinygrad.llm.gemma4 import Gemma4Block
+     from tinygrad.llm.kernels.rockchip_gelu_ffn import RockchipInt8GeluFeedForward
+     from tinygrad.llm.kernels.rockchip_int8 import RockchipInt8Linear
+     for block in getattr(model,'blk',[]):
+       if isinstance(getattr(block,'fused_gelu_ffn',None),RockchipInt8GeluFeedForward):delattr(block,'fused_gelu_ffn')
+       gelu_group,down = getattr(block,'ffn_gate_up',None),getattr(block,'ffn_down',None)
+       config = getattr(block,'config',None)
+-      if (fused_gelu_ffn and type(block) is TransformerBlock and config is not None and config.ffn_activation=='gelu_tanh'
+-          and not config.swiglu_limit and not config.swiglu_up_bias and isinstance(gelu_group,RockchipProjections)
++      standard=((type(block) is TransformerBlock or type(block) is Gemma4Block and fused_gelu_sdk_prefill)
++                and config is not None and config.ffn_activation=='gelu_tanh'
++                and not config.swiglu_limit and not config.swiglu_up_bias)
++      nonsparse=type(block) is Gemma3nBlock and not math.isfinite(block.sparsity)
++      if (fused_gelu_ffn and (standard or nonsparse) and isinstance(gelu_group,RockchipProjections)
+           and isinstance(down,RockchipInt8Linear) and 512<=down.depth<=12288 and down.depth%32==0
+           and gelu_group.joint.columns==down.depth*2 and len(gelu_group.joint.packed)==1 and down.input_scale is None
+           and gelu_group.joint.bias is down.bias is None):
+-        setattr(block,'fused_gelu_ffn',RockchipInt8GeluFeedForward(gelu_group,down,pool=pool if cpu_prefill_pool else None))
++        setattr(block,'fused_gelu_ffn',RockchipInt8GeluFeedForward(gelu_group,down,pool=pool if cpu_prefill_pool else None,
++                                                               decode=fused_gelu_decode, sdk_prefill=fused_gelu_sdk_prefill))
+         gelu_ffn_blocks += 1
+   erf_gelu_ffn_blocks,erf_gelu_decode_blocks = 0,0
+   if fused_erf_gelu_ffn or any(getattr(block,'fused_erf_gelu_ffn',None) is not None for block in getattr(model,'blk',[])):
+@@ -618,7 +734,7 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+   swiglu_ffn_blocks,swiglu_decode_blocks = 0,0
+   if fused_swiglu_ffn or any(getattr(block,'fused_swiglu_ffn',None) is not None for block in getattr(model,'blk',[])):
+     from tinygrad.llm.model import FFNBlock
+-    from tinygrad.llm.kernels.rockchip_gelu_ffn import RockchipInt8SwiGLUFeedForward
++    from tinygrad.llm.kernels.rockchip_gelu_ffn import RockchipInt8SwiGLUFeedForward, supported_down_bias, wide_swiglu_supported
+     from tinygrad.llm.kernels.rockchip_int8 import RockchipInt8Linear
+     for block in getattr(model,'blk',[]):
+       if isinstance(getattr(block,'fused_swiglu_ffn',None),RockchipInt8SwiGLUFeedForward):delattr(block,'fused_swiglu_ffn')
+@@ -626,12 +742,14 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+       config = getattr(block,'config',None)
+       if (fused_swiglu_ffn and isinstance(block,FFNBlock) and config is not None and config.ffn_activation=='silu'
+           and not config.swiglu_limit and not config.swiglu_up_bias and isinstance(swiglu_group,RockchipProjections)
+-          and isinstance(down,RockchipInt8Linear) and 4096<down.depth<=12288 and down.depth%32==0
+-          and swiglu_group.joint.columns==down.depth*2 and len(swiglu_group.joint.packed)==1 and down.input_scale is None
+-          and swiglu_group.joint.bias is down.bias is None):
+-        raw_decode=fused_swiglu_decode and all(layer.decode=='on' for layer in (*swiglu_group.layers,down))
++          and isinstance(down,RockchipInt8Linear) and down.depth%32==0
++          and ((512<=down.depth<=12288 and len(swiglu_group.joint.packed)==1) or wide_swiglu_supported(swiglu_group.joint,down))
++          and swiglu_group.joint.columns==down.depth*2 and (down.input_scale is None or ONPU_INT8_HADAMARD)
++          and swiglu_group.joint.bias is None and supported_down_bias(down)):
++        raw_decode=(fused_swiglu_decode and not wide_swiglu_supported(swiglu_group.joint,down)
++                    and all(layer.decode=='on' for layer in (*swiglu_group.layers,down)))
+         setattr(block,'fused_swiglu_ffn',RockchipInt8SwiGLUFeedForward(swiglu_group,down,pool=pool if cpu_prefill_pool else None,
+-                                                                 decode=raw_decode))
++                                                                 decode=raw_decode,legacy_division=fused_ffn and down.depth<=4096))
+         swiglu_ffn_blocks += 1
+         swiglu_decode_blocks += int(raw_decode)
+   cleaner = None
+@@ -643,6 +761,7 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+   # The final vocabulary projection is one row in both phases. Select by model
+   # phase, rather than treating every one-row kernel as a decode operation.
+   shared_state:SharedHostPool|None = None
++  exact_preparation_changes:list[dict] = []
+   def in_phase(jit, phase):
+     handle = getattr(jit,'_rockchip_base_jit',None)
+     previous = handle() if isinstance(handle,weakref.ReferenceType) else handle
+@@ -666,13 +785,29 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+         with contextlib.ExitStack() as scope:
+           if phase=='prefill' and shared_state is not None:
+             scope.enter_context(shared_state.scope())
+-          elif pool is not None and (phase=='decode' or cpu_prefill_pool or recurrent_pool or mla_pool or expert_pool):
++          elif pool is not None and not pool.active and (phase=='decode' or cpu_prefill_pool or recurrent_pool or mla_pool or expert_pool):
+             scope.enter_context(pool if phase=='decode' else pool.prefill())
+           if helper is not None and getattr(getattr(selected,'captured',None),'warmed',False): scope.enter_context(helper)
+           result = selected(*args, **kwargs)
+         if native_replay and getattr(selected,'captured',None) is not None:
+           from tinygrad.llm.kernels.rockchip_replay import RockchipCapturedJit
+-          if not isinstance(selected.captured,RockchipCapturedJit): selected.captured = RockchipCapturedJit(selected.captured,cleaner)
++          if not isinstance(selected.captured,RockchipCapturedJit):
++            from tinygrad.llm.kernels.rockchip_prepare_pool import rewrite_rwkv_programs
++            transform:Callable[[UOp],UOp]|None=(functools.partial(rewrite_rwkv_programs,state=shared_state)
++                       if cpu_rwkv_weights and shared_state is not None and phase=='prefill' else
++                       functools.partial(rewrite_preparation_programs,state=shared_state,phase=phase)
++                       if shared_state is not None and ((recurrent_blocks and
++                       (phase=='prefill' and ONPU_GDN_PREP_POOL or phase=='decode' and ONPU_GDN_DECODE_PREP_POOL))
++                       or phase=='prefill' and ONPU_LFM_FLAT_POINTWISE) else None)
++            if cpu_exact_rows or cpu_sparse_lookup:
++              from tinygrad.llm.kernels.rockchip_exact_prepare import rewrite_exact_preparation
++              base_transform=transform
++              def exact_transform(linear:UOp) -> UOp:
++                if base_transform is not None:linear=base_transform(linear)
++                return rewrite_exact_preparation(linear,pool=pool,rows=cpu_exact_rows,sparse_lookup=cpu_sparse_lookup,
++                                                 phase=phase,records=exact_preparation_changes)
++              transform=exact_transform
++            selected.captured = RockchipCapturedJit(selected.captured,cleaner,program_transform=transform)
+         return result
+       finally:
+         for layer in layers: layer.phase = None
+@@ -681,7 +816,8 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+     setattr(run,'_rockchip_base_jit',weakref.ref(jit))
+     return run
+   for phase, attr in [('prefill','prefill_jit'),('decode','rollout_jit'),
+-                      ('prefill','greedy_prefill_jit'),('decode','greedy_rollout_jit'),('prefill','embeddings_prefill_jit'),
++                      ('prefill','greedy_prefill_jit'),('prefill','greedy_uncached_jit'),('decode','greedy_rollout_jit'),
++                      ('prefill','embeddings_prefill_jit'),
+                       ('prefill','greedy_embeddings_prefill_jit'),('prefill','sampled_embeddings_prefill_jit'),
+                       ('decode','greedy_scalar_jit')]:
+     if hasattr(model,attr): setattr(model,attr,in_phase(getattr(model,attr),phase))
+@@ -733,13 +869,20 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+             and (unnormalized or isinstance(query_weight,Tensor) and isinstance(key_weight,Tensor)
+                  and all(w.device=='CPU' and w.dtype in (dtypes.half,dtypes.float) for w in (query_weight,key_weight)))):
+           prepared_type:type[RockchipPreparedQKV] = RockchipPreparedQKV
+-          if (precision=='int8' and len(qkv_group.joint.packed)==1
++          if (precision=='int8' and (len(qkv_group.joint.packed)==1 or len(getattr(qkv_group.joint,'k_parts',()))==1)
+               and (qkv_group.joint.bias is None or qkv_group.joint.bias.device=='CPU'
+                    and qkv_group.joint.bias.dtype in (dtypes.half,dtypes.float))):
+             from tinygrad.llm.kernels.rockchip_int8 import RockchipInt8PreparedQKV
+             prepared_type = RockchipInt8PreparedQKV
+           setattr(block,'prepared_qkv',prepared_type(qkv_group,config.n_heads,query_weight,key_weight,config.norm_eps))
+           prepared_blocks += 1
++  head_gates=0
++  for block in getattr(model,'blk',[]):
++    if hasattr(block,'cpu_head_gate'):delattr(block,'cpu_head_gate')
++    if cpu_head_gate and getattr(getattr(block,'config',None),'attn_head_gate',False):
++      from tinygrad.llm.kernels.rockchip_cpu import head_gate
++      setattr(block,'cpu_head_gate',head_gate)
++      head_gates+=1
+   norms = 0
+   if cpu_norm:
+     for obj,name in [*((block,name) for block in getattr(model,'blk',[]) for name in ('attn_norm','ffn_norm')),(model,'output_norm')]:
+@@ -747,21 +890,74 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+       if isinstance(source,nn.RMSNorm) and source.weight is not None and source.weight.device=='CPU':
+         setattr(obj,name,RockchipRMSNorm(source))
+         norms += 1
+-  packed_weights={id(tensor):tensor for layer in (*layers,*(group.joint for group in groups)) for tensor in layer.packed}
++  packed_weights={id(tensor):tensor for layer in (*layers,*(group.joint for group in groups))
++                  for tensor in (*layer.packed,*(part for parts in getattr(layer,'k_parts',()) for part in parts))}
+   # Other graph families can retain local-thread kernels. Do not pin their
+   # caller to one core until all large preparation work has shared dispatch.
++  # Plain GELU graphs can keep elementwise QKV preparation (e.g. score softcap).
++  # Their threaded attention/norm/dequant/softcap helpers still use this pool.
++  gelu_pool = (attention_blocks>0 and gelu_ffn_blocks==attention_blocks==len(getattr(model,'blk',[]))
++               and static_projections==0 and all(type(b) is TransformerBlock for b in model.blk))
++  erf_pool = erf_pool_eligible(model,prefill,decode,attention_blocks,erf_gelu_blocks,erf_gelu_ffn_blocks,
++                               erf_gelu_decode_blocks,head_gates,static_projections)
+   if (ONPU_SHARED_HOST_POOL and pool is not None and precision=='int8' and prefill!='off'
+-      and attention_blocks>0 and prepared_blocks==ffn_blocks==attention_blocks
+-      and (npu_attention_blocks==attention_blocks or cpu_prefill_pool and swiglu_ffn_blocks==attention_blocks)
++      and attention_blocks>0
++      and ((prepared_blocks==ffn_blocks==attention_blocks
++            and (npu_attention_blocks==attention_blocks or cpu_prefill_pool and swiglu_ffn_blocks==attention_blocks))
++           or cpu_prefill_pool and (gelu_pool or erf_pool))
+       and norms>=2*attention_blocks and not (recurrent_blocks or expert_layers or npu_expert_blocks or mla_projections)):
+     shared_state = shared_host_pool(pool)
++  if ONPU_SHARED_HOST_POOL and pool is not None and cpu_recurrent_scan and cpu_prefill_pool and precision=='int8' and prefill==decode=='on':
++    from tinygrad.llm.model import GatedDeltaNetBlock, TransformerBlock
++    blocks=getattr(model,'blk',[])
++    # These recurrent graphs use shared-program helpers or the same pool for
++    # every threaded operation. Keep KDA, experts and other graph families out.
++    if (recurrent_blocks and not (expert_layers or npu_expert_blocks or mla_projections)
++        and ffn_blocks==len(blocks) and norms>=2*len(blocks) and getattr(getattr(model,'config',None),'max_context',0)==512
++        and all(type(b) in (GatedDeltaNetBlock,TransformerBlock) and not hasattr(b,'ssm_g_a') for b in blocks)):
++      shared_state = shared_host_pool(pool)
++  if ONPU_SHARED_HOST_POOL and pool is not None and cpu_prefill_pool and precision=='int8' and prefill==decode=='on':
++    from tinygrad.llm.model import ShortConvBlock, ShortConvolution, TransformerBlock
++    blocks=getattr(model,'blk',[])
++    # Short convolution uses single-threaded elementwise kernels. Its linear
++    # projections and every threaded attention/FFN helper must be prepared.
++    if (0<attention_blocks<len(blocks) and prepared_blocks==attention_blocks
++        and ffn_blocks==swiglu_ffn_blocks==len(blocks) and norms>=2*len(blocks)
++        and getattr(getattr(model,'config',None),'max_context',0)==512
++        and not (recurrent_blocks or expert_layers or npu_expert_blocks or mla_projections)
++        and all(type(b) in (ShortConvBlock,TransformerBlock) for b in blocks)
++        and all(type(b.shortconv) is ShortConvolution and all(isinstance(p,RockchipInt8Linear) and p.prefill=='on'
++                    for p in (b.shortconv.in_proj,b.shortconv.out_proj)) for b in blocks if type(b) is ShortConvBlock)):
++      shared_state = shared_host_pool(pool)
++  if (ONPU_SHARED_HOST_POOL and cpu_rwkv_weights and pool is not None and cpu_prefill_pool and precision=='int8'
++      and prefill==decode=='on' and static_projections==0):
++    from tinygrad.llm.rwkv import RWKV7Block
++    blocks=getattr(model,'blk',[])
++    if (blocks and getattr(getattr(model,'config',None),'max_context',0)==512
++        and all(type(b) is RWKV7Block and isinstance(hook:=getattr(b,'rwkv_scan',None),functools.partial)
++                and hook.keywords.get('pool') is pool for b in blocks)):
++      shared_state=shared_host_pool(pool)
++  if (ONPU_SHARED_HOST_POOL and pool is not None and cpu_prefill_pool and precision=='int8'
++      and gemma4_pool_eligible(model,prefill,decode,attention_blocks,gelu_ffn_blocks if fused_gelu_sdk_prefill else 0,norms,cpu_exact_rows)):
++    shared_state=shared_host_pool(pool)
+   setattr(model,'_shared_host_pool',weakref.ref(shared_state) if shared_state is not None else None)
+   return {'layers':len(layers),'scaled_layers':len(used_scales),'fused_groups':len(groups),'tile_columns':tile_columns,
++          'cpu_shortconv_weight_tensors':shortconv_weights,'cpu_rwkv_weight_tensors':rwkv_weights,
++          'fused_recurrent_projection_blocks':sum(isinstance(getattr(b,'recurrent_projections',None),RockchipProjections)
++            for b in getattr(model,'blk',[])),
+           'shared_host_pool':shared_state is not None,'shared_host_pool_requested':bool(ONPU_SHARED_HOST_POOL),
++          'cpu_preparation_pool_requested':bool(ONPU_GDN_PREP_POOL and recurrent_blocks and shared_state is not None),
++          'cpu_decode_preparation_pool_requested':bool(ONPU_GDN_DECODE_PREP_POOL and recurrent_blocks and shared_state is not None),
++          'cpu_preparation_programs':shared_state.preparation_changes if shared_state is not None else [],
+           'cpu_static_projections':static_projections,
++          'cpu_static_row_block':getenv('ONPU_STATIC_GEMM_ROWS',4) if static_projections else None,
++          'cpu_exact_rows':cpu_exact_rows,'cpu_sparse_lookup':cpu_sparse_lookup,
++          'cpu_exact_preparation_sources':exact_preparation_changes,
+           'cpu_mla_weights':mla_weights,
+           'cpu_mla_attention_blocks':mla_attention,
+           'cpu_mla_projection_blocks':cpu_mla_projection_blocks,
++          'cpu_mla_pack_once':cpu_mla_pack_once,
++          'cpu_mla_decode_pool':cpu_mla_decode_pool,
+           'cpu_mla_projection_packed_weight_bytes':sum(getattr(block,'cpu_mla_projections').packed_bytes
+             for block in getattr(model,'blk',[]) if getattr(block,'cpu_mla_projections',None) is not None),
+           'cpu_expert_layers':expert_layers,
+@@ -774,6 +970,8 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+           'cpu_gelu_blocks':gelu_blocks,
+           'cpu_erf_gelu_blocks':erf_gelu_blocks,
+           'fused_gelu_ffn_blocks':gelu_ffn_blocks,
++          'fused_gelu_sdk_prefill_blocks':gelu_ffn_blocks if fused_gelu_sdk_prefill else 0,
++          'fused_gelu_decode_blocks':gelu_ffn_blocks if fused_gelu_decode else 0,
+           'fused_erf_gelu_ffn_blocks':erf_gelu_ffn_blocks,
+           'fused_erf_gelu_decode_blocks':erf_gelu_decode_blocks,
+           'fused_swiglu_ffn_blocks':swiglu_ffn_blocks,
+@@ -782,16 +980,19 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+           'shared_projection_layers':sum(layer.shared_projection is not None for layer in layers),
+           'packed_weight_bytes':sum(tensor.nbytes() for tensor in packed_weights.values())+
+                                 sum(p.packed_bytes for p in mla_projections)+npu_expert_bytes,
++          'k_split_layers':sum(bool(getattr(layer,'k_parts',())) for layer in layers),
++          'grouped_split_layers':sum(getattr(layer,'grouped_weight',None) is not None for layer in layers),
+           'batch_prefill':batch_prefill,
+-          'cpu_attention_blocks':attention_blocks,
++          'cpu_attention_blocks':attention_blocks,'cpu_head_gate_blocks':head_gates,
+           'npu_prefill_attention_blocks':npu_attention_blocks,
+           'cpu_recurrent_scan':recurrent_blocks>0,'cpu_recurrent_blocks':recurrent_blocks,
++          'cpu_gdn_direct_decode':bool(recurrent_blocks and ONPU_GDN_DIRECT_DECODE),
+           'cpu_recurrent_pool':recurrent_blocks>0 and recurrent_pool and pool is not None,
+           'packed_attention_blocks':packed_blocks,
+           'cpu_fp16_qk':cpu_fp16_qk and packed_blocks>0,
+           'cpu_int8_qk':cpu_int8_qk and packed_blocks>0,
+           'precision':precision,
+-          'cpu_pool':pool is not None,
++          'cpu_pool':pool is not None,'host_event_wait':bool(pool and getattr(pool,'event_wait',False)),
+           'cpu_prefill_pool':cpu_prefill_pool and pool is not None,
+           'cpu_fast_softmax':cpu_fast_softmax,
+           'cache_cleaning':cleaner is not None,'wake_helper':helper is not None,
+diff --git a/tinygrad/llm/kernels/rockchip_calibration.py b/tinygrad/llm/kernels/rockchip_calibration.py
+new file mode 100644
+index 000000000..8b7bc7fe8
+--- /dev/null
++++ b/tinygrad/llm/kernels/rockchip_calibration.py
+@@ -0,0 +1,25 @@
++"""Checkpoint-bound input-channel scales for existing INT8 projections."""
++import array, gzip, json, math
++from pathlib import Path
++from tinygrad import Tensor, dtypes
++
++
++def load_input_scales(path:str|Path, checkpoint_sha256:str) -> dict[str,Tensor]:
++  path=Path(path)
++  with (gzip.open(path,'rt',encoding='utf-8') if path.suffix=='.gz' else path.open(encoding='utf-8')) as stream:
++    data=json.load(stream)
++  if data.get('schema_version')!=1 or data.get('checkpoint_sha256')!=checkpoint_sha256:
++    raise ValueError('Text input calibration does not match the checkpoint')
++  result:dict[str,Tensor]={}
++  for group in data['groups'].values():
++    try:values=array.array('f',group['scales'])
++    except (TypeError,ValueError,OverflowError) as exc:
++      raise ValueError('Input channel scales must be finite positive vectors') from exc
++    if not values or any(not math.isfinite(value) or value<=0 for value in values):
++      raise ValueError('Input channel scales must be finite positive vectors')
++    scale=Tensor(list(values),device='CPU',dtype=dtypes.float)
++    for name in group['members']:
++      if not isinstance(name,str) or not name:raise ValueError('Invalid calibrated projection name')
++      if name in result:raise ValueError('Duplicate calibrated projection')
++      result[name]=scale
++  return result
+diff --git a/tinygrad/llm/kernels/rockchip_cpu.py b/tinygrad/llm/kernels/rockchip_cpu.py
+index 4d3d96576..ddbe74ecf 100644
+--- a/tinygrad/llm/kernels/rockchip_cpu.py
++++ b/tinygrad/llm/kernels/rockchip_cpu.py
+@@ -486,7 +486,7 @@ def unpack_tiles(parts:list[Tensor], split:bool=False) -> Tensor:
+ @shared_program
+ @functools.cache
+ def _rms_norm(out:UOp, source:UOp, weight:UOp, rows:int, width:int, eps:float, parallel:bool|None=None,
+-              active:UOp|None=None) -> UOp:
++              active:UOp|None=None, exact:bool=False) -> UOp:
+   dtype = '__fp16' if weight.dtype is dtypes.half else 'float'
+   load = '__builtin_convertvector(*(const half4*)(weight+c),float4)' if dtype=='__fp16' else '*(const float4*)(weight+c)'
+   if parallel is None: parallel = rows*width>=131072
+@@ -504,6 +504,31 @@ def _rms_norm(out:UOp, source:UOp, weight:UOp, rows:int, width:int, eps:float, p
+   worker = '''static void *norm_worker(void *opaque) {
+     Work *w=(Work*)opaque;norm_part(w->out,w->src,w->weight,w->begin,w->end);return (void*)0;
+   }''' if parallel else ''
++  # Two arithmetic variants, chosen by `exact`. The exact one reproduces tinygrad's
++  # generic elementwise decomposition bit for bit, which is the reference the model
++  # uses when this kernel is not selected. Two verified differences from the shipped
++  # variant:
++  #   1. the variance reduces through ONE scalar accumulator with the square multiply
++  #      contracted into an FMA (acc = fma(v,v,acc)). A float4-lane accumulator rounds
++  #      the square separately and drifts 1 ulp on ~25% of rows.
++  #   2. .rsqrt() lowers to a DIVISION (x/sqrt(t)), not x*(1/sqrt(t)). The reciprocal
++  #      rounds twice and differs on ~28% of elements.
++  inv_w, eps_lit = f'{1/width:.17g}f', f'{eps:.17g}f'
++  if exact:
++    body = f'''float acc=0.0f;
++      for(int c=0;c<{width};c+=4) {{float4 v=*(const float4*)(src+r*{width}+c);
++        acc=__builtin_fmaf(v[0],v[0],acc); acc=__builtin_fmaf(v[1],v[1],acc);
++        acc=__builtin_fmaf(v[2],v[2],acc); acc=__builtin_fmaf(v[3],v[3],acc);}}
++      float denominator=__builtin_sqrtf(acc*{inv_w}+{eps_lit});
++      for(int c=0;c<{width};c+=4) {{float4 value=*(const float4*)(src+r*{width}+c),gamma={load};
++        *(float4*)(out+r*{width}+c)=((value/(float4)denominator))*gamma;}}'''
++  else:
++    body = f'''float4 acc=(float4)0;
++      for(int c=0;c<{width};c+=4) {{float4 value=*(const float4*)(src+r*{width}+c);acc=acc+value*value;}}
++      float sum=((acc[0]+acc[1])+acc[2])+acc[3];
++      float inverse=1.0f/__builtin_sqrtf(sum*{inv_w}+{eps_lit});
++      for(int c=0;c<{width};c+=4) {{float4 value=*(const float4*)(src+r*{width}+c),gamma={load};
++        *(float4*)(out+r*{width}+c)=(value*(float4)inverse)*gamma;}}'''
+   text = f'''typedef float float4 __attribute__((aligned(16),ext_vector_type(4)));
+   typedef __fp16 half4 __attribute__((aligned(8),ext_vector_type(4)));
+   static void norm_part(float*,const float*,const {dtype}*,int,int);
+@@ -514,12 +539,7 @@ def _rms_norm(out:UOp, source:UOp, weight:UOp, rows:int, width:int, eps:float, p
+   }}
+   static void norm_part(float *out,const float *src,const {dtype} *weight,int begin,int end) {{
+     for(int r=begin;r<end;r++) {{
+-      float4 acc=(float4)0;
+-      for(int c=0;c<{width};c+=4) {{float4 value=*(const float4*)(src+r*{width}+c);acc=acc+value*value;}}
+-      float sum=((acc[0]+acc[1])+acc[2])+acc[3];
+-      float inverse=1.0f/__builtin_sqrtf(sum*{1/width:.17g}f+{eps:.17g}f);
+-      for(int c=0;c<{width};c+=4) {{float4 value=*(const float4*)(src+r*{width}+c),gamma={load};
+-        *(float4*)(out+r*{width}+c)=(value*(float4)inverse)*gamma;}}
++      {body}
+     }}
+   }}
+   {worker}'''
+@@ -541,7 +561,11 @@ def rms_norm(x:Tensor, weight:Tensor, eps:float) -> Tensor:
+   active = (Tensor([count] if isinstance(count,int) else count,device='CPU',dtype=dtypes.int).reshape(1),) if zero_tail else ()
+   out = Tensor.empty(*x.max_shape,device='CPU',dtype=dtypes.float).custom_kernel(
+     x.pad_to(x.max_shape).contiguous(),weight.contiguous(),*active,
+-    fxn=lambda o,a,w,*n:_rms_norm(o,a,w,rows,width,eps,active=n[0] if n else None))[0]
++    fxn=lambda o,a,w,*n:_rms_norm(o,a,w,rows,width,eps,active=n[0] if n else None,
++                                  # Only the decode geometry takes the exact path: prefill already
++                                  # used this kernel before the fix, so changing it there would alter
++                                  # numerics the reference soak was measured on.
++                                  exact=rows<16))[0]
+   logical = out.shrink(tuple((0,s) for s in x.shape))
+   if ONPU_NORM_QUANT:
+     from tinygrad.llm.kernels.rockchip_norm_quant import register_norm
+diff --git a/tinygrad/llm/kernels/rockchip_embedding.py b/tinygrad/llm/kernels/rockchip_embedding.py
+new file mode 100644
+index 000000000..867da5c06
+--- /dev/null
++++ b/tinygrad/llm/kernels/rockchip_embedding.py
+@@ -0,0 +1,163 @@
++"""Direct packed Q8_0 CPU embedding rows, without a vocabulary-sized temporary."""
++import functools,math,weakref
++from pathlib import Path
++from typing import Any
++from dataclasses import replace
++from tinygrad import Tensor,dtypes
++from tinygrad.helpers import TRAINING
++from tinygrad.llm.gguf import gguf_parse,_mapped_cpu_bytes
++from tinygrad.llm.kernels.rockchip_cpu import _renderer
++from tinygrad.llm.kernels.rockchip_padding import capacity_input,mark_zero_tail
++from tinygrad.uop.ops import UOp,Ops,KernelInfo,ProgramInfo
++@functools.cache
++def program(out:UOp,table:UOp,ids:UOp,count:UOp,capacity:int,vocab:int,width:int) -> UOp:
++ source=f"""typedef float F4 __attribute__((ext_vector_type(4),aligned(1)));
++ typedef signed char C4 __attribute__((ext_vector_type(4),aligned(1)));
++ typedef __fp16 H4 __attribute__((ext_vector_type(4),aligned(1)));
++ void cpu_packed_q8_embedding(__fp16 *out,const unsigned char *table,const int *ids,const int *count) {{
++  int active=*count;
++  if(active<1 || active>{capacity}){{for(int j=0;j<{capacity*width};j++)out[j]=0;return;}}
++  for(int row=0;row<{capacity};row++){{
++   int token=row<active?ids[row]:-1;
++   if(token<0 || token>={vocab}){{for(int j=0;j<{width};j++)out[row*{width}+j]=0;continue;}}
++   const unsigned char *p=table+(unsigned long)token*{width//32*34};
++   for(int block=0;block<{width//32};block++){{
++    float scale=(float)*(const __fp16*)(p+block*34);
++    for(int j=0;j<32;j+=4){{
++     F4 value=__builtin_convertvector(*(const C4*)(p+block*34+2+j),F4)*(F4){{scale,scale,scale,scale}};
++     *(H4*)(out+row*{width}+block*32+j)=__builtin_convertvector(value,H4);
++    }}
++   }}
++  }}
++ }}"""
++ renderer=_renderer()
++ sink=UOp.sink(out,table,ids,count,arg=KernelInfo('cpu_packed_q8_embedding'))
++ info=replace(ProgramInfo.from_sink(sink,renderer.target),outs=(0,),ins=(1,2,3))
++ return UOp(Ops.PROGRAM,arg=info,src=(sink,UOp(Ops.LINEAR,src=(out,table,ids,count)),UOp(Ops.SOURCE,arg=source),
++                                   UOp(Ops.BINARY,arg=renderer.compiler.compile_cached(source))))
++class RockchipQ8Embedding:
++  """Inference-only Q8_0 lookup retaining the original logical FP16 weight.
++
++  Changed or realized weights, gradients and unqualified index layouts use the
++  original embedding. The checkpoint bytes must remain immutable, as with the
++  other prepared Rockchip weights.
++  """
++  def __init__(self, source:Any, raw:Tensor, vocab:int, width:int, checkpoint:str=''):
++    if (type(vocab) is not int or type(width) is not int or not 1<=vocab<2**31 or not 32<=width<=32768 or width%32
++        or source.weight.device!='CPU' or source.weight.dtype is not dtypes.half or source.weight.shape!=(vocab,width)
++        or raw.device!='CPU' or raw.dtype is not dtypes.uint8 or raw.shape!=(vocab*(width//32)*34,)):
++      raise ValueError('Unsupported packed CPU embedding geometry')
++    self.source,self.weight,self.raw=source,source.weight,raw
++    self.vocab,self.width,self.checkpoint=vocab,width,checkpoint
++    self._origin=weakref.ref(self.weight.uop)
++    self.fast_traces,self.fallback_traces=0,0
++
++  def __call__(self, indices:Tensor) -> Tensor:
++    capacity=math.prod(indices.max_shape)
++    if (indices.device!='CPU' or indices.dtype is not dtypes.int32 or indices.ndim not in (1,2)
++        or indices.ndim==2 and indices.max_shape[0]!=1 or not 1<=capacity<=512
++        or self.source.weight is not self.weight or self.weight.uop is not self._origin()
++        or self.weight.uop.is_realized or TRAINING):
++      self.fallback_traces+=1
++      return self.source(indices)
++    self.fast_traces+=1
++    active=math.prod(indices.shape)
++    count=Tensor(active,device='CPU',dtype=dtypes.int32).reshape(1).clone()
++    result=Tensor.empty(capacity,self.width,device='CPU',dtype=dtypes.half).custom_kernel(
++      self.raw,capacity_input(indices).contiguous(),count,
++      fxn=lambda o,t,i,c:program(o,t,i,c,capacity,self.vocab,self.width))[0]
++    full=result.reshape(*indices.max_shape,self.width)
++    logical=result[:active].reshape(*indices.shape,self.width)
++    return mark_zero_tail(logical,full,'embedding')
++
++  def metadata(self) -> dict:
++    return {'enabled':True,'format':'Q8_0','vocabulary':self.vocab,'width':self.width,'raw_bytes':self.raw.nbytes(),
++            'fast_traces':self.fast_traces,'fallback_traces':self.fallback_traces,'checkpoint':self.checkpoint}
++
++
++def configure(model:Any, checkpoint:Path|str, enabled:bool=True) -> dict:
++  from tinygrad import nn
++  if type(enabled) is not bool:raise ValueError('CPU packed embedding selection must be a bool')
++  source=getattr(model,'token_embd',None)
++  if not enabled:
++    if isinstance(source,RockchipQ8Embedding):model.token_embd=source.source
++    return {}
++  path=str(Path(checkpoint).resolve())
++  if isinstance(source,RockchipQ8Embedding):
++    if source.checkpoint!=path:raise ValueError('Embedding checkpoint changed after preparation')
++    return source.metadata()
++  if not isinstance(source,nn.Embedding) or source.weight.device!='CPU' or source.weight.dtype is not dtypes.half:return {}
++  _,entries=gguf_parse(path)
++  if 'token_embd.weight' not in entries:return {}
++  data,shape,kind=entries['token_embd.weight']
++  if kind!=8 or shape!=source.weight.shape or len(shape)!=2:return {}
++  model.token_embd=RockchipQ8Embedding(source,_mapped_cpu_bytes(data,{}),shape[0],shape[1],checkpoint=path)
++  return model.token_embd.metadata()
++
++
++class RockchipSegmentedQ8Embedding:
++  """Inference-only whole Q8 lookup retaining the original segmented fallback.
++
++  The checked Gemma4 table exceeds signed 32-bit indexing. The existing CPU
++  decoder uses unsigned-long row offsets and keeps the mapped file alive.
++  Changed weights/geometry, training and unsupported indices use the source.
++  """
++  def __init__(self, source:Any, raw:Tensor, checkpoint:str=''):
++    from tinygrad.llm.gemma4 import SegmentedEmbedding
++    if (type(source) is not SegmentedEmbedding or (source.vocab,source.width,source.rows)!=(262144,8960,16384)
++        or len(source.chunks)!=16 or raw.device!='CPU' or raw.dtype is not dtypes.uint8 or raw.shape!=(2495610880,)
++        or any(c.weight.device!='CPU' or c.weight.dtype is not dtypes.half or c.weight.shape!=(16384,8960)
++               for c in source.chunks)):
++      raise ValueError('Unsupported packed segmented CPU embedding geometry')
++    self.source,self.raw,self.checkpoint=source,raw,checkpoint
++    self.weights=tuple(c.weight for c in source.chunks)
++    self._origins=tuple(weakref.ref(w.uop) for w in self.weights)
++    self.fast_traces,self.fallback_traces=0,0
++
++  def __call__(self, indices:Tensor) -> Tensor:
++    capacity=math.prod(indices.max_shape)
++    if (indices.device!='CPU' or indices.dtype is not dtypes.int32 or indices.ndim not in (1,2)
++        or indices.ndim==2 and indices.max_shape[0]!=1 or not 1<=capacity<=512 or TRAINING
++        or (self.source.vocab,self.source.width,self.source.rows)!=(262144,8960,16384)
++        or len(self.source.chunks)!=16
++        or any(c.weight is not w or w.uop is not origin() or w.uop.is_realized
++               for c,w,origin in zip(self.source.chunks,self.weights,self._origins))):
++      self.fallback_traces+=1
++      return self.source(indices)
++    self.fast_traces+=1
++    active=math.prod(indices.shape)
++    count=Tensor(active,device='CPU',dtype=dtypes.int32).reshape(1).clone()
++    result=Tensor.empty(capacity,8960,device='CPU',dtype=dtypes.half).custom_kernel(
++      self.raw,capacity_input(indices).contiguous(),count,
++      fxn=lambda o,t,i,c:program(o,t,i,c,capacity,262144,8960))[0]
++    full=result.reshape(*indices.max_shape,8960)
++    logical=result[:active].reshape(*indices.shape,8960)
++    values=mark_zero_tail(logical,full,'embedding').float()
++    # The source's masked chunk sum turns every signed zero into positive zero.
++    return values.eq(0).where(0.0,values)
++
++  def metadata(self) -> dict:
++    return {'enabled':True,'format':'Q8_0','vocabulary':262144,'width':8960,'chunks':16,
++            'raw_bytes':self.raw.nbytes(),'fast_traces':self.fast_traces,'fallback_traces':self.fallback_traces,
++            'checkpoint':self.checkpoint}
++
++
++def configure_segmented(model:Any, checkpoint:Path|str, enabled:bool=True) -> dict:
++  """Opt into the checked per-layer table without changing other embeddings."""
++  from tinygrad.llm.gemma4 import SegmentedEmbedding
++  if type(enabled) is not bool:raise ValueError('CPU packed side embedding selection must be a bool')
++  source=getattr(model,'per_layer_token_embd',None)
++  if not enabled:
++    if isinstance(source,RockchipSegmentedQ8Embedding):model.per_layer_token_embd=source.source
++    return {}
++  path=str(Path(checkpoint).resolve())
++  if isinstance(source,RockchipSegmentedQ8Embedding):
++    if source.checkpoint!=path:raise ValueError('Side embedding checkpoint changed after preparation')
++    return source.metadata()
++  if type(source) is not SegmentedEmbedding:return {}
++  _,entries=gguf_parse(path)
++  if 'per_layer_token_embd.weight' not in entries:return {}
++  data,shape,kind=entries['per_layer_token_embd.weight']
++  if kind!=8 or shape!=(262144,8960):return {}
++  model.per_layer_token_embd=RockchipSegmentedQ8Embedding(source,_mapped_cpu_bytes(data,{}),checkpoint=path)
++  return model.per_layer_token_embd.metadata()
+diff --git a/tinygrad/llm/kernels/rockchip_exact_prepare.py b/tinygrad/llm/kernels/rockchip_exact_prepare.py
+new file mode 100644
+index 000000000..c83966d6c
+--- /dev/null
++++ b/tinygrad/llm/kernels/rockchip_exact_prepare.py
+@@ -0,0 +1,97 @@
++"""Opt-in CPU preparation rewrites retaining reviewed arithmetic and layouts."""
++from __future__ import annotations
++import functools,hashlib
++from typing import TYPE_CHECKING
++from tinygrad.helpers import ContextVar
++from tinygrad.uop.ops import Ops,ProgramInfo,UOp
++from tinygrad.llm.kernels.rockchip_cpu import _renderer
++from tinygrad.llm.kernels.rockchip_prepare_pool import _split_independent_rows
++if TYPE_CHECKING:
++  from tinygrad.llm.kernels.rockchip_pool import AttentionPool
++
++ONPU_CPU_QUERY_NORM_ROWS = ContextVar('ONPU_CPU_QUERY_NORM_ROWS',0)
++
++_QUERY_NORM_SOURCES = {
++  '4091fbb06aefd2334f25855cd40d4a16578774a64c5022844d498036560cde48': 'r_8_128_64_4',
++  'bfbf8f36b02cf0f12984073aee68eb0804ac2fab28ac41135006e21a3e5df62c': 'r_8_128_64_4',
++  '3c05b7f5aca971c09b9c80668a6b99b88d423c0fae99d63df0b2abb403e3c1ba': 'r_8_128_128_4',
++  '840bf527dba7835a3aab7b62c9478d704f516e8e14073498f51ceed60838a680': 'r_8_128_128_4',
++}
++
++_ROW_SOURCES = {
++  '01f4a25a6326b3327414a00fffe0123f901a278d483c3e5e2d3f0476a0c98565': 'r_128_512_4',
++  '0cf3654911173ac39178bd7ea55dbd3cb97e584b1c1eeb3507486c6526e1fdb6': 'r_128_512_4',
++  '221c6e1f4bdc1979669e8b60073e018397b2d216d78b2be191cadba2212743e5': 'r_128_512_4',
++  '2abfa9c634d0818104f201a46778cf68c73ed56dda495102c97147041278162f': 'E_32_512_4_4',
++  '763dab993d83ac4369a9d809e2f326e043710a2f5c244e9e91bfd2b6e5b8a631': 'E_32_512_4_4',
++  '916d6e4b6bc8a28748359ba47b4a8fe12406099c7a29a12c9d3361bcd74657aa': 'r_128_512_4',
++  'bac9180b76f15d9f78f35cd6428cbefb3a94916fec4a4fc546a3c012e897a716': 'r_128_512_4',
++  'ca7c43b39c26678c4b098da85f2db5021251080b72e020edebc61092ad7b549f': 'E_32_512_4_4',
++  'cbb62c27578e5920d3f7d59a6c6b4849f00fc37e0199ecde8c0d9a1b6301ddb2': 'r_128_512_4',
++  'e155c0fdcb399a4103bc924d44623139f31a293f2d86b82002cf4536b95cc20d': 'E_32_512_4_4',
++  '8d64de58dccb7a46dbd2ca6726ebebfea0c097685ed7c4b747f50f3d020bfa79': 'E_32_512_4_4',
++  # Gemma4: independent residual/RMS normalization rows, with original reductions.
++  'e25a78cfe972b4fba3a7bfb00724fa5f794fe3771d2b1c5648b65e0a85fda825': 'E_32_512_3_4',
++  'db701eb855819bcc1b50f205ac54e696ea474f699540e477534d1e3e40b459f4': 'E_32_512_3_4',
++  '77150f3ad1851009aab9c3465c22eb04cc6ca2758eed2e37b7ecdf00ac17f412': 'E_32_512_3_4',
++  '50bd258fd700f162d076321660cf39e212e9c9c13ef4083976fc1f7736a6f90c': 'E_32_512_3_4',
++  'b17a81cf5a8a39f094126cc1177d3bbfa00ae0aaf115cff1c6e3bce16e4ab0ff': 'r_128_384_4',
++  'fdc5b5b9742951b070eb25d641b57c3a30032b8b3763fe9d29b118b017036854': 'r_128_384_4',
++  '0dc14ff7fb565d456b8ab8e5f0a9940fe79173887a376b5cd916815ffc7a189a': 'r_128_384_4',
++}
++_SPARSE_LOOKUP_SHA = 'e88e39c989f1d09637e07cb8f0ba5573763e8990e115a51add776fd559be206d'
++_SPARSE_LOOKUP_SOURCE = """/* ONPU_EXACT_SPARSE_LOOKUP: retain original padded gather layout. */
++void E_64_32_64_4(__fp16* restrict data0_524288,int* restrict data1_1,unsigned char* restrict data2_570425344) {
++  int token=*data1_1;
++  __builtin_memset(data0_524288,0,1048576UL);
++  if((unsigned)token>=262144U)return;
++  int group=token>>12,lane=(token>>10)&3;
++  for(int block=0;block<64;block++){
++    const unsigned char *p=data2_570425344+token*2176+block*34;
++    unsigned short bits=(unsigned short)p[0]+((unsigned short)p[1]<<8);
++    float scale=(float)__builtin_bit_cast(__fp16,bits);
++    for(int j=0;j<32;j++){
++      float value=scale*(float)__builtin_bit_cast(signed char,p[j+2]);
++      data0_524288[(block<<13)+(j<<8)+(group<<2)+lane]=(__fp16)value;
++    }
++  }
++}
++"""
++
++
++@functools.cache
++def _replace(program:UOp,source:str) -> UOp:
++  return program.replace(src=tuple(UOp(Ops.SOURCE,arg=source) if u.op is Ops.SOURCE else
++    UOp(Ops.BINARY,arg=_renderer().compiler.compile_cached(source)) if u.op is Ops.BINARY else u for u in program.src))
++
++
++def rewrite_exact_preparation(linear:UOp, *, pool:AttentionPool|None=None, rows:bool=False, sparse_lookup:bool=False,
++                              phase:str='prefill', records:list[dict]|None=None) -> UOp:
++  """Unknown programs retain their original implementation; overlapping rows run serially."""
++  if type(rows) is not bool or type(sparse_lookup) is not bool:raise ValueError('Exact preparation selection must be bool')
++  if rows and pool is None:raise ValueError('Exact row preparation requires the existing CPU workers')
++  replacements={}
++  for program in linear.toposort(enter_calls=True):
++    if (program.op is not Ops.PROGRAM or not isinstance(program.arg,ProgramInfo) or program.arg.target.device!='CPU'
++        or program.arg.outs!=(0,) or 0 in program.arg.ins):continue
++    sources=[u.arg for u in program.src if u.op is Ops.SOURCE]
++    if len(sources)!=1:continue
++    source=sources[0]
++    digest=hashlib.sha256(source.encode()).hexdigest()
++    name=program.src[0].arg.function_name
++    if rows and phase=='prefill' and (_ROW_SOURCES.get(digest)==name or
++                                    ONPU_CPU_QUERY_NORM_ROWS and _QUERY_NORM_SOURCES.get(digest)==name):
++      assert pool is not None
++      address=pool.prefill_address
++      assert address is not None
++      source,_=_split_independent_rows(source,name,address)
++      source='/* ONPU_EXACT_ROW_PARTITION */\n'+source
++      kind='independent_rows'
++    elif sparse_lookup and digest==_SPARSE_LOOKUP_SHA and name=='E_64_32_64_4':
++      source=_SPARSE_LOOKUP_SOURCE
++      kind='sparse_lookup'
++    else:continue
++    replacements[program]=_replace(program,source)
++    record={'kind':kind,'phase':phase,'source_before_sha256':digest,'source_after_sha256':hashlib.sha256(source.encode()).hexdigest()}
++    if records is not None and record not in records:records.append(record)
++  return linear.substitute(replacements,walk=True,enter_calls=True) if replacements else linear
+diff --git a/tinygrad/llm/kernels/rockchip_grouped_int8.py b/tinygrad/llm/kernels/rockchip_grouped_int8.py
+index 8107fd96d..ff63b6bc5 100644
+--- a/tinygrad/llm/kernels/rockchip_grouped_int8.py
++++ b/tinygrad/llm/kernels/rockchip_grouped_int8.py
+@@ -142,6 +142,53 @@ def pack_weight(weight:Tensor,*,residual:bool=False) -> tuple[Tensor,Tensor]:
+   return packed.to('ROCKCHIP'),scale
+ 
+ 
++@functools.cache
++def _dequantize_program(out:UOp,raw:UOp,sa:UOp,sw:UOp,groups:int,rows:int,columns:int,padded:int) -> UOp:
++  source=f'''void rockchip_grouped_dequantize(float *out,const int *raw,const float *sa,const float *sw) {{
++    for(int row=0;row<{groups*rows};row++) {{
++      const float a=sa[row];const float *w=sw+(row/{rows})*{padded};
++      for(int c=0;c<{columns};c++) out[row*{columns}+c]=((float)raw[row*{padded}+c]*a)*w[c];
++    }}
++  }}'''
++  sink=UOp.sink(out,raw,sa,sw,arg=KernelInfo('rockchip_grouped_dequantize'))
++  renderer=_renderer()
++  info=replace(ProgramInfo.from_sink(sink,renderer.target),outs=(0,),ins=(1,2,3))
++  return UOp(Ops.PROGRAM,arg=info,src=(sink,UOp(Ops.LINEAR,src=(out,raw,sa,sw)),UOp(Ops.SOURCE,arg=source),
++    UOp(Ops.BINARY,arg=renderer.compiler.compile_cached(source))))
++
++
++def dequantize(raw:Tensor,activation_scales:Tensor,scales:Tensor,groups:int,rows:int,columns:int,padded:int) -> Tensor:
++  """Row-major grouped INT32 to FP32 with the reference (value*a)*w rounding."""
++  dense=raw.reshape(groups*rows,padded).contiguous()
++  out=Tensor.empty(groups*rows*columns,device='CPU',dtype=dtypes.float).custom_kernel(
++    dense,activation_scales.contiguous(),scales.contiguous(),
++    fxn=lambda o,r,a,w:_dequantize_program(o,r,a,w,groups,rows,columns,padded))[0]
++  return out.reshape(groups,rows,columns)
++
++
++def shared_matmul(x:Tensor,weight:Tensor,scales:Tensor,columns:int,cores:int=3) -> Tensor:
++  """Grouped INT8 projection where every group consumes the same activation rows.
++
++  Quantize the activation once, then replicate its header/codes per group. This is
++  the gate/up shape: three 4096-column weight groups share one 4096-depth input.
++  """
++  if (x.device!='CPU' or x.ndim!=2 or weight.ndim!=5 or scales.device!='CPU'
++      or scales.dtype is not dtypes.float):raise ValueError('Invalid shared grouped INT8 operands')
++  groups=weight.shape[0]
++  rows,depth=x.shape
++  k=weight.shape[2]*32
++  n=weight.shape[1]*32
++  assert isinstance(groups,int) and isinstance(rows,int) and isinstance(depth,int) and isinstance(k,int) and isinstance(n,int)
++  if (not 1<=groups<=128 or not 1<=rows<=128 or not 0<depth<=k or scales.shape!=(groups,n)
++      or not 0<columns<=n or round_up(columns,32)!=n):raise ValueError('Unsupported shared grouped INT8 geometry')
++  payload,activation_scales=quantize(x,k)
++  codes=payload[round_up(rows*4,64):]
++  repeated=activation_scales.repeat(groups)
++  header=repeated.bitcast(dtypes.uint8).pad_to((round_up(groups*rows*4,64),))
++  raw=raw_matmul(header.cat(codes.repeat(groups)),weight,rows,columns,cores)
++  return dequantize(raw,repeated,scales,groups,rows,columns,k)
++
++
+ @functools.cache
+ def _program(out:UOp,lhs:UOp,rhs:UOp,groups:int,rows:int,columns:int,depth:int,tile:int,cores:int) -> UOp:
+   sink=UOp.sink(out,lhs,rhs,arg=KernelInfo(f'rockchip_grouped_int8_{groups}_{rows}_{columns}_{depth}_{cores}'))
+@@ -168,15 +215,15 @@ def raw_matmul(payload:Tensor,weight:Tensor,rows:int,columns:int,cores:int=3) ->
+   return result.to('CPU').reshape(groups,rows,n)
+ 
+ 
+-def matmul(x:Tensor,weight:Tensor,scales:Tensor,columns:int,cores:int=3,*,residual:bool=False) -> Tensor:
++def matmul(x:Tensor,weight:Tensor,scales:Tensor,columns:int,cores:int=3,*,residual:bool=False,materialize:bool=False) -> Tensor:
+   """Scaled INT32 dots; residual mode adds A0W0 + A1W0 + A0W1 in that order."""
+   if (x.device!='CPU' or x.ndim!=3 or not all(isinstance(n,int) and n>0 for n in x.shape)
+       or weight.ndim!=5 or scales.device!='CPU' or scales.dtype is not dtypes.float):
+     raise ValueError('Invalid grouped INT8 projection operands')
+   groups,rows,depth=x.shape
+   k,n=weight.shape[2]*32,weight.shape[1]*32
+-  assert isinstance(groups,int) and isinstance(rows,int) and isinstance(depth,int) and isinstance(k,int)
+-  if type(residual) is not bool:raise ValueError('Grouped INT8 residual selection must be a bool')
++  assert isinstance(groups,int) and isinstance(rows,int) and isinstance(depth,int) and isinstance(k,int) and isinstance(n,int)
++  if type(residual) is not bool or type(materialize) is not bool:raise ValueError('Grouped INT8 residual/materialize selection must be a bool')
+   packed_groups=groups*(3 if residual else 1)
+   if packed_groups!=weight.shape[0] or depth>k or scales.shape!=(packed_groups,n):
+     raise ValueError('Grouped INT8 scale or feature shape differs')
+@@ -190,6 +237,7 @@ def matmul(x:Tensor,weight:Tensor,scales:Tensor,columns:int,cores:int=3,*,residu
+     header=activation_scales.bitcast(dtypes.uint8).pad_to((round_up(packed_groups*rows*4,64),))
+     payload=header.cat(codes.cat(extra_codes,codes,dim=0).flatten().bitcast(dtypes.uint8))
+   raw=raw_matmul(payload,weight,rows,columns,cores)
++  if not residual and materialize:return dequantize(raw,activation_scales,scales,groups,rows,columns,n)
+   result=(raw.float()*activation_scales.reshape(packed_groups,rows,1))*scales.reshape(packed_groups,1,n)
+   if residual:
+     parts=result.reshape(3,groups,rows,n)
+diff --git a/tinygrad/llm/kernels/rockchip_hadamard.py b/tinygrad/llm/kernels/rockchip_hadamard.py
+new file mode 100644
+index 000000000..4d746aefb
+--- /dev/null
++++ b/tinygrad/llm/kernels/rockchip_hadamard.py
+@@ -0,0 +1,119 @@
++"""Opt-in fixed-sign block-Hadamard preprocessing for CPU INT8 matrices.
++
++Activations and normalized weight transforms cancel before quantization.
++This changes quantization arithmetic and requires model-quality qualification.
++"""
++from __future__ import annotations
++import functools,re
++from tinygrad import Tensor,dtypes
++from tinygrad.helpers import ContextVar,round_up
++from tinygrad.llm.kernels.rockchip_shared_pool import shared_program
++from tinygrad.uop.ops import Ops,UOp
++
++ONPU_INT8_HADAMARD = ContextVar('ONPU_INT8_HADAMARD',0)
++B=128
++# PCG64 seed1281536+depth, packed signs; no NumPy runtime dependency.
++_SIGN_BITS = {
++  2048: bytes.fromhex(
++    'cb682a8bdde825ab09c226fdab116979a245c35c43f79611c4f05bc1a6425c65d041b719cb7584ac354c5ca99d2d7f979e841afbf86f5cfb'
++    '8fed0dc6c93d50d8575992c93d090b697f69dbf3743355da653eaea5564ce2fa6406a7172fef7d0fadebe9a1b7535f36cbc0d0c8329108bf'
++    '8d45168c1b9fbce411c487d4d4bac4149b3046bcd7ace03c3d372fb8231061a5028e0b99ce0f348fcd12c5f8581d6db75042d72f5c80e92a'
++    '8425218e9a5acfb6f6b16ce786d0367e55f741bdcbf4117a2f993a3c0e48202f60969ad99a455ee2a909d9b850e8d945c170f20a96a48362'
++    '8c89986648769a0c57ec04e3124618df38ac30208eabad9c65f71feb87bc7a14'
++  ),
++  3072: bytes.fromhex(
++    '84fa67cc48027176442b3ec6ed8484d756acf2105a7f5b089c5c11a4648c5592425fe88045a19a7a0eb3aedf52f081ea6f43523efba03c5e'
++    '951875fbfabb41a7a0d4db1d0140f8718aee07d8ec89b355367e1a7342f789177a177b436a108ef3055bbd516a88fbdafcda04f43812dfb1'
++    'f37e5c00798a37f7539bf0cc95ccbd12d96574bca13fac8009f5305de49d2dac022d34fdce1379c79d091f10faa8f9d3979af5a494a1bff4'
++    '2ad24db1d3fd9a1a3255c20c84d94393aac1e7106d077978273b550569954ebf03f3449553bcd87e61ce628d0abe5b2c50d3d9a72ae524f0'
++    'b7cf85c2c5fd7f22745a50b6ad8917fb99b50b08ef362738017494b9ee0079a42cca2170659d8cf94a8dcc3ece3db165a128bd329c8ea8c1'
++    'dd9076f00d253baf80ea284947c3fe1d8731b548df9dc81acfbc2f3fca4e199bce571aaf6a3e42960175d1e9cbcb585eeca450d19a9251fa'
++    'bf9175fc4e9e058607893d7a3bac684d9733af54094ab4513ed7dc4400773dbe79803afae171c81cb843a8c2d5da3d70'
++  ),
++  4096: bytes.fromhex(
++    '2469578933e3b0bfd664b859d6fa396d5f6c810050f5f95ca304480340e4a3022258a05867cdb93b859f4acf5198b23f57cf45f765545aac'
++    '41576b53a679b1d89a1725e3dc026cc451441159ec54dad194c48f68cb31e3a91fc2838ac957af1f54f0ebf00cb12293cb85530381c14abf'
++    '3052319c716a75648929623f33a86d1076959d578e5ba14724419b84e018c610c59dad84f502b649c178be340bc25c750b4c4dcd459d43b1'
++    '6f9aad35affb1cb39f9abdf956cfaffcaefea263d81cb5dfc58ef0521059ebc1ec70edb0aead4a137ff71a3ffa9c931731677d853d731e6b'
++    '4430e13c71add6d336fab256f47d4a73061372af072f47a24971b2d7e059793aadbfe75f7afd8e89fc909242ea5fd441e98af1a6b913bb47'
++    'e02615d21bc3f17dce30de748ef71cec80fca516f0a5130287dbc57cc57f966d884de8d3b7fa03b0d73fae5025e5c35571421dd5086aa000'
++    '69275b78fdc690bad2f0a4cc5980239e07eca8989f77736c708f2fe10f39ec30581b35b9e533f9e5cc983c8cb80480856efc38458a8106a7'
++    '84334fb67145bb72c20d11f45c86df0727592b891f22fdd3360c0a4d490cce7cb2dc844941918b2e97879750f248fa150f9bf7a6d5dd0d3f'
++    '5ee2aeb2980b185031457079b63bb29d254bd5a06e5d270406798b22debd8616cdf82d2926dd06af48155196e88a2d191cb33690e4dadfa3'
++    '85456b6cc3a9e03c'
++  ),
++}
++
++
++def supported(depth:int) -> bool:return depth in _SIGN_BITS
++
++
++def enabled(depth:int) -> bool:
++  if ONPU_INT8_HADAMARD.value not in (0,128):raise ValueError('Unsupported INT8 Hadamard block')
++  return bool(ONPU_INT8_HADAMARD and supported(depth))
++
++
++@functools.cache
++def signs(depth:int) -> tuple[int,...]:
++  if not supported(depth):raise ValueError('Unsupported Hadamard depth')
++  bits=_SIGN_BITS[depth]
++  return tuple(-1 if bits[c//8]>>(c%8)&1 else 1 for c in range(depth))
++
++
++@functools.cache
++def transform_source(depth:int,weight:bool=False) -> str:
++ sign=','.join('1' if s>0 else '-1' for s in signs(depth))
++ return f'''static const signed char sign_{depth}[{depth}]={{{sign}}};
++ static __attribute__((always_inline)) void cpu_hadamard_{depth}{'_weight' if weight else ''}(float *dst,const float *src) {{
++  for(int c=0;c<{depth};c++)dst[c]=src[c]*(float)sign_{depth}[c];
++  for(int base=0;base<{depth};base+={B}) {{
++   for(int step=1;step<{B};step*=2)for(int offset=0;offset<{B};offset+=2*step)for(int c=0;c<step;c++) {{
++    float a=dst[base+offset+c],b=dst[base+offset+step+c];dst[base+offset+c]=a+b;dst[base+offset+step+c]=a-b;
++   }}
++  }}
++  {'for(int c=0;c<'+str(depth)+';c++)dst[c]=dst[c]*0.0078125f;' if weight else ''}
++ }}'''
++
++
++@shared_program
++@functools.cache
++def _program(out:UOp,inp:UOp,scales:UOp,rows:int,depth:int,padded:int,weight:bool) -> UOp:
++  from tinygrad.llm.kernels.rockchip_int8 import _quantize
++  from tinygrad.llm.kernels.rockchip_cpu import _renderer
++  # Cache the unpooled program; the outer decorator applies each current scope.
++  p:UOp=getattr(_quantize,'__wrapped__')(out,inp,scales,rows,depth,padded,False)
++  source=next(u.arg for u in p.src if u.op is Ops.SOURCE)
++  old=f'const float *x=input+row*{depth};'
++  if source.count(old)!=1:raise ValueError('Unexpected CPU quantizer source')
++  fn=f'cpu_hadamard_{depth}'+('_weight' if weight else '')
++  source=transform_source(depth,weight)+'\n'+source.replace(old,
++    f'float rotated[{depth}] __attribute__((aligned(16)));{fn}(rotated,input+row*{depth});const float *x=rotated;')
++  return p.replace(src=tuple(UOp(Ops.SOURCE,arg=source) if u.op is Ops.SOURCE else
++                            UOp(Ops.BINARY,arg=_renderer().compiler.compile_cached(source)) if u.op is Ops.BINARY else u for u in p.src))
++
++
++def quantize(x:Tensor,padded:int,*,weight:bool=False) -> tuple[Tensor,Tensor]:
++  if x.device!='CPU' or x.ndim!=2:raise ValueError('Unsupported rotated quantization geometry')
++  rows,depth=x.shape
++  if (not isinstance(rows,int) or not isinstance(depth,int) or not supported(depth) or depth!=padded or not 1<=rows<=24576):
++    raise ValueError('Unsupported rotated quantization geometry')
++  result=Tensor.empty(round_up(rows*4,64)+rows*padded,device='CPU',dtype=dtypes.uint8).custom_kernel(
++    x.float().contiguous(),Tensor.empty(rows,device='CPU',dtype=dtypes.float),
++    fxn=lambda o,a,s:_program(o,a,s,rows,depth,padded,weight))
++  return result[0],result[2]
++
++
++def rotate_ffn_source(source:str) -> str:
++  helpers:dict[int,str]={}
++  def insert(match:re.Match[str]) -> str:
++    depth=int(match[2])
++    if not supported(depth):return match[0]
++    helpers[depth]=transform_source(depth)
++    return match[1]+f'''cpu_hadamard_{depth}(values,values);maximum=(float4)0;bad=(uint4)0;
++   for(int h=0;h<{depth};h+=4) {{
++    float4 v=*(const float4*)(values+h);uint4 bits=__builtin_bit_cast(uint4,v);
++    bad|=(bits&(uint4)0x7f800000)==(uint4)0x7f800000;
++    float4 a=v>=(float4)0?v:-v;maximum=a>maximum?a:maximum;
++   }}'''+match[3]
++  source,_=re.subn(r'(float values\[(\d+)\].*?)(float largest=maximum\[0\];)',insert,source,flags=re.S)
++  return '\n'.join(helpers.values())+'\n'+source if helpers else source
+diff --git a/tinygrad/llm/kernels/rockchip_idle.c b/tinygrad/llm/kernels/rockchip_idle.c
+index 285c4b548..bdb1c55f7 100644
+--- a/tinygrad/llm/kernels/rockchip_idle.c
++++ b/tinygrad/llm/kernels/rockchip_idle.c
+@@ -22,9 +22,9 @@ static void *run(void *unused){
+     pthread_mutex_lock(&mutex);
+     while(atomic_load_explicit(&state,memory_order_acquire)==0)pthread_cond_wait(&condition,&mutex);
+     int value=atomic_load_explicit(&state,memory_order_acquire);
+-    pthread_mutex_unlock(&mutex);
+-    if(value==2)return 0;
++    if(value==2){pthread_mutex_unlock(&mutex);return 0;}
+     atomic_store_explicit(&busy,1,memory_order_release);
++    pthread_mutex_unlock(&mutex);
+     while(atomic_load_explicit(&state,memory_order_acquire)==1)spin();
+     atomic_store_explicit(&busy,0,memory_order_release);
+   }
+@@ -38,22 +38,31 @@ int start_spinner(void){
+   if(error){pthread_join(thread,0);return error;}
+   started=1;return 0;
+ }
+-int activate_spinner(int cpu){
+-  if(!started||atomic_load(&state)!=0||atomic_load(&busy))return EBUSY;
++static int activate(int cpu,int wait){
++  if(!started||atomic_load(&state)!=0)return EBUSY;
++  if(wait)while(atomic_load_explicit(&busy,memory_order_acquire))spin();
+   cpu_set_t mask;CPU_ZERO(&mask);CPU_SET(cpu,&mask);
+   int ret=pthread_setaffinity_np(thread,sizeof(mask),&mask);
+   if(ret)return ret;
+   pthread_mutex_lock(&mutex);atomic_store_explicit(&state,1,memory_order_release);
+   pthread_cond_signal(&condition);pthread_mutex_unlock(&mutex);
+-  while(!atomic_load_explicit(&busy,memory_order_acquire))spin();
++  if(wait)while(!atomic_load_explicit(&busy,memory_order_acquire))spin();
+   return 0;
+ }
+-int pause_spinner(void){
++int activate_spinner(int cpu){return activate(cpu,1);}
++int activate_spinner_async(int cpu){return activate(cpu,0);}
++static int park_spinner(int wait){
+   if(!started)return 0;
++  pthread_mutex_lock(&mutex);
+   atomic_store_explicit(&state,0,memory_order_release);
+-  while(atomic_load_explicit(&busy,memory_order_acquire))spin();
++  pthread_mutex_unlock(&mutex);
++  if(wait)while(atomic_load_explicit(&busy,memory_order_acquire))spin();
+   return 0;
+ }
++int pause_spinner(void){return park_spinner(1);}
++int pause_spinner_async(void){return park_spinner(0);}
++int spinner_busy(void){return atomic_load_explicit(&busy,memory_order_acquire);}
++int spinner_active(void){return atomic_load_explicit(&state,memory_order_acquire)==1;}
+ int spinner_tid(void){return atomic_load(&tid);}
+ int stop_spinner(void){
+   if(!started)return 0;
+diff --git a/tinygrad/llm/kernels/rockchip_idle.py b/tinygrad/llm/kernels/rockchip_idle.py
+index 4185e5007..e8972f951 100644
+--- a/tinygrad/llm/kernels/rockchip_idle.py
++++ b/tinygrad/llm/kernels/rockchip_idle.py
+@@ -1,6 +1,9 @@
+ """A parked, low-priority CPU helper for the RK3588 NPU interrupt CPU."""
+ import atexit, ctypes, functools, hashlib, os, subprocess, tempfile, threading
+ from pathlib import Path
++from tinygrad.helpers import ContextVar
++
++ONPU_ASYNC_IRQ_WAKE = ContextVar('ONPU_ASYNC_IRQ_WAKE',0)
+ 
+ 
+ def _library(source:Path):
+@@ -19,9 +22,11 @@ class IdleHelper:
+   def __init__(self):
+     self.lib = _library(Path(__file__).with_suffix('.c'))
+     self.lib.activate_spinner.argtypes = [ctypes.c_int]
++    self.lib.activate_spinner_async.argtypes = [ctypes.c_int]
+     self.lock = threading.Lock()
+     self.runs = 0
+     self.started = False
++    self._asynchronous = False
+     if error:=self.lib.start_spinner(): raise OSError(error,'NPU idle helper could not start')
+     self.started = True
+     atexit.register(self.close)
+@@ -30,14 +35,19 @@ class IdleHelper:
+ 
+   def __enter__(self):
+     self.lock.acquire()
+-    if error:=self.lib.activate_spinner(0):
++    self._asynchronous = bool(ONPU_ASYNC_IRQ_WAKE)
++    activate = self.lib.activate_spinner_async if self._asynchronous else self.lib.activate_spinner
++    if error:=activate(0):
+       self.lock.release()
+       raise OSError(error,'NPU idle helper cannot use CPU0')
+     self.runs += 1
+     return self
+ 
+   def __exit__(self, *args):
+-    error = self.lib.pause_spinner()
++    # The helper touches only its own atomic state. A stop request can return
++    # while its low-priority thread is descheduled; close still joins it.
++    pause = self.lib.pause_spinner_async if self._asynchronous else self.lib.pause_spinner
++    error = pause()
+     self.lock.release()
+     if error: raise OSError(error,'NPU idle helper could not park')
+ 
+diff --git a/tinygrad/llm/kernels/rockchip_int8.py b/tinygrad/llm/kernels/rockchip_int8.py
+index 232bc0ca8..57e130a79 100644
+--- a/tinygrad/llm/kernels/rockchip_int8.py
++++ b/tinygrad/llm/kernels/rockchip_int8.py
+@@ -1,12 +1,13 @@
+ """Opt-in dynamic per-token/per-channel INT8 matrices with FP32 dequantization."""
+ from __future__ import annotations
+-import copy, functools, struct
++import copy, functools, math, struct
+ from dataclasses import replace
+ from typing import TYPE_CHECKING
+ from tinygrad import Tensor, dtypes
+-from tinygrad.helpers import Target, ceildiv, getenv, round_up
++from tinygrad.helpers import ContextVar, Target, ceildiv, getenv, round_up
+ from tinygrad.llm.kernels.rockchip import RockchipLinear, RockchipFeedForward, RockchipProjections, RockchipPreparedQKV
+-from tinygrad.llm.kernels.rockchip_cpu import _renderer
++from tinygrad.uop.ops import resolve
++from tinygrad.llm.kernels.rockchip_cpu import _renderer, ONPU_NORM_QUANT
+ from tinygrad.llm.kernels.rockchip_shared_pool import ONPU_PREFILL_CPU_TUNING, shared_program
+ from tinygrad.llm.kernels.rockchip_padding import capacity_input
+ from tinygrad.runtime.support.rockchip_int8 import padded_depth, supported_depth, sdk_prefill_supported
+@@ -14,6 +15,10 @@ from tinygrad.uop.ops import KernelInfo, Ops, ProgramInfo, UOp
+ if TYPE_CHECKING:
+   from tinygrad.llm.kernels.rockchip_pool import AttentionPool
+ 
++ONPU_INT8_GROUPED_GATE_UP = ContextVar('ONPU_INT8_GROUPED_GATE_UP',0)
++ONPU_GROUPED_DECODE_DOWN = ContextVar('ONPU_GROUPED_DECODE_DOWN',0)
++ONPU_INT8_REUSE_ACTIVATION = ContextVar('ONPU_INT8_REUSE_ACTIVATION',0)
++
+ def _quantize_vector_source() -> str:
+   return '''typedef signed char char4 __attribute__((aligned(1),ext_vector_type(4)));
+   static __attribute__((always_inline)) float4 rockchip_round_even(float4 x) {
+@@ -119,13 +124,21 @@ def _quantize(out:UOp, inp:UOp, scale_out:UOp, rows:int, depth:int, padded:int,
+                                      UOp(Ops.BINARY,arg=renderer.compiler.compile_cached(source))))
+ 
+ 
+-def quantize(x:Tensor, padded:int, *, sdk_prefill:bool=False) -> tuple[Tensor,Tensor]:
++def quantize(x:Tensor, padded:int, *, sdk_prefill:bool=False, weight:bool=False) -> tuple[Tensor,Tensor]:
+   if x.ndim!=2 or x.device!='CPU' or not isinstance(x.shape[0],int) or not isinstance(x.shape[1],int):
+     raise ValueError('INT8 quantization requires a static CPU matrix')
+   rows,depth = x.shape
+   assert isinstance(rows,int) and isinstance(depth,int)
+   if not 1<=rows<=24576 or not 1<=depth<=padded or not supported_depth(padded): raise ValueError('Unsupported INT8 quantization geometry')
+   if type(sdk_prefill) is not bool:raise ValueError('SDK INT8 quantization layout must be a bool')
++  from tinygrad.llm.kernels.rockchip_hadamard import enabled,quantize as hadamard_quantize
++  if type(weight) is not bool:raise ValueError('Weight quantization selection must be a bool')
++  if enabled(depth):
++    if sdk_prefill or ONPU_NORM_QUANT:raise ValueError('Hadamard quantization requires ordinary layout and separate CPU normalization')
++    return hadamard_quantize(x,padded,weight=weight)
++  if ONPU_NORM_QUANT:
++    from tinygrad.llm.kernels.rockchip_norm_quant import try_quantize
++    if (fused:=try_quantize(x,padded,sdk_prefill=sdk_prefill)) is not None:return fused
+   result = Tensor.empty(round_up(rows*4,64)+rows*padded,device='CPU',dtype=dtypes.uint8).custom_kernel(
+     x.float().contiguous(),Tensor.empty(rows,device='CPU',dtype=dtypes.float),fxn=lambda o,a,s:_quantize(o,a,s,rows,depth,padded,sdk_prefill))
+   return result[0],result[2]
+@@ -260,8 +273,14 @@ def raw_int8_matmul(payload:Tensor, weight:Tensor, rows:int, columns:int, column
+   if type(sdk_prefill) is not bool or sdk_prefill and not sdk_prefill_supported(rows,n,k):
+     raise ValueError('Unsupported SDK INT8 matrix geometry')
+   if type(cpu_output) is not bool:raise ValueError('CPU output selection must be a bool')
++  # Core mode: RKLLM issues three SINGLE-core jobs from three threads, while
++  # oNPU issues one three-core job. Measured: 14078/14112 of RKLLM's decode
++  # groups have the three cores overlapping, core_mask in {1,2,4}. Expose the
++  # core count so the scheduling difference can be A/B'd.
++  cores = int(getenv('ONPU_INT8_DECODE_CORES',0)) or 3
++  if cores not in (1,3): raise ValueError('INT8 core count must be 1 or 3')
+   result = Tensor.empty(rows*n,device=weight.device,dtype=dtypes.int32).custom_kernel(payload.to(weight.device),weight,
+-    fxn=lambda o,a,b:_matmul(o,a,b,rows,n,k,column_offset,3,sdk_prefill,payload_offset or 0))[0]
++    fxn=lambda o,a,b:_matmul(o,a,b,rows,n,k,column_offset,cores,sdk_prefill,payload_offset or 0))[0]
+   return result.to('CPU') if cpu_output else result
+ 
+ 
+@@ -283,18 +302,41 @@ def packed_int8_matmul(x:Tensor, weight:Tensor, scales:Tensor, columns:int, colu
+     fxn=lambda o,a,b,c:_dequantize(o,a,b,c,rows,columns,n,column_offset,sdk))[0]
+ 
+ 
++def _k_split_parts(padded:int) -> tuple[tuple[int,int],...]:
++  """Split a padded INT8 depth into qualified K<=2048 tasks."""
++  if padded<=2048:return ((0,padded),)
++  return tuple((start,min(2048,padded-start)) for start in range(0,padded,2048))
++
++
++def _split_payload(payload:Tensor, rows:int, padded:int, parts:tuple[tuple[int,int],...]) -> list[Tensor]:
++  """Return one valid INT8 payload per K part, reusing the original per-row scales."""
++  header = round_up(rows*4,64)
++  data = payload[header:].reshape(rows,padded)
++  result = []
++  for start,count in parts:
++    result.append(Tensor.cat(payload[:header],data[:,start:start+count].contiguous().reshape(-1)).contiguous())
++  return result
++
++
+ class RockchipInt8Linear(RockchipLinear):
+   def __init__(self, *args):
+     super().__init__(*args)
+     if self.weight.device!='CPU': raise ValueError('INT8 acceleration requires CPU weights')
+     self.scales:list[Tensor] = []
++    # Dual packing: present only when decode_tile_columns differs from tile_columns.
++    self.decode_packed:list[Tensor] = []
++    self.decode_scales:list[Tensor] = []
++    self.k_parts:list[tuple[Tensor,...]] = []
++    self._prepared = False
+     self.input_scale:Tensor|None = None
++    self._grouped_chunks:list[tuple[Tensor,Tensor]] = []
++    self._grouped_first = 0
+ 
+   def scaled_input(self, x:Tensor) -> Tensor: return x if self.input_scale is None else x.float()/self.input_scale
+ 
+   def prepare(self):
+     if self.shared_projection is not None:return
+-    if self.packed: return
++    if self._prepared: return
+     k = padded_depth(self.depth)
+     weight = self.weight
+     if self.input_scale is not None:
+@@ -305,66 +347,163 @@ class RockchipInt8Linear(RockchipLinear):
+       assert isinstance(values,list)
+       if any(not 0<float(value)<float('inf') for value in values): raise ValueError('INT8 input channel scales must be finite and positive')
+       weight = weight.float()*scale
+-    for start in range(0,self.columns,self.tile_columns):
+-      raw,scales = quantize(weight[start:start+self.tile_columns],k)
+-      scales = scales.contiguous().realize()
+-      values = scales.tolist()
+-      assert isinstance(values,list)
+-      if any(not 0<s<float('inf') for s in values): raise ValueError('INT8 weights must be finite')
+-      count = len(values)
+-      n = round_up(count,32)
+-      codes = raw[round_up(count*4,64):].bitcast(dtypes.int8).reshape(count,k).pad(((0,n-count),(0,0)))
+-      from tinygrad.runtime.ops_rockchip import int8_weight_device
+-      device = int8_weight_device(n*k)
+-      self.packed.append(codes.reshape(n//32,32,k//32,32).permute(0,2,1,3).contiguous().to(device).realize())
+-      self.scales.append(scales)
++    def pack(width:int) -> tuple[list[Tensor],list[Tensor]]:
++      packed_out:list[Tensor] = []
++      scales_out:list[Tensor] = []
++      for start in range(0,self.columns,width):
++        raw,scales = quantize(weight[start:start+width],k)
++        scales = scales.contiguous().realize()
++        values = scales.tolist()
++        assert isinstance(values,list)
++        if any(not 0<s<float('inf') for s in values): raise ValueError('INT8 weights must be finite')
++        count = len(values)
++        n = round_up(count,32)
++        codes = raw[round_up(count*4,64):].bitcast(dtypes.int8).reshape(count,k).pad(((0,n-count),(0,0)))
++        from tinygrad.runtime.ops_rockchip import int8_weight_device
++        device = int8_weight_device(n*k)
++        packed_out.append(codes.reshape(n//32,32,k//32,32).permute(0,2,1,3).contiguous().to(device).realize())
++        scales_out.append(scales)
++      return packed_out, scales_out
++
++    self.packed, self.scales = pack(self.tile_columns)
++    if self.decode_tile_columns!=self.tile_columns:
++      self.decode_packed, self.decode_scales = pack(self.decode_tile_columns)
++    self._grouped_chunks.clear()
++    if (ONPU_INT8_GROUPED_GATE_UP and self.input_scale is None and self.bias is None
++        and len(self.packed)==2 and self.packed[0].shape[1]*32==padded_depth(self.depth)
++        and self.packed[1].shape[1]*32==padded_depth(self.depth)):
++      first=self.packed[0].shape[0]*32
++      blocks_total=self.packed[0].shape[0]
++      assert isinstance(first,int) and isinstance(blocks_total,int)
++      if first%12288==0 and 0<first<self.columns and self.packed[1].shape[0]*32==self.columns-first:
++        blocks=4096//32
++        for offset in range(0,blocks_total,3*blocks):
++          weight=self.packed[0][offset:offset+3*blocks].reshape(3,blocks,self.packed[0].shape[1],32,32)
++          scales=self.scales[0][offset*32:(offset+3*blocks)*32].reshape(3,4096)
++          self._grouped_chunks.append((weight,scales))
++        self._grouped_first=first
++    self._prepared = True
+ 
+   def release_packed(self):
+     super().release_packed()
+     self.scales.clear()
++    self.k_parts.clear()
++    self._grouped_chunks.clear()
++    self._grouped_first = 0
++    self._prepared = False
+ 
+   def raw_projection(self, x:Tensor, *, sdk_prefill:bool=False, defer_bias:bool=False) -> tuple[list[Tensor],list[Tensor],list[int]]:
+     if type(defer_bias) is not bool:raise ValueError('Deferred raw projection bias must be a bool')
+-    if x.device!='CPU' or len(self.packed)!=1 or self.columns>12288 or self.bias is not None and not defer_bias:
++    if x.device!='CPU' or not (len(self.packed)==1 or len(self.k_parts)==1) or self.columns>12288 or self.bias is not None and not defer_bias:
+       raise ValueError('Unsupported raw INT8 projection')
+     dense = capacity_input(x).reshape(-1,self.depth)
+-    k = self.packed[0].shape[1]*32
++    k = padded_depth(self.depth)
+     assert isinstance(k,int)
+-    tile_rows = 128 if k<=2048 else 64
++    tile_rows = 128 if len(self.k_parts)==1 or self.depth<=2048 else 64
+     raw,scales,counts = [],[],[]
+     for start in range(0,dense.shape[0],tile_rows):
+       part = dense[start:start+tile_rows]
+       count = part.shape[0]
+       assert isinstance(count,int)
+-      sdk = sdk_prefill and sdk_prefill_supported(count,round_up(self.columns,32),k)
++      sdk = sdk_prefill and not self.k_parts and sdk_prefill_supported(count,round_up(self.columns,32),k)
+       payload,scale = quantize(self.scaled_input(part),k,sdk_prefill=sdk)
+-      raw.append(raw_int8_matmul(payload,self.packed[0],count,self.columns,sdk_prefill=sdk))
++      if self.k_parts:
++        payloads = _split_payload(payload,count,k,_k_split_parts(k))
++        raw.append(self._sum_k_parts(payloads,count,0,0,self.columns))
++      else:
++        raw.append(raw_int8_matmul(payload,self.packed[0],count,self.columns,sdk_prefill=sdk))
+       scales.append(scale)
+       counts.append(count)
+     return raw,scales,counts
+ 
++  def _sum_k_parts(self, payloads:list[Tensor], rows:int, tile:int=0, column:int=0, columns:int|None=None) -> Tensor:
++    if tile>=len(self.k_parts) or len(payloads)!=len(self.k_parts[tile]):raise ValueError('INT8 K-split layout changed')
++    width = min(self.tile_columns,self.columns-tile*self.tile_columns)-column if columns is None else columns
++    total:Tensor|None = None
++    for payload,weight in zip(payloads,self.k_parts[tile]):
++      value = raw_int8_matmul(payload,weight,rows,width,column_offset=column)
++      total = value if total is None else total+value
++    assert total is not None
++    return total
++
++  def _phase_tiles(self, phase:str|None) -> tuple[int,list[Tensor],list[Tensor]]:
++    if phase=='decode' and self.decode_tile_columns!=self.tile_columns:
++      return self.decode_tile_columns, self.decode_packed, self.decode_scales
++    return self.tile_columns, self.packed, self.scales
++
+   def npu(self, x:Tensor) -> Tensor:
+     if self.shared_projection is not None:return self.shared_npu(x)
+     if x.device!='CPU': raise ValueError('INT8 acceleration requires CPU activations')
+     shape = x.shape
+     dense = capacity_input(x).reshape(-1,self.depth)
++    if (self._grouped_chunks and not self.k_parts and x.ndim==3 and x.shape[0]==1 and x.dtype is dtypes.float
++        and isinstance(x.max_shape[1],int) and x.max_shape[1]>1):
++      capacity=dense.shape[0]
++      if isinstance(capacity,int) and 1<=capacity<=128:
++        from tinygrad.llm.kernels.rockchip_grouped_int8 import shared_matmul
++        pieces=[]
++        for weight,scales in self._grouped_chunks:
++          grouped=shared_matmul(dense,weight,scales,4096).realize()
++          pieces.append(Tensor.cat(grouped[0],grouped[1],grouped[2],dim=1))
++        tail_width=self.columns-self._grouped_first
++        tail=[packed_int8_matmul(self.scaled_input(dense[start:start+64,self._grouped_first:self.columns]),
++                                 self.packed[1],self.scales[1],tail_width) for start in range(0,capacity,64)]
++        pieces.append(Tensor.cat(*tail,dim=0))
++        out=Tensor.cat(*pieces,dim=1).reshape(*x.max_shape[:-1],self.columns)
++        out=out.shrink(tuple((0,s) for s in (*shape[:-1],self.columns))).cast(x.dtype)
++        return out if self.bias is None else out+self.bias
+     rows = []
++    if self.k_parts:
++      k = padded_depth(self.depth)
++      parts = _k_split_parts(k)
++      tile_rows = 128
++      for start in range(0,dense.shape[0],tile_rows):
++        part = dense[start:start+tile_rows]
++        count = part.shape[0]
++        assert isinstance(count,int)
++        payload,scale = quantize(self.scaled_input(part),k)
++        payloads = _split_payload(payload,count,k,parts)
++        columns = []
++        for tile in range(len(self.k_parts)):
++          width = min(self.tile_columns,self.columns-tile*self.tile_columns)
++          limit = 24576 if count==1 else 12288
++          for col in range(0,width,limit):
++            chunk = min(limit,width-col)
++            raw = self._sum_k_parts(payloads,count,tile,col,chunk)
++            columns.append(dequantize_tiles([raw],[scale],self.scales[tile][col:col+chunk],[count],chunk))
++        rows.append(Tensor.cat(*columns,dim=1) if len(columns)>1 else columns[0])
++      out = Tensor.cat(*rows,dim=0).reshape(*x.max_shape[:-1],self.columns)
++      out = out.shrink(tuple((0,s) for s in (*shape[:-1],self.columns))).cast(x.dtype)
++      return out if self.bias is None else out+self.bias
++    phase = self.phase or ('decode' if resolve(math.prod(x.shape[:-1])==1,default=False) else 'prefill')
++    tile_columns, packed, scales = self._phase_tiles(phase)
+     tile_rows = 128 if padded_depth(self.depth)<=2048 else 64
+-    if len(self.packed)==1 and self.columns<=12288 and dense.shape[0]>1 and self.bias is None:
++    if len(packed)==1 and self.columns<=12288 and dense.shape[0]>1 and self.bias is None:
+       sdk_enabled = bool(getenv('ONPU_INT8_SDK_PREFILL',0))
+       raw_tiles,tile_scales,counts = self.raw_projection(x,sdk_prefill=sdk_enabled)
+       sdk_tiles = tuple(sdk_enabled and sdk_prefill_supported(m,round_up(self.columns,32),padded_depth(self.depth)) for m in counts)
+-      out = dequantize_tiles(raw_tiles,tile_scales,self.scales[0],counts,self.columns,sdk_tiles=sdk_tiles)
++      out = dequantize_tiles(raw_tiles,tile_scales,scales[0],counts,self.columns,sdk_tiles=sdk_tiles)
+       out = out.reshape(*x.max_shape[:-1],self.columns)
+       out = out.shrink(tuple((0,s) for s in (*shape[:-1],self.columns))).cast(x.dtype)
+       return out if self.bias is None else out+self.bias
+     for start in range(0,dense.shape[0],tile_rows):
+       part = dense[start:start+tile_rows]
++      count = part.shape[0]
++      assert isinstance(count,int)
+       columns = []
+-      for index,(weight,scales) in enumerate(zip(self.packed,self.scales)):
+-        width = min(self.tile_columns,self.columns-index*self.tile_columns)
+-        limit = 24576 if part.shape[0]==1 else 12288
+-        for col in range(0,width,limit): columns.append(packed_int8_matmul(self.scaled_input(part),weight,scales,min(limit,width-col),col))
++      reuse_activation = bool(ONPU_INT8_REUSE_ACTIVATION) and count==1 and len(packed)>1
++      if reuse_activation:
++        payload,activation_scales = quantize(self.scaled_input(part),padded_depth(self.depth))
++      for index,(weight,ws) in enumerate(zip(packed,scales)):
++        width = min(tile_columns,self.columns-index*tile_columns)
++        limit = 24576 if count==1 else 12288
++        for col in range(0,width,limit):
++          chunk = min(limit,width-col)
++          if reuse_activation:
++            raw = raw_int8_matmul(payload,weight,count,chunk,column_offset=col)
++            columns.append(dequantize_tiles([raw],[activation_scales],ws[col:col+chunk],[count],chunk))
++          else:
++            columns.append(packed_int8_matmul(self.scaled_input(part),weight,ws,chunk,col))
+       rows.append(Tensor.cat(*columns,dim=1))
+     out = Tensor.cat(*rows,dim=0).reshape(*x.max_shape[:-1],self.columns)
+     out = out.shrink(tuple((0,s) for s in (*shape[:-1],self.columns))).cast(x.dtype)
+@@ -376,10 +515,13 @@ class RockchipInt8SplitLinear(RockchipInt8Linear):
+   def __init__(self, *args):
+     super().__init__(*args)
+     self.parts:list[RockchipInt8Linear] = []
++    self.grouped_weight:Tensor|None = None
++    self.grouped_scale:Tensor|None = None
++    self.grouped_count = 0
+ 
+   def prepare(self):
+     if self.shared_projection is not None:return
+-    if self.packed:return
++    if self._prepared:return
+     if not 4096<self.depth<=32768:raise ValueError('Unsupported split INT8 projection depth')
+     for start in range(0,self.depth,4096):
+       source = copy.copy(self.source)
+@@ -388,16 +530,54 @@ class RockchipInt8SplitLinear(RockchipInt8Linear):
+       if self.input_scale is not None:part.input_scale = self.input_scale[start:start+4096].contiguous().realize()
+       part.prepare()
+       self.parts.append(part)
+-      self.packed.extend(part.packed)
++      if not part.k_parts and len(part.packed)==1:
++        self.packed.append(part.packed[0])
+       self.scales.extend(part.scales)
++    if len(self.packed)!=len(self.parts):self.packed.clear()
++    if ((getenv('ONPU_INT8_GROUPED_SPLIT',0) or ONPU_GROUPED_DECODE_DOWN) and self.input_scale is None and self.bias is None
++        and len(self.parts)>=4
++        and all(part.depth==4096 and part.columns==self.columns and part.input_scale is None and part.bias is None
++                and len(part.packed)==1 and len(part.scales)==1 for part in self.parts[:3])):
++      # Stack host copies once; the per-part weights stay resident for decode.
++      device = self.parts[0].packed[0].device
++      self.grouped_weight = Tensor.stack(*(part.packed[0].to('CPU') for part in self.parts[:3]),dim=0).contiguous().to(device).realize()
++      self.grouped_scale = Tensor.stack(*(part.scales[0] for part in self.parts[:3]),dim=0).contiguous().realize()
++      self.grouped_count = 3
++    self._prepared = True
+ 
+   def release_packed(self):
+     super().release_packed()
+     self.scales.clear()
++    self.grouped_weight = None
++    self.grouped_scale = None
++    self.grouped_count = 0
+     self.parts.clear()
+ 
+   def npu(self, x:Tensor) -> Tensor:
+     if self.shared_projection is not None:return self.shared_npu(x)
++    if (self.grouped_weight is not None and self.grouped_scale is not None and self.grouped_count
++        and x.device=='CPU' and x.ndim==3 and x.shape[0]==1
++        and isinstance(x.max_shape[1],int) and x.max_shape[1]>=1):
++      from tinygrad.llm.kernels.rockchip_grouped_int8 import matmul as grouped_int8_matmul
++      dense = capacity_input(x)
++      capacity = dense.shape[1]
++      if isinstance(capacity,int) and 1<=capacity<=128 and (capacity>1 or (ONPU_GROUPED_DECODE_DOWN and self.columns==4096)):
++        groups = self.grouped_count
++        first = dense[...,:groups*4096]
++        grouped_x = first.reshape(1,-1,groups,4096).squeeze(0).permute(1,0,2).contiguous()
++        # The grouped dequantizer is a custom program, so the cross-group adds cannot
++        # contract its final multiply into an FMA and change the reference FP32 sum.
++        grouped = grouped_int8_matmul(grouped_x,self.grouped_weight,self.grouped_scale,4096,materialize=True)
++        outputs = [grouped[index].reshape(*dense.shape[:-1],self.columns) for index in range(groups)]
++        result = outputs[0]
++        for output in outputs[1:]:result = result+output
++        offset = groups*4096
++        for index in range(groups,len(self.parts)):
++          part = self.parts[index]
++          result = result+part.npu(dense[...,offset:offset+part.depth].float().contiguous())
++          offset += part.depth
++        result = result.shrink(tuple((0,s) for s in (*x.shape[:-1],self.columns))).cast(x.dtype)
++        return result if self.bias is None else result+self.bias
+     values = [part.npu(x[...,index*4096:index*4096+part.depth].float().contiguous()) for index,part in enumerate(self.parts)]
+     result = values[0]
+     for value in values[1:]:result = result+value
+@@ -530,6 +710,16 @@ class RockchipInt8FeedForward(RockchipFeedForward):
+       from tinygrad.llm.kernels.rockchip_sigmoid import sigmoid_gate
+       projected = joint.npu(x)
+       depth = self.down.depth
++      if getenv('ONPU_FUSED_GATE_MUL',0):
++        from tinygrad.llm.kernels.rockchip_sigmoid import sigmoid_gate_mul
++        try:return self.down(sigmoid_gate_mul(projected,pool=self.pool))
++        except ValueError:pass
++      if getenv('ONPU_VECTOR_SIGMOID',0):
++        # sigmoid_gate is a custom kernel whose C is still scalar-per-lane.
++        # Replace only the sigmoid with a float4 helper, keeping the two
++        # multiplies as-is so the arithmetic order is unchanged.
++        from tinygrad.llm.kernels.rockchip_sigmoid import sigmoid_gate_vector
++        return self.down((projected[...,:depth]*sigmoid_gate_vector(projected))*projected[...,depth:])
+       return self.down((projected[...,:depth]*sigmoid_gate(projected,pool=self.pool))*projected[...,depth:])
+     dense = capacity_input(x).reshape(-1,joint.depth)
+     outputs,output_scales,output_counts = [],[],[]
+diff --git a/tinygrad/llm/kernels/rockchip_norm_quant.py b/tinygrad/llm/kernels/rockchip_norm_quant.py
+new file mode 100644
+index 000000000..85fa5132d
+--- /dev/null
++++ b/tinygrad/llm/kernels/rockchip_norm_quant.py
+@@ -0,0 +1,119 @@
++"""Exact RMSNorm/INT8 quantization for prepared 128-row, 896-wide CPU inputs.
++
++Only complete static normalization results are recorded. Views that change row
++order, partial chunks, scaled inputs and calls outside the shared pool keep the
++ordinary path. Packed outputs fill every scale, header and padding byte.
++"""
++from __future__ import annotations
++import functools, math, weakref
++from collections import Counter
++from dataclasses import replace
++from typing import Any
++from tinygrad import Tensor, dtypes
++from tinygrad.helpers import round_up
++from tinygrad.llm.kernels.rockchip_cpu import ONPU_NORM_QUANT, _renderer
++from tinygrad.llm.kernels.rockchip_shared_pool import _current
++from tinygrad.uop.ops import UOp, Ops, KernelInfo, ProgramInfo
++
++_normalizations:weakref.WeakKeyDictionary[UOp,tuple[UOp,UOp,float]] = weakref.WeakKeyDictionary()
++_traces:Counter[bool] = Counter()
++
++
++def register_norm(result:Tensor, source:Tensor, weight:Tensor, eps:float) -> Tensor:
++  # Accept any CPU float norm whose last width is 4-aligned and whose row count is
++  # a positive int. The kernel already takes rows/depth/padded as parameters, so
++  # only the gate and the two entry points needed generalising from 128x896.
++  if (ONPU_NORM_QUANT and source.device==weight.device==result.device=='CPU' and source.ndim>=2
++      and source.dtype is dtypes.float and result.dtype is dtypes.float
++      and isinstance((depth:=source.shape[-1]),int) and depth%4==0 and 4<=depth<=8192
++      and all(isinstance(n,int) for n in source.shape) and (rows:=math.prod(source.shape[:-1]))>0
++      and rows<=128
++      and weight.shape==(depth,) and weight.dtype in (dtypes.float,dtypes.half) and math.isfinite(eps) and eps>0):
++    _normalizations[result.uop] = source.uop,weight.uop,eps
++  return result
++
++
++def _recover(u:UOp) -> tuple[UOp,UOp,float]|None:
++  if (found:=_normalizations.get(u)) is not None:return found
++  if u.op is Ops.RESHAPE and u.numel()==u.shape[-1]*max(1,u.numel()//u.shape[-1]):return _recover(u.src[0])
++  return None
++
++
++@functools.cache
++def _program(out:UOp, source:UOp, gamma:UOp, scales:UOp, rows:int, depth:int, padded:int, sdk:bool,
++             eps:float, half:bool, address:int) -> UOp:
++ from tinygrad.llm.kernels.rockchip_int8 import _quantize_vector_source
++ header=round_up(rows*4,64)
++ dtype='__fp16' if half else 'float'
++ load='__builtin_convertvector(*(const half4*)(weight+c),float4)' if half else '*(const float4*)(weight+c)'
++ index=f'((c+j)/16*{rows}+first+r)*16+(c+j)%16' if sdk else f'(first+r)*{padded}+c+j'
++ text=f'''typedef float float4 __attribute__((aligned(16),ext_vector_type(4)));
++ typedef unsigned uint4 __attribute__((aligned(16),ext_vector_type(4)));
++ typedef __fp16 half4 __attribute__((aligned(8),ext_vector_type(4)));
++ {_quantize_vector_source()}
++ typedef struct {{unsigned char *raw;const float *input;const {dtype} *weight;float *scales;}} Work;
++ static void part(void **args,int unused,int worker) {{
++  Work *w=args[0];unsigned char *raw=w->raw;const float *input=w->input;const {dtype} *weight=w->weight;
++  float *scales=(float*)raw;signed char *output=(signed char*)(raw+{header});
++  int begin={rows}*worker/4,end={rows}*(worker+1)/4;
++  for(int first=begin;first<end;first+=4) {{
++   int count=end-first<4?end-first:4;float values[4][{depth}] __attribute__((aligned(16))),inverse[4];int invalid[4];
++   for(int r=0;r<count;r++) {{
++    const float *x=input+(first+r)*{depth};float4 acc=(float4)0;
++    for(int c=0;c<{depth};c+=4) {{float4 v=*(const float4*)(x+c);acc=acc+v*v;}}
++    float sum=((acc[0]+acc[1])+acc[2])+acc[3];
++    float inv=1.0f/__builtin_sqrtf(sum*{1/depth:.17g}f+{eps:.17g}f);
++    float4 maximum={{0}};uint4 bad={{0}};
++    for(int c=0;c<{depth};c+=4) {{float4 v=*(const float4*)(x+c),g={load};v=(v*(float4)inv)*g;
++     *(float4*)(values[r]+c)=v;uint4 bits=__builtin_bit_cast(uint4,v);
++     bad|=(bits&(uint4)0x7f800000)==(uint4)0x7f800000;float4 a=v>=(float4)0?v:-v;maximum=a>maximum?a:maximum;
++    }}
++    float largest=maximum[0];for(int j=1;j<4;j++)if(maximum[j]>largest)largest=maximum[j];
++    invalid[r]=__builtin_reduce_or(bad)!=0;float scale=largest/127.0f;if(scale<1e-8f)scale=1e-8f;
++    scales[first+r]=w->scales[first+r]=invalid[r]?__builtin_nanf(""):scale;inverse[r]=1.0f/scale;
++   }}
++   for(int c=0;c<{padded};c+=16)for(int r=0;r<count;r++)for(int j=0;j<16;j+=4) {{
++    float4 v=(c+j<{depth}&&!invalid[r])?*(const float4*)(values[r]+c+j):(float4)0;
++    *(char4*)(output+{index})=rockchip_quantize_vector(v,inverse[r]);
++   }}
++  }}
++ }}
++ void rockchip_norm_quantize{('_sdk' if sdk else '')}(unsigned char *raw,const float *input,const {dtype} *weight,float *scale_out) {{
++  for(int i={rows*4};i<{header};i++)raw[i]=0;Work work={{raw,input,weight,scale_out}};void *args[4]={{&work,0,0,0}};
++  if(((int(*)(void(*)(void**,int,int),void**,int)){address}ULL)(part,args,0))for(int i=0;i<4;i++)part(args,0,i);
++ }}'''
++ inputs=(out,source,gamma,scales)
++ sink=UOp.sink(*inputs,arg=KernelInfo('rockchip_norm_quantize'+('_sdk' if sdk else '')))
++ renderer=_renderer()
++ info=replace(ProgramInfo.from_sink(sink,renderer.target),outs=(0,3),ins=(1,2))
++ return UOp(Ops.PROGRAM,arg=info,src=(sink,UOp(Ops.LINEAR,src=inputs),UOp(Ops.SOURCE,arg=text),
++                                   UOp(Ops.BINARY,arg=renderer.compiler.compile_cached(text))))
++
++
++def try_quantize(x:Tensor, padded:int, *, sdk_prefill:bool=False) -> tuple[Tensor,Tensor]|None:
++  if not ONPU_NORM_QUANT or padded%16 or padded<x.shape[-1]:return None
++  # Decode norms arrive as (1,1,depth); prefill as (rows,depth). The fused kernel
++  # only needs the flattened row count and the width.
++  depth = x.shape[-1]
++  rows = math.prod(x.shape[:-1])
++  if not isinstance(rows,int) or not isinstance(depth,int) or not 1<=rows<=128 or depth%4:return None
++  found,state = _recover(x.uop),_current.get()
++  # The parallel dispatcher is MANDATORY, not optional: with address==0 the
++  # generated body runs all four partitions serially but still partitions by
++  # `rows`, which segfaults when rows==1 (three partitions get an empty range and
++  # the padding loop writes past the row). Measured: ONPU_CPU_RMS_ALL_ROWS=1 with
++  # ONPU_NORM_QUANT=1 segfaults. Require the pool as before.
++  if found is None or state is None or not state.pool.active:return None
++  address = state.address
++  source,gamma,eps = found
++  a = Tensor(source,device='CPU').reshape(rows,depth).contiguous()
++  weight = Tensor(gamma,device='CPU').contiguous()
++  result = Tensor.empty(round_up(rows*4,64)+rows*padded,device='CPU',dtype=dtypes.uint8).custom_kernel(
++    a,weight,Tensor.empty(rows,device='CPU',dtype=dtypes.float),
++    fxn=lambda o,a,w,s:_program(o,a,w,s,rows,depth,padded,sdk_prefill,eps,w.dtype is dtypes.half,address))
++  _traces[sdk_prefill] += 1
++  return result[0],result[3]
++
++
++def norm_quant_stats() -> dict[str,Any]:
++  return {'traces':sum(_traces.values()),'ordinary':_traces[False],'sdk':_traces[True]}
+diff --git a/tinygrad/llm/kernels/rockchip_pool.c b/tinygrad/llm/kernels/rockchip_pool.c
+index fbb439b1f..36cd6f6ca 100644
+--- a/tinygrad/llm/kernels/rockchip_pool.c
++++ b/tinygrad/llm/kernels/rockchip_pool.c
+@@ -6,19 +6,25 @@
+ #include <sched.h>
+ #include <sys/syscall.h>
+ #include <unistd.h>
++#include <stdlib.h>
+ 
+ typedef void (*part_fn)(void**,int,int);
+ typedef struct {pthread_t thread;_Atomic int ready,tid;int error,cpu,group;char padding[32];} Worker;
+ static Worker workers[3];
+ static pthread_mutex_t mutex=PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t condition=PTHREAD_COND_INITIALIZER;
+-static _Atomic int mode,remaining,busy;
++static _Atomic int mode,remaining,busy,exited,parked;
+ static _Atomic uint64_t generation;
+-static int started,position;
++static int started,position,event_wait;
+ static part_fn function;
+ static void *arguments[4];
+ static uint64_t calls;
+ static inline void spin(void){__asm__ volatile("yield" ::: "memory");}
++static inline void wake_idle(void){if(event_wait)__asm__ volatile("sev" ::: "memory");}
++static inline void idle_wait(void){if(event_wait)__asm__ volatile("wfe" ::: "memory");else spin();}
++static void await_exit(int count){if(!event_wait)return;unsigned tick=0;while(atomic_load_explicit(&exited,memory_order_acquire)<count){if(!(tick++&63))wake_idle();spin();}}
++static void await_park(void){if(!event_wait)return;unsigned tick=0;while(atomic_load_explicit(&parked,memory_order_acquire)<3){if(!(tick++&63))wake_idle();spin();}}
++
+ static void *run(void *argument){
+   Worker *worker=argument;
+   uint64_t seen=atomic_load_explicit(&generation,memory_order_acquire);
+@@ -26,17 +32,21 @@ static void *run(void *argument){
+   worker->error=pthread_setaffinity_np(pthread_self(),sizeof(mask),&mask);
+   atomic_store(&worker->tid,(int)syscall(SYS_gettid));
+   atomic_store_explicit(&worker->ready,1,memory_order_release);
+-  if(worker->error)return 0;
++  if(worker->error){atomic_fetch_add_explicit(&exited,1,memory_order_release);return 0;}
+   for(;;){
+     int value=atomic_load_explicit(&mode,memory_order_acquire);
+-    if(value==2)return 0;
++    if(value==2){atomic_fetch_add_explicit(&exited,1,memory_order_release);return 0;}
+     if(value==3){
+       pthread_mutex_lock(&mutex);
+-      while(atomic_load_explicit(&mode,memory_order_acquire)==3)pthread_cond_wait(&condition,&mutex);
++      if(atomic_load_explicit(&mode,memory_order_acquire)==3){
++        atomic_fetch_add_explicit(&parked,1,memory_order_release);
++        while(atomic_load_explicit(&mode,memory_order_acquire)==3)pthread_cond_wait(&condition,&mutex);
++        atomic_fetch_sub_explicit(&parked,1,memory_order_release);
++      }
+       pthread_mutex_unlock(&mutex);continue;
+     }
+     uint64_t next=atomic_load_explicit(&generation,memory_order_acquire);
+-    if(next==seen){spin();continue;}
++    if(next==seen){idle_wait();continue;}
+     seen=next;function(arguments,position,worker->group);
+     atomic_fetch_sub_explicit(&remaining,1,memory_order_release);
+   }
+@@ -44,7 +54,9 @@ static void *run(void *argument){
+ int start_pool(int cpu){
+   if(started)return EALREADY;
+   if(cpu<0||cpu+2>=CPU_SETSIZE)return EINVAL;
+-  atomic_store(&mode,3);atomic_store(&remaining,0);atomic_store(&busy,0);atomic_store(&generation,0);
++  atomic_store(&mode,3);atomic_store(&exited,0);atomic_store(&parked,0);atomic_store(&remaining,0);atomic_store(&busy,0);atomic_store(&generation,0);
++  const char *option=getenv("ONPU_HOST_POOL_WFE");
++  event_wait=option&&option[0]=='1'&&!option[1];
+   int count=0,error=0;
+   for(int i=0;i<3;i++){
+     workers[i].cpu=cpu+i;workers[i].group=i+1;atomic_store(&workers[i].ready,0);
+@@ -54,6 +66,7 @@ int start_pool(int cpu){
+   }
+   if(error){
+     pthread_mutex_lock(&mutex);atomic_store(&mode,2);pthread_cond_broadcast(&condition);pthread_mutex_unlock(&mutex);
++    await_exit(count);
+     for(int i=0;i<count;i++)pthread_join(workers[i].thread,0);
+     return error;
+   }
+@@ -67,9 +80,9 @@ static int parallel_work(part_fn fn,void **args,int pos,int park){
+   atomic_store(&remaining,3);atomic_fetch_add_explicit(&generation,1,memory_order_release);
+   atomic_store_explicit(&mode,0,memory_order_release);
+   if(current==3){pthread_cond_broadcast(&condition);pthread_mutex_unlock(&mutex);}
+-  fn(args,pos,0);
+-  while(atomic_load_explicit(&remaining,memory_order_acquire))spin();
+-  if(park)atomic_store_explicit(&mode,3,memory_order_release);
++  wake_idle();fn(args,pos,0);
++  unsigned tick=0;while(atomic_load_explicit(&remaining,memory_order_acquire)){if(!(tick++&63))wake_idle();spin();}
++  if(park){atomic_store_explicit(&mode,3,memory_order_release);wake_idle();await_park();}
+   calls++;atomic_store_explicit(&busy,0,memory_order_release);return 0;
+ }
+ int parallel(part_fn fn,void **args,int pos){return parallel_work(fn,args,pos,0);}
+@@ -86,7 +99,7 @@ int parallel_parked(part_fn fn,void **args,int pos){
+ int pause_pool(void){
+   if(!started)return 0;
+   if(atomic_load_explicit(&busy,memory_order_acquire))return EBUSY;
+-  atomic_store_explicit(&mode,3,memory_order_release);return 0;
++  atomic_store_explicit(&mode,3,memory_order_release);wake_idle();await_park();return 0;
+ }
+ uint64_t pool_calls(void){return calls;}
+ int pool_parked(void){return atomic_load_explicit(&mode,memory_order_acquire)==3;}
+@@ -97,7 +110,25 @@ int stop_pool(void){
+   if(atomic_load_explicit(&busy,memory_order_acquire))return EBUSY;
+   pthread_mutex_lock(&mutex);atomic_store_explicit(&mode,2,memory_order_release);
+   pthread_cond_broadcast(&condition);pthread_mutex_unlock(&mutex);
++  await_exit(3);
+   int error=0;for(int i=0;i<3;i++){int result=pthread_join(workers[i].thread,0);if(result)error=result;}
+   if(!error)started=0;
+   return error;
+ }
++
++int pool_wait_mode(void){return event_wait;}
++int pool_sleepers(void){return atomic_load_explicit(&parked,memory_order_acquire);}
++
++// Change the policy only while every worker is parked and no job can publish.
++int set_pool_wait_mode(int enabled){
++ if(enabled!=0&&enabled!=1)return EINVAL;
++ if(!started)return ENODEV;
++ if(atomic_exchange_explicit(&busy,1,memory_order_acquire))return EBUSY;
++ if(atomic_load_explicit(&mode,memory_order_acquire)!=3){atomic_store_explicit(&busy,0,memory_order_release);return EBUSY;}
++ unsigned tick=0;
++ while(atomic_load_explicit(&parked,memory_order_acquire)<3){if(!(tick++&63))wake_idle();spin();}
++ pthread_mutex_lock(&mutex);
++ event_wait=enabled;
++ pthread_mutex_unlock(&mutex);
++ atomic_store_explicit(&busy,0,memory_order_release);return 0;
++}
+diff --git a/tinygrad/llm/kernels/rockchip_pool.py b/tinygrad/llm/kernels/rockchip_pool.py
+index 5646edfc2..23a54b5db 100644
+--- a/tinygrad/llm/kernels/rockchip_pool.py
++++ b/tinygrad/llm/kernels/rockchip_pool.py
+@@ -2,12 +2,16 @@
+ import atexit, contextlib, ctypes, functools, os, threading
+ from pathlib import Path
+ from tinygrad.llm.kernels.rockchip_idle import _library
++from tinygrad.helpers import ContextVar
++
++ONPU_DECODE_HOST_WFE = ContextVar('ONPU_DECODE_HOST_WFE',0)
+ 
+ 
+ class AttentionPool:
+   def __init__(self):
+     self.lib = _library(Path(__file__).with_suffix('.c'))
+     self.lib.start_pool.argtypes = [ctypes.c_int]
++    self.lib.set_pool_wait_mode.argtypes = [ctypes.c_int]
+     self.lib.pool_calls.restype = ctypes.c_uint64
+     self.address = ctypes.cast(self.lib.parallel,ctypes.c_void_p).value
+     self.prefill_address = ctypes.cast(self.lib.parallel_parked,ctypes.c_void_p).value
+@@ -16,6 +20,7 @@ class AttentionPool:
+     self.owner_thread:int|None = None
+     if error:=self.lib.start_pool(5): raise OSError(error,'CPU attention workers could not start on CPU5-7')
+     self.started = True
++    self.event_wait = bool(self.lib.pool_wait_mode())
+     atexit.register(self.close)
+ 
+   def __enter__(self):
+@@ -51,6 +56,22 @@ class AttentionPool:
+         os.sched_setaffinity(0,previous)
+         if error:raise OSError(error,'CPU prefill workers could not park')
+ 
++  @contextlib.contextmanager
++  def wait_policy(self, event_wait:bool):
++    """Temporarily select waiting behavior under the owning inference scope."""
++    if type(event_wait) is not bool:raise ValueError('Host wait policy must be a bool')
++    if not self.started or not self.active:raise RuntimeError('Host wait policy requires the active owner')
++    previous=self.lib.pool_wait_mode()
++    if previous==int(event_wait):
++      yield
++      return
++    if error:=self.lib.pause_pool():raise OSError(error,'Host workers could not park before policy change')
++    if error:=self.lib.set_pool_wait_mode(int(event_wait)):raise OSError(error,'Host wait policy could not change')
++    try:yield
++    finally:
++      if error:=self.lib.pause_pool():raise OSError(error,'Host workers could not park after decode')
++      if error:=self.lib.set_pool_wait_mode(previous):raise OSError(error,'Host wait policy could not restore')
++
+   def close(self):
+     if self.started:
+       self.lib.stop_pool()
+diff --git a/tinygrad/llm/kernels/rockchip_prepare_pool.py b/tinygrad/llm/kernels/rockchip_prepare_pool.py
+new file mode 100644
+index 000000000..8959bfcbb
+--- /dev/null
++++ b/tinygrad/llm/kernels/rockchip_prepare_pool.py
+@@ -0,0 +1,252 @@
++"""Parallelize reviewed, independent outer loops in CPU GDN preparation.
++
++Separate source allowlists gate 128-row prefill preparation and one-row
++decode convolution, SiLU and normalization. Each approved outer iteration
++writes a disjoint output region; reduction scratch remains private to each
++callback. Compiler/layout changes fall back until reviewed and qualified.
++"""
++from __future__ import annotations
++import functools, hashlib, re
++from typing import TYPE_CHECKING
++from tinygrad.helpers import ContextVar
++from tinygrad.uop.ops import Ops, ProgramInfo, UOp
++if TYPE_CHECKING:
++  from tinygrad.llm.kernels.rockchip_shared_pool import SharedHostPool
++
++ONPU_GDN_PREP_POOL = ContextVar('ONPU_GDN_PREP_POOL',0)
++ONPU_GDN_DECODE_PREP_POOL = ContextVar('ONPU_GDN_DECODE_PREP_POOL',0)
++ONPU_LFM_FLAT_POINTWISE = ContextVar('ONPU_LFM_FLAT_POINTWISE',0)
++# LFM prefill pointwise programs with a 32768-row independent outer loop.
++# Exactness is established by the flat-pointwise CPU checks before enabling.
++_LFM_FLAT_POINTWISE_SOURCES = frozenset((
++  '9f3b59d0a1a5c5e31754406ab11ade199ce2e604e3424f944346d53db523e096',
++  '2e344f7d381d487513910faf49cab9db135e3ea76df453748bea3e756d402a7e',
++  '9d597135e6f3bbe1cd7a5fa2e5115422d71adb5daa83ae5393cb48eb3714acaa',
++  '34060e4e1f83c298b73b48e53d8c3e389ef22b14c0ae19063be05214837879f7',
++))
++# These exact convolution/normalization programs have a two-way repeat before
++# sixteen independent head groups. Split the head axis to use all four workers.
++_QUALIFIED_INNER_HEAD_SOURCES = frozenset((
++  '7b3fa1e9c51ff92baf891096f2342477590a25ca95fe9b0be7482a0054d6a94b',
++  'b02bea8f72ff3faf584061f59df49e553aa86d32fc3de1680eebf3ece27498a5',
++))
++_QUALIFIED_SOURCES = frozenset((
++  # Reviewed 4B convolution/normalization layouts; CPU and full-logit evidence in recurrent_preparation.md.
++  'd666c17e20abbde542d728cbcdab4d1d54f4c7fd116794231d9416865b7f2de9',
++  '56ff8d8030204ba5be22587f46be32064f121fe9582360d4a8e63422f6192d54',
++  '262a7a7ae61f49389eb80894d3c5925933452c7c7f1e2cfcb5977c49f4980f05',
++  '69327071c639f0a96f0dcc48e427eb147cfdfdc982a422b50a94e8e813b8f4c5',
++  'b11b7f2823f785119740ba5e29f62acfa383691f5debbe2a0d274dcfa8232ae4',
++  'ab6e78782b3a12ce93186f7857b6fa7a21c0bcb5e4e14f2de513dfca6681a45c',
++  'ee4d9430305e35adfa0880c94d8a6e61124801a54c6e7ee33bb71df2fe060051',
++  '356d1b959da7d568e80d248d1b2842cc31c584688d7fb4c6e10585f29ea5ae35',
++  '38e418e244f7ffebac51d2c8d44465c5660b59f26bf6867ecddaee785211a77a',
++  '7c1c9b1db05fc6fc2c8bfbc2eda2ea7593ad627fcc5b4cf89d7c071f2e640aae',
++)) | _QUALIFIED_INNER_HEAD_SOURCES
++
++
++_QUALIFIED_DECODE_SOURCES = frozenset((
++  '2a641d2045c287a2df278dfa7a042d2b4b20be939039bd6e276a9907eee8259d',
++  '2c3072267574f38e388236a0b68feddd8cbcf6e6c58c650c01be6c5b58047ee4',
++  '63fbaa76ac01199c8b2150ad5245ae7c7fd34f3c0b26df8410d33c82ffcd9ae9',
++  '6b5bf54efab619196b8000b4ee14b909d75788cd0f34144d3750246865862a07',
++  '716fa844ed862fbbfe84f4af2ce64989c91129f2ccb7e680f834a1fdbc8a8648',
++  'a212554b7c8831f8315da02ac1e42df6a15e10b01675541dffdeed7071968b4c',
++  'c6b09ff2e1ec313eae00c04d7d0060861289d7d003e260cf7d49d1c492657415',
++  'cacad4ecf8f1922e809a393a31257cce29122e2066f9c6330b99c62f2b8b9007',
++  'd3a722ae121b372736251dae76cd5b0daa6e7b171ecd29f258a54e8a6efa01ea',
++  'fd8ab2036bc7985417b813ee6582e7ba7c914cc9ee93d96cd8dffaf344924612',
++))
++
++
++def split_preparation_source(source:str, address:int) -> tuple[str,dict]:
++  """Caller must prove outer-iteration independence; source approval does that here."""
++  if type(address) is not int or not 0<address<2**64:raise ValueError('Invalid CPU preparation dispatcher')
++  match=re.search(r'void (\w+)\(([^)]*)\) \{',source)
++  if match is None:raise ValueError('Unsupported CPU preparation function')
++  name,params=match[1],match[2]
++  loops=list(re.finditer(r'for \(int (\w+) = 0; \1 < (\d+); \1\+\+\) \{',source[match.end():]))
++  depth=1 if hashlib.sha256(source.encode()).hexdigest() in _QUALIFIED_INNER_HEAD_SOURCES else 0
++  if len(loops)<=depth or int(loops[depth][2]) not in (2,16,32,512,1024):
++    raise ValueError('Unsupported CPU preparation outer loop')
++  loop=loops[depth]
++  index,bound=loop[1],int(loop[2])
++  begin,end=match.end()+loop.start(),match.end()+loop.end()
++  signature=[]
++  for param in params.split(','):
++    if (p:=re.fullmatch(r'(.+?)(\w+)\s*',param.strip())) is None:raise ValueError('Invalid CPU preparation parameter')
++    signature.append((p[1].replace('restrict','').replace('const int','int').strip(),p[2]))
++  if not signature[0][1].startswith('data0_') or len(signature)>8:raise ValueError('Unsupported CPU preparation parameters')
++  declarations=';'.join(typ+' '+var for typ,var in signature)+';'
++  init=','.join(var for _,var in signature)
++  arguments=','.join('w->'+var for _,var in signature)
++  result=source[:begin]+f'for (int {index} = {bound}*group/4; {index} < {bound}*(group+1)/4; {index}++) {{'+source[end:]
++  result=result.replace(match.group(0),f'static void {name}_part({params},int group) {{',1)
++  result+=f'''
++ typedef struct {{{declarations}}} PoolWork;
++ static void prep_callback(void **args,int unused,int group) {{(void)unused;PoolWork *w=args[0];{name}_part({arguments},group);}}
++ void {name}({params}) {{PoolWork work={{{init}}};void *args[4]={{&work,0,0,0}};
++  if(((int(*)(void(*)(void**,int,int),void**,int)){address}ULL)(prep_callback,args,0))
++   for(int group=0;group<4;group++)prep_callback(args,0,group);
++ }}
++ '''
++  return result,{'kernel':name,'outer_axis':index,'outer_bound':bound,'workers':4,
++                 'source_before_sha256':hashlib.sha256(source.encode()).hexdigest(),
++                 'source_after_sha256':hashlib.sha256(result.encode()).hexdigest()}
++
++
++@functools.cache
++def _rewrite_program(program:UOp, address:int) -> tuple[UOp,dict]:
++  from tinygrad.llm.kernels.rockchip_cpu import _renderer
++  source=next(u.arg for u in program.src if u.op is Ops.SOURCE)
++  updated,record=split_preparation_source(source,address)
++  binary=_renderer().compiler.compile_cached(updated)
++  record['binary_sha256']=hashlib.sha256(binary).hexdigest()
++  return program.replace(src=tuple(UOp(Ops.SOURCE,arg=updated) if u.op is Ops.SOURCE else
++                                   UOp(Ops.BINARY,arg=binary) if u.op is Ops.BINARY else u for u in program.src)),record
++
++
++def _rewrite_lfm_pointwise_program(program:UOp,address:int) -> tuple[UOp,dict]:
++  from tinygrad.llm.kernels.rockchip_cpu import _renderer
++  source=next(u.arg for u in program.src if u.op is Ops.SOURCE)
++  name=program.src[0].arg.function_name
++  if hashlib.sha256(source.encode()).hexdigest() not in _LFM_FLAT_POINTWISE_SOURCES:
++    raise ValueError('Unapproved LFM pointwise source')
++  updated,args=_split_independent_rows(source,name,address)
++  binary=_renderer().compiler.compile_cached(updated)
++  record={'kernel':name,'phase':'prefill','workers':4,'overlap_fallback':True,
++          'source_before_sha256':hashlib.sha256(source.encode()).hexdigest(),
++          'source_after_sha256':hashlib.sha256(updated.encode()).hexdigest(),
++          'binary_sha256':hashlib.sha256(binary).hexdigest(),'flat_pointwise':True}
++  return program.replace(src=tuple(UOp(Ops.SOURCE,arg=updated) if u.op is Ops.SOURCE else
++                                   UOp(Ops.BINARY,arg=binary) if u.op is Ops.BINARY else u for u in program.src)),record
++
++
++def rewrite_preparation_programs(linear:UOp, state:SharedHostPool, phase:str='prefill') -> UOp:
++  if phase not in ('prefill','decode'):raise ValueError('Invalid CPU preparation phase')
++  approved=_QUALIFIED_DECODE_SOURCES if phase=='decode' else _QUALIFIED_SOURCES
++  replacements={}
++  for p in linear.toposort(enter_calls=True):
++    if (p.op is not Ops.PROGRAM or not isinstance(p.arg,ProgramInfo) or p.arg.target.device!='CPU'
++        or p.arg.target.renderer not in ('','CLANG') or p.arg.outs!=(0,) or 0 in p.arg.ins):continue
++    sources=[u.arg for u in p.src if u.op is Ops.SOURCE]
++    if len(sources)!=1:continue
++    digest=hashlib.sha256(sources[0].encode()).hexdigest()
++    if digest in approved:
++      replacements[p],record=_rewrite_program(p,state.address)
++      record={**record,'phase':phase}
++    elif phase=='prefill' and ONPU_LFM_FLAT_POINTWISE and digest in _LFM_FLAT_POINTWISE_SOURCES:
++      replacements[p],record=_rewrite_lfm_pointwise_program(p,state.address)
++    else:continue
++    if not any(r['source_before_sha256']==record['source_before_sha256'] and r.get('phase')==phase
++               for r in state.preparation_changes):
++      state.preparation_changes.append(record)
++  return linear.substitute(replacements,walk=True,enter_calls=True) if replacements else linear
++
++
++_RWKV_POINTWISE_SOURCES = {
++  '3103806b19109147a0b6751f583273a8c69153282be69e98c1b41234e5cfa3ca': 'E_128_512_4',
++  '57ff27a93802510179c96c04c2f33681c5455b877cc172d59f0cccf3b24bcd97': 'E_128_512_4',
++  '5d15c768cd382ba00f582c95eb20eef5003f800bc2123c2e82e45c6f8bfc0f6a': 'r_toks_512_4',
++  '61b4f073e504377f133bf568e24d248ec224e5e7e5f70b2ca2ab5c9fdc6fc5b3': 'r_toks_512_4',
++  '69e488981b392278346c22741b341458ae8e65543ae2ef9398f64d7f60c8fd5a': 'E_128_512_4',
++  '76543a0723b93162b1c6c09a8d4654fc54b630d3be2bc236eff086251635b866': 'E_128_512_4',
++  '906af0482de4b0b9fdd3c8208ea584f1806e9e4032987bca55c93edcc58311b5': 'E_128_512_4',
++  '9d1f6a5a5e2ce2400b06ee4ccfdf6aed41d6915d46b7576c8002173bc3458b58': 'E_128_512_4',
++  '9df1872e1f50025f7fb530a214e45d8032d854edd113f2e74bc2b1e6bade3086': 'r_toks_512_4',
++  'bdcd9d2f9f93e4e60225de56bbb352e0d53fb3c317eb9b413aea25ac26962217': 'r_toks_512_4',
++  'c924cf3127884dbb8d10040647a5e0d63c10e70dc5bdcfcf30bdee240b6dc370': 'E_128_512_4',
++  'ca3f74c17b726892f17312c13aa6c2dd6cbb2300c24785b3df64cbec088d51e0': 'E_128_512_4',
++  '7394b984cbe6e26252da6e9f63b4711609c5a454a97223dada7e261cc2b36875': 'E_toks_512_4',
++  'e9ec80601691d062a4ff1f18e955858148b1fa5f7cbf5b62dfe1ed81813eb16f': 'E_2_toks_2048_3',
++  'a09017aba18c7355579adc0571b3affadcff5815344aae09f0934dbbca00e607': 'E_toks_512_4',
++  'a05490ef5a1c08796af310b1d4ad312e79783f0ee88eef7ac75c633a8f4fca93': 'E_32_32_16_4_4',
++  'd1defdd357786b4f9f6d99e94a876bbb5bdeac0f0bbb18957e78f9cb283b8528': 'E_32_512_4_4',
++  '3c15d968fcc46fb5d811f056aaf2d6786d0162b9ad8aae652fd22c9c03fe702a': 'E_32_512_4_4',
++  '5dd31c8da8b620cf80a7e96fc6eeaeee6cb9a7e69fa584383a2b71f8c6e53c73': 'E_toks_512_4',
++  '9d758769d8ce04de1910fa05263d94ce97c7163c027886618dcde4e4339f733e': 'E_toks_512_4',
++  'd35267c2f5bd28e7ecca63f05810d7c8ac38a8c6566d84b6b71f0dfdc2ec5bd7': 'E_32_512_4_4',
++  '4e59cd235264f72e95ee088da09333fedf136eebf9c116730c895e6382758725': 'E_toks_512_4',
++}
++
++
++def split_rwkv_source(source:str,name:str,address:int) -> tuple[str,list[tuple[str,str]]]:
++  """Split only reviewed independent loops, retaining serial execution on overlap."""
++  if (type(address) is not int or not 0<address<2**64
++      or _RWKV_POINTWISE_SOURCES.get(hashlib.sha256(source.encode()).hexdigest())!=name):
++    raise ValueError('Unqualified RWKV7 CPU preparation source or dispatcher')
++  return _split_independent_rows(source,name,address)
++
++
++def _split_independent_rows(source:str,name:str,address:int) -> tuple[str,list[tuple[str,str]]]:
++  if type(address) is not int or not 0<address<2**64:raise ValueError('Invalid CPU row dispatcher')
++  match=re.search(r'void '+re.escape(name)+r'\(([^)]*)\) \{',source)
++  if match is None:raise ValueError('Missing RWKV7 preparation signature')
++  params=match[1]
++  args:list[tuple[str,str]]=[]
++  for param in params.split(','):
++    declaration=re.fullmatch(r'(.+?)(\w+)\s*',param.strip())
++    if declaration is None:raise ValueError('Invalid RWKV7 preparation parameter')
++    args.append((declaration[1].replace('restrict','').strip(),declaration[2]))
++  if args[0][0]!='float*' or not args[0][1].startswith('data0_'):raise ValueError('Invalid RWKV7 preparation output')
++  loops=list(re.finditer(r'for \(int (Lidx\d+) = 0; \1 < (toks_|128|32|32768); \1\+\+\) \{',source))
++  if not loops:raise ValueError('Unsupported RWKV7 preparation loop')
++  if any(item[2]=='32768' for item in loops) and not ONPU_LFM_FLAT_POINTWISE:
++    raise ValueError('Unapproved 32768-row pointwise source')
++  loop=next((item for item in loops if item[2]=='toks_'),loops[0])
++  index,bound=loop[1],loop[2]
++  prefix,body=source[:match.start()],source[match.start():]
++  serial=body.replace('void '+name+'(','static void '+name+'_serial(',1)
++  part=body.replace(match[0],f'static void {name}_part({params},int worker) {{',1)
++  part=part.replace(loop[0],f'for (int {index} = ({bound})*worker/4; {index} < ({bound})*(worker+1)/4; {index}++) {{',1)
++  def size(typ:str,var:str) -> int:
++    count=int(var.rsplit('_',1)[1])
++    return count*(2 if '__fp16' in typ else 1 if 'char' in typ else 4)
++  outsize=size(*args[0])
++  checks=[f'overlap({args[0][1]},{outsize}UL,{var},{size(typ,var)}UL)' for typ,var in args[1:] if '*' in typ]
++  fields=''.join(typ+' '+var+';' for typ,var in args)
++  values=','.join(var for _,var in args)
++  invoke=','.join('w->'+var for _,var in args)
++  text=prefix+serial+'\n'+part+f"""
++  typedef struct {{{fields}}} PoolWork;
++  static void callback(void**args,int unused,int worker) {{PoolWork*w=args[0];{name}_part({invoke},worker);}}
++  static int overlap(const void*a,unsigned long an,const void*b,unsigned long bn) {{
++    unsigned long x=(unsigned long)a,y=(unsigned long)b;return x<=y?y-x<an:x-y<bn;
++  }}
++  void {name}({params}) {{
++    if({'||'.join(checks)}) {{{name}_serial({values});return;}}
++    PoolWork work={{{values}}};void*args[4]={{&work,0,0,0}};
++    if(((int(*)(void(*)(void**,int,int),void**,int)){address}ULL)(callback,args,0)) {{{name}_serial({values});}}
++  }}
++  """
++  return text,args
++
++
++@functools.cache
++def _rewrite_rwkv_program(program:UOp,address:int) -> tuple[UOp,dict]:
++  from tinygrad.llm.kernels.rockchip_cpu import _renderer
++  source=next(u.arg for u in program.src if u.op is Ops.SOURCE)
++  vector_decay=hashlib.sha256(source.encode()).hexdigest()=='d1defdd357786b4f9f6d99e94a876bbb5bdeac0f0bbb18957e78f9cb283b8528'
++  if vector_decay:
++    from tinygrad.llm.kernels.rockchip_rwkv_activations import vector_decay_source
++    updated=vector_decay_source(source,program.src[0].arg.function_name,address)
++  else:updated,_=split_rwkv_source(source,program.src[0].arg.function_name,address)
++  binary=_renderer().compiler.compile_cached(updated)
++  record={'kernel':program.src[0].arg.function_name,'phase':'prefill','workers':4,
++          'source_before_sha256':hashlib.sha256(source.encode()).hexdigest(),
++          'source_after_sha256':hashlib.sha256(updated.encode()).hexdigest(),'overlap_fallback':True,'vector_decay':vector_decay}
++  return program.replace(src=tuple(UOp(Ops.SOURCE,arg=updated) if u.op is Ops.SOURCE else
++                                   UOp(Ops.BINARY,arg=binary) if u.op is Ops.BINARY else u for u in program.src)),record
++
++
++def rewrite_rwkv_programs(linear:UOp,state:SharedHostPool) -> UOp:
++  replacements={}
++  for program in linear.toposort(enter_calls=True):
++    if (program.op is not Ops.PROGRAM or not isinstance(program.arg,ProgramInfo) or program.arg.target.device!='CPU'
++        or program.arg.outs!=(0,) or 0 in program.arg.ins):continue
++    sources=[u.arg for u in program.src if u.op is Ops.SOURCE]
++    if len(sources)!=1 or hashlib.sha256(sources[0].encode()).hexdigest() not in _RWKV_POINTWISE_SOURCES:continue
++    replacements[program],record=_rewrite_rwkv_program(program,state.address)
++    if not any(r['source_before_sha256']==record['source_before_sha256'] for r in state.preparation_changes):
++      state.preparation_changes.append(record)
++  return linear.substitute(replacements,walk=True,enter_calls=True) if replacements else linear
+diff --git a/tinygrad/llm/kernels/rockchip_replay.py b/tinygrad/llm/kernels/rockchip_replay.py
+index 4914500e0..b85be6020 100644
+--- a/tinygrad/llm/kernels/rockchip_replay.py
++++ b/tinygrad/llm/kernels/rockchip_replay.py
+@@ -577,6 +577,10 @@ class NativeReplay:
+       # it can say a kernel averages X ms but not how its individual calls spread.
+       # For a tile whose cost may depend on position in the layer (a tail tile
+       # stalling behind a wide sibling) the distribution is the whole question.
++      if path := os.getenv('ONPU_REPLAY_PROFILE_OUT'):
++        with open(path,'a') as output:
++          output.write(json.dumps({'labels':self.labels,'ns':dict(self.profile_ns),'counts':dict(self.profile_counts),
++                                   'submits':stats[0],'tasks':stats[1]})+'\n')
+       if path := os.getenv('ONPU_REPLAY_CALLS_OUT'):
+         with open(path,'a') as output:
+           output.write(json.dumps({'calls':[[label,stats[i+2]]
+diff --git a/tinygrad/llm/kernels/rockchip_shared_pool.py b/tinygrad/llm/kernels/rockchip_shared_pool.py
+index cfcecf58c..f7b99c0d4 100644
+--- a/tinygrad/llm/kernels/rockchip_shared_pool.py
++++ b/tinygrad/llm/kernels/rockchip_shared_pool.py
+@@ -1,7 +1,7 @@
+-"""Opt-in shared workers for fully prepared dense INT8 prefill.
++"""Opt-in shared workers for prepared INT8 inference.
+ 
+-The five kernel factories retain their original arithmetic and work partitions.
+-Only kernels constructed in a shared prefill scope change dispatch. The bridge
++The kernel factories retain their original arithmetic and work partitions.
++Only kernels constructed in a shared inference scope change dispatch. The bridge
+ parks workers outside that scope, including cached calls made by other paths.
+ """
+ from __future__ import annotations
+@@ -19,6 +19,26 @@ _P = ParamSpec('_P')
+ _current:contextvars.ContextVar[SharedHostPool|None] = contextvars.ContextVar('rockchip_shared_host_pool', default=None)
+ 
+ 
++def erf_pool_eligible(model:Any, prefill:str, decode:str, attention:int, activations:int, ffn:int,
++                      decode_ffn:int, head_gates:int, static:int) -> bool:
++  """The checked head-gated erf graph has shared factories for every threaded helper."""
++  from tinygrad.llm.model import TransformerBlock
++  blocks=getattr(model,'blk',())
++  return (prefill==decode=='on' and getattr(model,'max_context',0)==512 and attention>0
++          and attention==activations==ffn==decode_ffn==head_gates==len(blocks) and static==0
++          and all(type(block) is TransformerBlock for block in blocks))
++
++
++def gemma4_pool_eligible(model:Any, prefill:str, decode:str, attention:int, sdk_ffn:int, norms:int, exact_rows:bool) -> bool:
++  """The qualified Gemma4 graph has pooled FFN, attention and exact preparation helpers."""
++  from tinygrad.llm.gemma4 import Gemma4Block
++  blocks=getattr(model,'blk',())
++  return (prefill==decode=='on' and exact_rows and getattr(model,'max_context',0)==512
++          and attention==sdk_ffn==len(blocks)==35 and norms==71
++          and all(type(b) is Gemma4Block and b.side_dim==256 and b.config.dim==1536
++                  and b.config.n_heads==8 and b.config.n_kv_heads==1 and b.config.head_dim in (256,512) for b in blocks))
++
++
+ def pooled_source(source:str, address:int) -> tuple[str,dict[str,Any]]:
+   if 'pthread_create(' not in source or 'Work work[4];' not in source:return source, {'changed':False}
+   begin = source.index('Work work[4];')
+@@ -53,6 +73,7 @@ class SharedHostPool:
+     from tinygrad.llm.kernels.rockchip_cpu import _renderer
+     self.pool, self.active_flag, self.scope_calls = pool, ctypes.c_int(0), 0
+     self.changes:list[dict[str,Any]] = []
++    self.preparation_changes:list[dict[str,Any]] = []
+     self.parked_address = pool.prefill_address
+     self.dispatch_source = f'''
+       typedef void (*work_fn)(void**,int,int);
+diff --git a/tinygrad/llm/kernels/rockchip_softcap.py b/tinygrad/llm/kernels/rockchip_softcap.py
+index 38f34e0b6..d9aa78e6a 100644
+--- a/tinygrad/llm/kernels/rockchip_softcap.py
++++ b/tinygrad/llm/kernels/rockchip_softcap.py
+@@ -2,25 +2,33 @@
+ from __future__ import annotations
+ import functools, math, os, struct
+ from dataclasses import replace
++from typing import TYPE_CHECKING
+ from tinygrad import Tensor, dtypes
+ from tinygrad.llm.kernels.rockchip_cpu import _renderer, _vector_exp2_source
++from tinygrad.llm.kernels.rockchip_shared_pool import _current, shared_program, pooled_source
+ from tinygrad.uop.ops import KernelInfo, Ops, ProgramInfo, UOp
+ 
++if TYPE_CHECKING:
++  from tinygrad.llm.kernels.rockchip_pool import AttentionPool
++
++SHARED_POOL_SUPPORTED = True
++
+ def _f32(value:float) -> float:return struct.unpack('f',struct.pack('f',value))[0]
+ 
+ 
++@shared_program
+ @functools.cache
+-def _program(out:UOp, values:UOp, count:int, cap:float, parallel:bool) -> UOp:
++def _program(out:UOp, values:UOp, count:int, cap:float, parallel:bool, pool:int|None=None) -> UOp:
+   coefficient = _f32((-2/math.log(2))*(1/cap))
+   workers = '''typedef unsigned long Thread;
+   extern int pthread_create(Thread*,const void*,void*(*)(void*),void*);
+   extern int pthread_join(Thread,void**);
+   typedef struct {float *out;const float *input;int first,last;} Work;
+   static void *worker(void *p){Work *w=p;part(w->out,w->input,w->first,w->last);return (void*)0;}''' if parallel else ''
+-  dispatch = f'''Work work[4];Thread ids[3];int created[3];
++  dispatch = f'''Work work[4];Thread threads[3];int created[3];
+     for(int i=0;i<4;i++)work[i]=(Work){{out,input,{count//4}*i/4,{count//4}*(i+1)/4}};
+-    for(int i=0;i<3;i++){{created[i]=pthread_create(ids+i,(void*)0,worker,work+i)==0;if(!created[i])worker(work+i);}}
+-    worker(work+3);for(int i=0;i<3;i++)if(created[i])pthread_join(ids[i],(void**)0);''' if parallel else f'part(out,input,0,{count//4});'
++    for(int i=0;i<3;i++){{created[i]=pthread_create(&threads[i],(void*)0,worker,&work[i])==0;if(!created[i])worker(work+i);}}
++    worker(work+3);for(int i=0;i<3;i++)if(created[i])pthread_join(threads[i],(void**)0);''' if parallel else f'part(out,input,0,{count//4});'
+   tail = f'''float4 tail={{0}};
+     for(int i=0;i<{count%4};i++)tail[i]=input[{count-count%4}+i];
+     tail=transform(tail);
+@@ -38,6 +46,9 @@ def _program(out:UOp, values:UOp, count:int, cap:float, parallel:bool) -> UOp:
+     {dispatch}
+     {tail}
+   }}'''
++  if pool is not None and parallel:
++    source,record=pooled_source(source,pool)
++    if not record['changed']:raise ValueError('Unexpected softcap worker source')
+   inputs = (out,values)
+   sink = UOp.sink(*inputs,arg=KernelInfo('rockchip_cpu_softcap'))
+   renderer = _renderer()
+@@ -46,7 +57,7 @@ def _program(out:UOp, values:UOp, count:int, cap:float, parallel:bool) -> UOp:
+                                      UOp(Ops.BINARY,arg=renderer.compiler.compile_cached(source))))
+ 
+ 
+-def softcap(logits:Tensor, cap:float) -> Tensor:
++def softcap(logits:Tensor, cap:float, *, pool:AttentionPool|None=None) -> Tensor:
+   if not math.isfinite(cap) or cap<=0:raise ValueError('Logit soft cap must be finite and positive')
+   if (logits.device!='CPU' or logits.dtype is not dtypes.float or logits.shape!=logits.max_shape
+       or not 1024<=logits.numel()<=4194304 or not .125<=cap<=128):
+@@ -54,6 +65,10 @@ def softcap(logits:Tensor, cap:float) -> Tensor:
+   count = logits.numel()
+   assert isinstance(count,int)
+   cpus = len(os.sched_getaffinity(0)) if hasattr(os,'sched_getaffinity') else 1
+-  parallel = count>=131072 and cpus>=4
++  state = _current.get()
++  address=None
++  if state is None and pool is not None and pool.started:
++    address=pool.address if pool.active and cpus==1 else pool.prefill_address
++  parallel = count>=131072 and (cpus>=4 or state is not None and state.pool.active or address is not None)
+   return Tensor.empty(*logits.shape,device='CPU',dtype=dtypes.float).custom_kernel(logits.contiguous(),
+-    fxn=lambda o,x:_program(o,x,count,cap,parallel))[0]
++    fxn=lambda o,x:_program(o,x,count,cap,parallel,address))[0]
+diff --git a/tinygrad/llm/kernels/rockchip_static.py b/tinygrad/llm/kernels/rockchip_static.py
+index 8d9142cde..b1595293c 100644
+--- a/tinygrad/llm/kernels/rockchip_static.py
++++ b/tinygrad/llm/kernels/rockchip_static.py
+@@ -1,16 +1,52 @@
+ """Prepared CPU linear projections with FP16 weights and FP32 accumulation."""
+ from __future__ import annotations
+-import functools, math
++import functools, math, os
+ from dataclasses import replace
+ from pathlib import Path
+-from typing import Callable
++from typing import Callable, TYPE_CHECKING
+ from tinygrad import Tensor, dtypes
++from tinygrad.helpers import getenv
+ from tinygrad.llm.kernels.rockchip_cpu import _renderer
+ from tinygrad.uop.ops import KernelInfo, Ops, ProgramInfo, UOp
++if TYPE_CHECKING:
++  from tinygrad.llm.kernels.rockchip_pool import AttentionPool
++
++
++def _pooled_source(source:str,address:int) -> str:
++  if type(address) is not int or not 0<address<2**64:raise ValueError('Invalid static GEMM dispatcher')
++  start=source.index('  Work work[4];unsigned long ids[3];int created[3];')
++  end=source.index('\n}',start)
++  replacement=f'''  Work work[4];
++   for(int i=0;i<4;i++)work[i]=(Work){{out,x,w,rows,k,n,padded,blocks*i/4*8,blocks*(i+1)/4*8}};
++   void *args[4]={{work,0,0,0}};
++   if(((int(*)(void(*)(void**,int,int),void**,int)){address}ULL)(static_pool_callback,args,0))__builtin_trap();'''
++  source=source[:start]+replacement+source[end:]
++  needle='static void static_gemm('
++  assert source.count(needle)==1
++  callback='static void static_pool_callback(void **args,int unused,int group) {\n  (void)unused;worker(((Work*)args[0])+group);\n}\n'
++  source=source.replace(needle,callback+needle)
++  return source
++
++
++def _eight_row_source(source:str) -> str:
++  statements=['    for(;row+8<=rows;row+=8) {']
++  statements += ['      F4 '+','.join(f'l{i}={{0}},h{i}={{0}}' for i in range(8))+';']
++  statements += ['      const float '+','.join(f'*x{i}=x+(size_t)(row+{i})*k' for i in range(8))+';']
++  statements += ['      for(int depth=0;depth<k;depth++) {',
++                 '        const __fp16 *wptr=w+(size_t)(column/8)*k*8+depth*8;',
++                 '        F4 lo=__builtin_convertvector(*(const H4*)wptr,F4),hi=__builtin_convertvector(*(const H4*)(wptr+4),F4);']
++  statements += [f'        l{i}=l{i}+x{i}[depth]*lo;h{i}=h{i}+x{i}[depth]*hi;' for i in range(8)]
++  statements += ['      }','      float *p=out+(size_t)row*n+column;']
++  statements += [f'      put(p+{i}*n,l{i},left<4?left:4);if(left>4)put(p+{i}*n+4,h{i},left-4);' for i in range(8)]
++  statements += ['    }']
++  needle='    for(;row+4<=rows;row+=4) {'
++  assert source.count(needle)==1
++  return source.replace(needle,'\n'.join(statements)+'\n'+needle)
+ 
+ 
+ @functools.cache
+-def _program(out:UOp, inp:UOp, packed:UOp, rows:UOp, capacity:int, depth:int, columns:int) -> UOp:
++def _program(out:UOp, inp:UOp, packed:UOp, rows:UOp, capacity:int, depth:int, columns:int, pool:int|None=None, row_block:int=4) -> UOp:
++  if type(row_block) is not int or row_block not in (4,8):raise ValueError('Invalid static GEMM row block')
+   source = Path(__file__).with_suffix('.c').read_text()+f'''
+ void rockchip_cpu_static_gemm(float *out,const float *input,const __fp16 *weight,const int *rows) {{
+   if(*rows<1 || *rows>{capacity})__builtin_trap();
+@@ -18,6 +54,8 @@ void rockchip_cpu_static_gemm(float *out,const float *input,const __fp16 *weight
+   for(unsigned long i=(unsigned long)*rows*{columns};i<{capacity*columns}UL;i++)out[i]=0;
+ }}
+ '''
++  if row_block==8:source=_eight_row_source(source)
++  if pool is not None:source=_pooled_source(source,pool)
+   inputs = (out,inp,packed,rows)
+   sink = UOp.sink(*inputs,arg=KernelInfo('rockchip_cpu_static_gemm'))
+   renderer = _renderer()
+@@ -26,20 +64,24 @@ void rockchip_cpu_static_gemm(float *out,const float *input,const __fp16 *weight
+                                      UOp(Ops.BINARY,arg=renderer.compiler.compile_cached(source))))
+ 
+ 
+-def _apply(x:Tensor, *, source:Tensor, packed:Tensor, columns:int, depth:int) -> Tensor:
++def _apply(x:Tensor, *, source:Tensor, packed:Tensor, columns:int, depth:int, pool:AttentionPool|None=None) -> Tensor:
+   rows = math.prod(x.shape[:-1])
+   capacity = math.prod(x.max_shape[:-1])
+   if (x.device!='CPU' or x.dtype is not dtypes.float or x.ndim<2 or x.shape[-1]!=depth
+       or not 1<=capacity<=4096 or isinstance(rows,int) and rows<1 or isinstance(rows,UOp) and rows.vmin<1):
+     return x@source.T
++  address=None
++  if pool is not None and pool.started:
++    pinned=hasattr(os,'sched_getaffinity') and len(os.sched_getaffinity(0))==1
++    address=pool.address if pool.active and pinned else pool.prefill_address
+   count = Tensor(rows,device='CPU',dtype=dtypes.int).reshape(1).clone()
+   out = Tensor.empty(*x.max_shape[:-1],columns,device='CPU',dtype=dtypes.float).custom_kernel(
+     x.pad_to(x.max_shape).contiguous(),packed,count,
+-    fxn=lambda o,a,w,r:_program(o,a,w,r,capacity,depth,columns))[0]
++    fxn=lambda o,a,w,r:_program(o,a,w,r,capacity,depth,columns,address,getenv('ONPU_STATIC_GEMM_ROWS',4)))[0]
+   return out.shrink(tuple((0,n) for n in (*x.shape[:-1],columns)))
+ 
+ 
+-def prepare(weight:Tensor) -> Callable[[Tensor],Tensor]:
++def prepare(weight:Tensor, *, pool:AttentionPool|None=None) -> Callable[[Tensor],Tensor]:
+   """Snapshot immutable weights before JIT capture; recreate captures after changing them."""
+   if (weight.device!='CPU' or weight.dtype is not dtypes.half or weight.ndim!=2
+       or not all(isinstance(n,int) and 1<=n<=4096 for n in weight.shape)):
+@@ -48,10 +90,10 @@ def prepare(weight:Tensor) -> Callable[[Tensor],Tensor]:
+   assert isinstance(columns,int) and isinstance(depth,int)
+   packed = weight.pad(((0,(-columns)%8),(0,0))).reshape(-1,8,depth).permute(0,2,1).contiguous().realize()
+   # A partial retains the cache without adding derived tensors to state_dict.
+-  return functools.partial(_apply,source=weight,packed=packed,columns=columns,depth=depth)
++  return functools.partial(_apply,source=weight,packed=packed,columns=columns,depth=depth,pool=pool)
+ 
+ 
+-def configure(model, enabled:bool=True) -> int:
++def configure(model, enabled:bool=True, *, pool:AttentionPool|None=None) -> int:
+   """Prepare AltUp's static projections before tracing the model's JITs."""
+   if type(enabled) is not bool:raise ValueError('Static CPU projection selection must be a bool')
+   names = (('altup_proj','altup_input_projections'),('altup_unembd_proj','altup_output_projections'))
+@@ -69,6 +111,6 @@ def configure(model, enabled:bool=True) -> int:
+   for (_,hook),weight in zip(names,typed_weights):
+     branches = weight.shape[0]
+     assert isinstance(branches,int)
+-    setattr(model,hook,[prepare(weight[index]) for index in range(branches)])
++    setattr(model,hook,[prepare(weight[index],pool=pool) for index in range(branches)])
+     count += branches
+   return count
+diff --git a/tinygrad/llm/kernels/rockchip_swiglu_ksplit.py b/tinygrad/llm/kernels/rockchip_swiglu_ksplit.py
+new file mode 100644
+index 000000000..71e46199a
+--- /dev/null
++++ b/tinygrad/llm/kernels/rockchip_swiglu_ksplit.py
+@@ -0,0 +1,293 @@
++"""Exact static128 SwiGLU with K2048 tasks and original K4096 quantization scales.
++
++Only the guarded 896->4864->896 and 1024->4608->1024 geometries are prepared. Partial/dynamic chunks,
++scalar decode and unsupported inputs retain the ordinary fused path. The two
++INT32 partials are added before either FP32 conversion or dequantization.
++"""
++
++from __future__ import annotations
++import functools, re
++from typing import TYPE_CHECKING
++
++if TYPE_CHECKING:
++  from tinygrad.llm.kernels.rockchip_pool import AttentionPool
++  from tinygrad.llm.kernels.rockchip_gelu_ffn import _RockchipInt8GatedFeedForward
++from dataclasses import replace
++from tinygrad import Tensor, dtypes
++from tinygrad.helpers import ContextVar, getenv
++from tinygrad.uop.ops import UOp, Ops, KernelInfo, ProgramInfo
++from tinygrad.llm.kernels import rockchip_gelu_ffn as f
++from tinygrad.llm.kernels.rockchip_cpu import _renderer, _vector_exp2_batch4_source
++from tinygrad.llm.kernels.rockchip_int8 import _quantize_vector_source
++from tinygrad.llm.kernels.rockchip_int8 import RockchipInt8Linear, RockchipInt8SplitLinear, quantize, raw_int8_matmul, dequantize_tiles
++from tinygrad.llm.kernels.rockchip_padding import capacity_input
++
++SIZE = 624128
++ONPU_SWIGLU_K_SPLIT_TAIL_SDK = ContextVar('ONPU_SWIGLU_K_SPLIT_TAIL_SDK',0)
++_prepared_blocks = 0
++_pack_traces = 0
++_extra_weight_bytes = 0
++_hidden = 0
++
++
++def split_prefill_stats() -> dict[str, int]:
++  return {"prepared_blocks": _prepared_blocks, "traces": _pack_traces, "extra_weight_bytes": _extra_weight_bytes, "hidden": _hidden}
++
++
++def _packing_hidden(tiles: tuple[f.ProjectionTile, ...]) -> int:
++  for hidden in (4864,4608):
++    if tiles == (f.ProjectionTile(0,128,0,hidden*2,0,True),):return hidden
++  raise ValueError("Unsupported full static split projection")
++
++
++def _packet_size(hidden:int) -> int:return 525312+512+128*(hidden-4096)
++
++
++def source(tiles: tuple[f.ProjectionTile, ...], address: int, max_bits: bool = False, sdk_tail:bool=False) -> str:
++  hidden = _packing_hidden(tiles)
++  if sdk_tail and hidden!=4608:raise ValueError("Unqualified SDK split tail")
++  loops = []
++  for group, (first, depth) in enumerate(((0, 4096), (4096, hidden-4096))):
++    project = f._batched_projection_loop(tiles, 128, hidden, first, depth, "silu", 4, True, 16, True)
++    packing = []
++    for lane in range(4):
++      segments = ((0, 0, 2048), (262656, 2048, 2048)) if group == 0 else ((525312, 0, hidden-4096),)
++      stores = []
++      for offset, begin, count in segments:
++        position = f'((c-{begin})/16*128+r)*16+(c-{begin})%16' if sdk_tail and group==1 else f'r*{count}+c-{begin}'
++        stores.append(
++          f"((float*)(out+{offset}))[r]=header;for(int c={begin};c<{begin + count};c+=4){{"
++          f"float4 v=invalid?(float4)0:*(const float4*)((const float*)batch_values+{lane * 4}+c*4);"
++          f"*(char4*)(out+{offset + 512}+{position})=rockchip_quantize_bounded_vector(v,inverse);}}"
++        )
++      packing.append(
++        f'{{int r=row+{lane};float4 maximum=batch_maximum[{lane}];uint4 bad=batch_bad[{lane}];'
++        'float largest=maximum[0];for(int j=1;j<4;j++)if(maximum[j]>largest)largest=maximum[j];'
++        'int invalid=__builtin_reduce_or(bad)!=0;float scale=largest/127.0f;if(scale<1e-8f)scale=1e-8f;'
++        f'float header=invalid?__builtin_nanf(""):scale;scales[{group * 128}+r]=header;float inverse=invalid?1.0f:1.0f/scale;'
++        + "".join(stores)
++        + "}"
++      )
++    loops.append(
++      f"for(int row=worker*32;row<(worker+1)*32;row+=4){{float4 batch_values[{depth // 4}][4] __attribute__((aligned(16)));"
++      "float4 batch_maximum[4]={0};uint4 batch_bad[4]={0};"
++      + project
++      + "".join(packing)
++      + "}"
++    )
++  text:str = (
++    f._vector_exp2_source()
++    + _vector_exp2_batch4_source()
++    + _quantize_vector_source()
++    + r"""
++ static __attribute__((always_inline)) char4 rockchip_quantize_bounded_vector(float4 x,float inverse) {
++   #if defined(__aarch64__)
++   float4 scaled=x*(float4)inverse;int4 q;
++   __asm__("fcvtns %0.4s, %1.4s":"=w"(q):"w"(scaled));return __builtin_convertvector(q,char4);
++   #else
++   return rockchip_quantize_vector(x,inverse);
++   #endif
++ }
++  typedef unsigned uint4 __attribute__((aligned(16),ext_vector_type(4)));
++ typedef struct{unsigned char *out;const int *r;const float *a,*sw;float *scales;} Work;
++ static void part(void **args,int unused,int worker){Work *w=args[0];if((unsigned)worker>=4)__builtin_trap();
++ unsigned char *out=w->out;const int *raw[1]={w->r};const float *sa[1]={w->a};const float *sw=w->sw;float *scales=w->scales;
++ """
++    + "".join(loops)
++    + r"""
++ }
++ void rockchip_int8_swiglu_pack(unsigned char*out,const int*r,const float*a,const float*sw,float*scales){
++ Work w={out,r,a,sw,scales};void *args[4]={&w,0,0,0};
++ if(((int(*)(void(*)(void**,int,int),void**,int))ADDRESSULL)(part,args,0))__builtin_trap();}
++ """.replace("ADDRESS", str(address))
++  )
++  if max_bits:
++    text = text.replace("float4 batch_maximum", "uint4 batch_maximum").replace("float4 maximum", "uint4 maximum")
++    pattern = (r"uint4 bits=__builtin_bit_cast\(uint4,value\);(batch_bad\[\d+\]|bad)\|="
++               r"\(bits&\(uint4\)0x7f800000\)==\(uint4\)0x7f800000;\s*float4 a=value>=\(float4\)0\?value:-value;"
++               r"(batch_maximum\[\d+\]|maximum)=a>(batch_maximum\[\d+\]|maximum)\?a:(batch_maximum\[\d+\]|maximum);")
++    def maximum_bits(match:re.Match[str]) -> str:
++      target=match[2]
++      return 'uint4 bits=__builtin_bit_cast(uint4,value)&(uint4)0x7fffffff;'+target+'=bits>'+target+'?bits:'+target+';'
++    text,count=re.subn(pattern,maximum_bits,text)
++    assert count >= 8, count
++    text = text.replace(
++      "float largest=maximum[0];for(int j=1;j<4;j++)if(maximum[j]>largest)largest=maximum[j];",
++      "unsigned largest_bits=__builtin_reduce_max(maximum);float largest=__builtin_bit_cast(float,largest_bits);",
++    ).replace("int invalid=__builtin_reduce_or(bad)!=0;", "int invalid=largest_bits>=0x7f800000;")
++  return text
++
++
++@functools.cache
++def _pack_program(out: UOp, raw: UOp, sa: UOp, sw: UOp, scales: UOp, tiles: tuple[f.ProjectionTile, ...], address: int,
++                  max_bits: bool, sdk_tail:bool=False) -> UOp:
++  global _pack_traces, _hidden
++  _hidden = _packing_hidden(tiles)
++  _pack_traces += 1
++  text = source(tiles, address, max_bits, sdk_tail)
++  inputs = (out, raw, sa, sw, scales)
++  sink = UOp.sink(*inputs, arg=KernelInfo("rockchip_int8_swiglu_pack"))
++  renderer = _renderer()
++  info = replace(ProgramInfo.from_sink(sink, renderer.target), outs=(0, 4), ins=(1, 2, 3))
++  return UOp(
++    Ops.PROGRAM,
++    arg=info,
++    src=(sink, UOp(Ops.LINEAR, src=inputs), UOp(Ops.SOURCE, arg=text), UOp(Ops.BINARY, arg=renderer.compiler.compile_cached(text))),
++  )
++
++
++def pack(
++  raw: list[Tensor], sa: list[Tensor], sw: Tensor, tiles: list[f.ProjectionTile], pool: AttentionPool, *,
++  max_bits: bool = True, sdk_tail:bool=False
++) -> tuple[Tensor, Tensor]:
++  hidden = _packing_hidden(tuple(tiles))
++  if type(sdk_tail) is not bool or sdk_tail and hidden!=4608:raise ValueError("Unqualified SDK split tail")
++  if (
++    len(raw) != len(sa)
++    or len(raw) != 1
++    or not pool.active
++    or raw[0].device != "CPU"
++    or raw[0].dtype is not dtypes.int32
++    or raw[0].numel() != 128 * hidden * 2
++    or sa[0].device != "CPU"
++    or sa[0].dtype is not dtypes.float
++    or sa[0].shape != (128,)
++    or sw.device != "CPU"
++    or sw.dtype is not dtypes.float
++    or sw.shape != (hidden*2,)
++  ):
++    raise ValueError("Unsupported full static split packing")
++  result = Tensor.empty(_packet_size(hidden), device="CPU", dtype=dtypes.uint8).custom_kernel(
++    raw[0],
++    sa[0],
++    sw,
++    Tensor.empty(256, device="CPU", dtype=dtypes.float),
++    fxn=lambda o, r, a, w, s: _pack_program(o, r, a, w, s, tuple(tiles), pool.prefill_address, max_bits, sdk_tail),
++  )
++  return result[0], result[4]
++
++
++@functools.cache
++def _combine_program(out: UOp, a: UOp, b: UOp, sa: UOp, sw: UOp, address: int, columns:int) -> UOp:
++  if columns not in (896,1024):raise ValueError("Unsupported split output width")
++  loops = []
++  for first, width in (((0,320),(320,320),(640,256)) if columns==896 else ((0,352),(352,352),(704,320))):
++    loops.append(
++      f"for(int r=begin;r<end;r++)for(int c=0;c<{width};c+=4){{int i={first * 128}+r*{width}+c;"
++      "int4 s=*(const int4*)(a+i)+*(const int4*)(b+i);float4 v=__builtin_convertvector(s,float4);"
++      f"*(float4*)(out+r*{columns}+{first}+c)=(v*(float4)sa[r])*(*(const float4*)(sw+{first}+c));}}"
++    )
++  text = (
++    "typedef float float4 __attribute__((aligned(4),ext_vector_type(4)));"
++    "typedef int int4 __attribute__((aligned(4),ext_vector_type(4)));"
++    "static void part(float*out,const int*a,const int*b,const float*sa,const float*sw,int begin,int end){"
++    + "".join(loops)
++    + "}"
++  )
++  text += ("typedef struct{float*out;const int*a,*b;const float*sa,*sw;} Work;"
++           "static void callback(void **args,int unused,int worker){Work*w=args[0];"
++           "part(w->out,w->a,w->b,w->sa,w->sw,worker*32,(worker+1)*32);}")
++  dispatch = (
++    f"Work w={{out,a,b,sa,sw}};void*args[4]={{&w,0,0,0}};"
++    f"if(((int(*)(void(*)(void**,int,int),void**,int)){address}ULL)(callback,args,0))__builtin_trap();"
++    if address
++    else "part(out,a,b,sa,sw,0,128);"
++  )
++  text += "void rockchip_k2_dequantize(float*out,const int*a,const int*b,const float*sa,const float*sw){" + dispatch + "}"
++  inputs = (out, a, b, sa, sw)
++  sink = UOp.sink(*inputs, arg=KernelInfo("rockchip_k2_dequantize"))
++  renderer = _renderer()
++  info = replace(ProgramInfo.from_sink(sink, renderer.target), outs=(0,), ins=(1, 2, 3, 4))
++  return UOp(
++    Ops.PROGRAM,
++    arg=info,
++    src=(sink, UOp(Ops.LINEAR, src=inputs), UOp(Ops.SOURCE, arg=text), UOp(Ops.BINARY, arg=renderer.compiler.compile_cached(text))),
++  )
++
++
++def combine(a: Tensor, b: Tensor, sa: Tensor, sw: Tensor, pool: AttentionPool | None) -> Tensor:
++  columns = sw.shape[0] if sw.ndim==1 else 0
++  if not isinstance(columns,int):raise ValueError("Split down shape changed")
++  if (columns not in (896,1024) or a.shape != (128*columns,) or b.shape != (128*columns,) or sa.shape != (128,)
++      or any(x.device!='CPU' for x in (a,b,sa,sw)) or a.dtype is not dtypes.int32 or b.dtype is not dtypes.int32
++      or sa.dtype is not dtypes.float or sw.dtype is not dtypes.float):
++    raise ValueError("Split down shape changed")
++  return Tensor.empty(128, columns, device="CPU", dtype=dtypes.float).custom_kernel(
++    a, b, sa, sw, fxn=lambda o, a, b, s, w: _combine_program(o, a, b, s, w, pool.prefill_address if pool is not None and pool.active else 0, columns)
++  )[0]
++
++
++class SplitSwiGLUPrefill:
++  def __init__(self, ffn: _RockchipInt8GatedFeedForward):
++    global _prepared_blocks, _extra_weight_bytes, _hidden
++    assert isinstance(ffn.projections.joint, RockchipInt8Linear) and isinstance(ffn.down, RockchipInt8SplitLinear)
++    assert ffn.pool is not None
++    self.joint, self.parts, self.pool = ffn.projections.joint, tuple(ffn.down.parts), ffn.pool
++    self.phase_layer = ffn.projections.layers[0]
++    self.width, self.hidden = self.joint.depth, ffn.down.depth
++    _hidden = self.hidden
++    self.original = self.parts[0].packed[0]
++    host = self.original.to("CPU").realize()
++    self.weights = tuple(host[:, first : first + 64].contiguous().to(self.original.device).realize() for first in (0, 64))
++    _prepared_blocks += 1
++    for w in self.weights:
++      count=w.numel()
++      assert isinstance(count,int)
++      _extra_weight_bytes+=count*w.dtype.itemsize
++
++  def enabled(self, x: Tensor) -> bool:
++    return (
++      self.pool.active
++      and self.phase_layer.phase == "prefill"
++      and x.device == "CPU"
++      and x.dtype is dtypes.float
++      and all(type(v) is int for v in x.shape)
++      and x.shape == (1, 128, self.width)
++      and self.parts[0].packed[0] is self.original
++    )
++
++  def __call__(self, x: Tensor) -> Tensor:
++    sdk_tail=bool(ONPU_SWIGLU_K_SPLIT_TAIL_SDK) and self.width==1024 and self.hidden==4608
++    dense = capacity_input(x).reshape(128, self.width)
++    payload, sa = quantize(self.joint.scaled_input(dense), self.width, sdk_prefill=True)
++    raw = raw_int8_matmul(payload, self.joint.packed[0], 128, self.hidden*2, sdk_prefill=True)
++    packed, scales = pack([raw], [sa], self.joint.scales[0], [f.ProjectionTile(0, 128, 0, self.hidden*2, 0, True)], self.pool,
++                          sdk_tail=sdk_tail)
++    packed = packed.to(self.parts[0].packed[0].device)
++    a = raw_int8_matmul(packed, self.weights[0], 128, self.width, payload_offset=0)
++    b = raw_int8_matmul(packed, self.weights[1], 128, self.width, payload_offset=262656)
++    big = combine(a, b, scales[:128].contiguous(), self.parts[0].scales[0], self.pool)
++    tail = raw_int8_matmul(packed, self.parts[1].packed[0], 128, self.width, payload_offset=525312,sdk_prefill=sdk_tail)
++    last = dequantize_tiles([tail], [scales[128:].contiguous()], self.parts[1].scales[0], [128], self.width,
++                            sdk_tiles=(True,) if sdk_tail else ())
++    return (big + last).reshape(1, 128, self.width)
++
++
++def prepare_split_prefill(ffn: _RockchipInt8GatedFeedForward) -> SplitSwiGLUPrefill | None:
++  joint, down = ffn.projections.joint, ffn.down
++  if (
++    ffn.activation != "silu"
++    or ffn.pool is None
++    or not f.ONPU_SWIGLU_BATCHED_PACK
++    or not f.ONPU_SWIGLU_CHANNEL_SCRATCH
++    or f.ONPU_SWIGLU_C4_PREFETCH.value!=16
++    or getenv('ONPU_SWIGLU_PREFILL_ROWS',1)!=4
++    or not getenv('ONPU_INT8_SDK_PREFILL',0)
++    or not getenv('ONPU_FFN_PACKED_UPLOAD',0)
++    or not isinstance(joint, RockchipInt8Linear)
++    or not isinstance(down, RockchipInt8SplitLinear)
++    or (joint.depth,down.depth) not in ((896,4864),(1024,4608))
++    or joint.columns != down.depth*2
++    or down.columns != joint.depth
++    or len(joint.packed) != 1
++    or len(joint.scales) != 1
++    or joint.bias is not None
++    or down.bias is not None
++    or down.input_scale is not None
++    or len(down.parts) != 2
++    or tuple(p.depth for p in down.parts) != (4096, down.depth-4096)
++    or any(len(p.packed) != 1 or len(p.scales) != 1 or p.input_scale is not None or p.bias is not None for p in down.parts)
++    or any(p.packed[0].device != joint.packed[0].device for p in down.parts)
++  ):
++    return None
++  return SplitSwiGLUPrefill(ffn)
+diff --git a/tinygrad/runtime/ops_rockchip.py b/tinygrad/runtime/ops_rockchip.py
+index 0dcb0034b..13e18ce1d 100644
+--- a/tinygrad/runtime/ops_rockchip.py
++++ b/tinygrad/runtime/ops_rockchip.py
+@@ -180,10 +180,18 @@ class RockchipMatmul:
+     active_cores = 1 if self.tasks==1 else 3
+     self.core_mask = (1<<active_cores)-1
+     if self.int8:
+-      from tinygrad.runtime.support.rockchip_int8 import int8_body, int8_sdk_body
+-      body_builder = int8_sdk_body if self.sdk_prefill else int8_body
+-      bodies = tuple(body_builder(self.m,n,self.k,lhs.dma+self.lhs_offset,rhs.dma+self.rhs_offset+offset*self.k,
+-                               out.dma+offset*self.m*4,n) for offset,n in parts)
++      from tinygrad.runtime.support.rockchip_int8 import int8_body, int8_sdk_bodies, int8_sdk_decode_body
++      if self.sdk_prefill:
++        bodies = tuple(body for offset,n in parts for body in int8_sdk_bodies(self.m,n,self.k,lhs.dma+self.lhs_offset,
++          rhs.dma+self.rhs_offset+offset*self.k,out.dma+offset*self.m*4,n))
++      elif self.m==1 and int(getenv('ONPU_INT8_SDK_DECODE',0)):
++        # Opt-in: emit the A16/C4 recipe RKLLM uses for decode (register-identical
++        # to its captured task). Off by default pending an A/B on this part.
++        bodies = tuple(int8_sdk_decode_body(self.m,n,self.k,lhs.dma+self.lhs_offset,rhs.dma+self.rhs_offset+offset*self.k,
++                                            out.dma+offset*self.m*4,n) for offset,n in parts)
++      else:
++        bodies = tuple(int8_body(self.m,n,self.k,lhs.dma+self.lhs_offset,rhs.dma+self.rhs_offset+offset*self.k,
++                                 out.dma+offset*self.m*4,n) for offset,n in parts)
+     elif self.split_k:
+       part = self.k//3
+       bodies = tuple(_matmul_body(self.m,self.n,part,lhs.dma+self.lhs_offset+i*self.m*part*2,
+@@ -191,6 +199,9 @@ class RockchipMatmul:
+     else:
+       bodies = tuple(_matmul_body(self.m,n,self.k,lhs.dma+self.lhs_offset,rhs.dma+self.rhs_offset+offset*self.k*2,
+         out.dma+offset*self.m*4) for offset,n in parts)
++    self.tasks = len(bodies)
++    if self.tasks%active_cores:raise ValueError('Unbalanced Rockchip matrix task chains')
++    per_core = self.tasks//active_cores
+     total_words = sum(round_up(len(b)+4,2) for b in bodies)
+     self.cmd = self.dev.allocate(round_up(total_words*8,4096))
+     self.owned.append(self.cmd)
+@@ -200,8 +211,11 @@ class RockchipMatmul:
+     words, offset = to_mv(self.cmd.addr,self.cmd.size).cast('Q'), 0
+     descs = (rk.struct_rknpu_task*self.tasks).from_address(self.task.addr)
+     for i,body in enumerate(bodies):
+-      tail = (_cmd(1,0),_cmd(rk.TARGET_PC_REG,rk.REG_PC_REGISTER_AMOUNTS),_cmd(rk.TARGET_VERSION,0),
+-              _cmd(rk.TARGET_PC,rk.REG_PC_OPERATION_ENABLE,0xd))
++      next_task = i+1 if (i+1)%per_core else None
++      tail:tuple[int,...] = ((_cmd(rk.TARGET_PC_REG,rk.REG_PC_BASE_ADDRESS,(self.cmd.dma+(offset+round_up(len(body)+4,2))*8)&0xfffffff0),
++               _cmd(rk.TARGET_PC_REG,rk.REG_PC_REGISTER_AMOUNTS,ceildiv(len(bodies[next_task]),2)+1)) if next_task is not None else
++              (_cmd(1,0),_cmd(rk.TARGET_PC_REG,rk.REG_PC_REGISTER_AMOUNTS)))
++      tail += (_cmd(rk.TARGET_VERSION,0),_cmd(rk.TARGET_PC,rk.REG_PC_OPERATION_ENABLE,0xd))
+       words[offset:offset+len(body)+4] = array.array('Q',body+tail)
+       descs[i] = rk.struct_rknpu_task(0,0,0xd,0x300,0x1ffff,0,len(body),0,self.cmd.dma+offset*8)
+       offset += round_up(len(body)+4,2)
+diff --git a/tinygrad/runtime/support/rockchip_int8.py b/tinygrad/runtime/support/rockchip_int8.py
+index 7a347d9e8..9783ab4a9 100644
+--- a/tinygrad/runtime/support/rockchip_int8.py
++++ b/tinygrad/runtime/support/rockchip_int8.py
+@@ -20,26 +20,105 @@ NATURAL_DEPTHS = frozenset((576,768,1152,2304))
+ EXPERT_DEPTHS = frozenset((896,1280))
+ SMALL_DEPTHS = frozenset((64,128,256))
+ NARROW_DECODE_WIDTHS = frozenset((128,192,256,320,352,416,448,576,608,640,704,768,832,864,896,960))
+-SDK_PREFILL_SHAPES = frozenset(((64,2112,1024),(64,3072,2048),(128,3072,1024),(128,9728,896)))
++SDK_PREFILL_SHAPES = frozenset(((64,2112,1024),(64,3072,2048),(64,12288,2048),(64,1024,2048),
++                                (128,3072,1024),(128,6144,1024),(128,8192,1024),(128,9216,1024),(128,9728,896),
++                                (128,12288,1536),(128,5632,1536),(128,12288,2048),(128,3072,2048),(128,1024,2048),
++                                (128,1024,512)))
+ 
+ def sdk_prefill_supported(m:int,n:int,k:int) -> bool:return (m,n,k) in SDK_PREFILL_SHAPES
+ 
+ def int8_sdk_body(m:int,n:int,k:int,lhs:int,rhs:int,dst:int,stride:int) -> tuple[int,...]:
+   """SDK prefill requires 16-channel input blocks and four-channel output blocks."""
+-  if (m,n,k) not in ((64,704,1024),(64,1024,2048),(128,1024,1024),(128,3264,896),(128,3200,896)):
++  if (m,n,k) not in ((64,704,1024),(64,1024,2048),(128,1024,1024),(128,2048,1024),(128,2752,1024),(128,2688,1024),
++                    (128,3072,1024),(128,3264,896),(128,3200,896)):
+     raise ValueError('Unqualified SDK INT8 prefill geometry')
+   changes={(0x201,0x100c):0,(0x201,0x1010):32,(0x201,0x1020):(m<<16)|1,
+     (0x201,0x1028):m,(0x201,0x1044):m*k//64,(0x201,0x107c):k//4,
+     (0x201,0x1080):(-3*m)&0xfffffff,(0x201,0x1084):(m<<16)|1,
+     (0x1001,0x4024):m*16,(0x1001,0x4030):m-1,(0x1001,0x4034):0,
+     (0x1001,0x4038):0,(0x1001,0x40c0):m*128}
+-  if k==896:
++  if k==896 or (m,n,k) in ((128,2048,1024),(128,2752,1024),(128,2688,1024),(128,3072,1024)):
+     # Literal SDK M128 core/tail captures: the feature surface follows the
+     # blocked M dimension; its stride is independent of K. Keep older recipes.
+     changes.update({(0x201,0x107c):m*4,(0x801,0x3014):m-1,(0x1001,0x405c):m-1})
+   return tuple(_cmd(w>>48,w&0xffff,changes[(w>>48,w&0xffff)])
+                if (w>>48,w&0xffff) in changes else w for w in int8_body(m,n,k,lhs,rhs,dst,stride))
+ 
++# Ordered SDK reset/configuration writes for the qualified split-row A16/C4 plans.
++_SDK_SPLIT_REGISTERS = (
++  (0x201,0x1040),(0x201,0x1104),(0x201,0x1100),(0x201,0x100c),(0x1001,0x4004),(0x201,0x100c),
++  (0x201,0x1010),(0x201,0x1014),(0x201,0x1020),(0x201,0x1024),(0x201,0x1028),(0x201,0x102c),
++  (0x201,0x1030),(0x201,0x1034),(0x201,0x1038),(0x201,0x1040),(0x201,0x1044),(0x201,0x104c),
++  (0x201,0x1050),(0x201,0x1054),(0x201,0x1058),(0x201,0x105c),(0x201,0x1060),(0x201,0x1064),
++  (0x201,0x1068),(0x201,0x1070),(0x201,0x1074),(0x201,0x1078),(0x201,0x107c),(0x201,0x1080),
++  (0x201,0x1084),(0x201,0x1088),(0x201,0x1100),(0x201,0x1104),(0x201,0x1110),(0x201,0x1140),
++  (0x201,0x1144),(0x201,0x1148),(0x201,0x114c),(0x201,0x1150),(0x201,0x1154),(0x201,0x1158),
++  (0x201,0x115c),(0x201,0x1160),(0x201,0x1164),(0x201,0x1168),(0x201,0x116c),(0x201,0x1170),
++  (0x201,0x1174),(0x201,0x1178),(0x201,0x117c),(0x201,0x1180),(0x201,0x1184),(0x801,0x3010),
++  (0x801,0x3014),(0x801,0x3018),(0x801,0x301c),(0x801,0x3030),(0x1001,0x400c),(0x1001,0x4010),
++  (0x1001,0x4014),(0x1001,0x4020),(0x1001,0x4024),(0x1001,0x4030),(0x1001,0x4034),(0x1001,0x4038),
++  (0x1001,0x403c),(0x1001,0x4040),(0x1001,0x4044),(0x1001,0x4048),(0x1001,0x404c),(0x1001,0x4050),
++  (0x1001,0x4054),(0x1001,0x4058),(0x1001,0x405c),(0x1001,0x4060),(0x1001,0x4064),(0x1001,0x4068),
++  (0x1001,0x406c),(0x1001,0x4070),(0x1001,0x4074),(0x1001,0x4078),(0x1001,0x407c),(0x1001,0x4080),
++  (0x1001,0x4084),(0x1001,0x4088),(0x1001,0x4090),(0x1001,0x4094),(0x1001,0x4098),(0x1001,0x409c),
++  (0x1001,0x40a0),(0x1001,0x40a4),(0x1001,0x40a8),(0x1001,0x40ac),(0x1001,0x40c0),(0x1001,0x40c4),
++  (0x1001,0x4100),(0x1001,0x4104),(0x1001,0x4108),(0x1001,0x410c),(0x1001,0x4110),(0x1001,0x4114),
++  (0x1001,0x4118),(0x1001,0x411c),(0x1001,0x4120),(0x1001,0x4124),(0x1001,0x4128),(0x1001,0x412c),
++)
++
++def int8_sdk_decode_body(m:int,n:int,k:int,lhs:int,rhs:int,dst:int,stride:int) -> tuple[int,...]:
++  """SDK A16/C4 register recipe for single-row decode.
++
++  RKLLM's captured decode task (m=1,n=1536,k=4096) matches this recipe on
++  104/104 command words, while the default int8_body() recipe differs on four
++  registers (0x100c, 0x107c, 0x1080, 0x4038). Those four are exactly the
++  A16/C4 surface controls the SDK prefill path already emits, so the same
++  values apply at m=1; no new geometry is involved.
++
++  Kept behind an env flag so it can be A/B'd against the default recipe: the
++  register recipe being identical does not prove it is faster on this part.
++  """
++  if not (m==1 and supported_depth(k) and 32<=n<=8192 and n%32==0 and stride==n):
++    raise ValueError('Unqualified SDK INT8 decode geometry')
++  values={(w>>48,w&0xffff):(w>>16)&0xffffffff for w in int8_body(m,n,k,lhs,rhs,dst,stride)}
++  values.update({(0x201,0x100c):0,(0x201,0x1010):32,(0x201,0x1020):(m<<16)|1,
++    (0x201,0x1028):m,(0x201,0x1044):m*k//64,(0x201,0x107c):m*4,
++    (0x201,0x1080):(-3*m)&0xfffffff,(0x201,0x1084):(m<<16)|1,
++    (0x801,0x3014):m-1,(0x1001,0x4024):m*16,(0x1001,0x4030):m-1,
++    (0x1001,0x4034):0,(0x1001,0x4038):0,(0x1001,0x405c):m-1,(0x1001,0x40c0):m*128})
++  return tuple(_cmd(w>>48,w&0xffff,values[(w>>48,w&0xffff)])
++               if (w>>48,w&0xffff) in values else w
++               for w in int8_body(m,n,k,lhs,rhs,dst,stride))
++
++
++def int8_sdk_bodies(m:int,n:int,k:int,lhs:int,rhs:int,dst:int,stride:int) -> tuple[tuple[int,...],...]:
++  if (m,n,k) in ((64,4096,2048),(64,352,2048),(64,320,2048),(128,352,512),(128,320,512)):
++    if stride!=n:raise ValueError('Unqualified half-row SDK INT8 output stride')
++    # Actual M64 and M128/K512 captures use one task and an A16/C4 surface. Retain the
++    # older M64/N1024 recipe: its full three-core shape is a separate cohort.
++    values={(w>>48,w&0xffff):(w>>16)&0xffffffff for w in int8_body(m,n,k,lhs,rhs,dst,stride)}
++    values.update({(0x201,0x100c):0,(0x201,0x1010):32,(0x201,0x1020):(m<<16)|1,
++      (0x201,0x1028):m,(0x201,0x1044):m*k//64,(0x201,0x107c):m*4,
++      (0x201,0x1080):(-3*m)&0xfffffff,(0x201,0x1084):(m<<16)|1,
++      (0x801,0x3014):m-1,(0x1001,0x4024):m*16,(0x1001,0x4030):m-1,
++      (0x1001,0x4034):0,(0x1001,0x4038):0,(0x1001,0x405c):m-1,(0x1001,0x40c0):m*128})
++    return (tuple(_cmd(t,r,values.get((t,r),0)) for t,r in _SDK_SPLIT_REGISTERS),)
++  if k not in (1536,2048) or k==2048 and m!=128:return (int8_sdk_body(m,n,k,lhs,rhs,dst,stride),)
++  widths=(4096,1888,1856) if k==1536 else (4096,1024,352,320)
++  if m!=128 or n not in widths or stride!=n:raise ValueError('Unqualified split SDK INT8 geometry')
++  result=[]
++  for offset,rows in (((84,44),(0,84)) if k==1536 else ((64,64),(0,64))):
++    values={(w>>48,w&0xffff):(w>>16)&0xffffffff for w in int8_body(rows,n,k,lhs+offset*16,rhs,dst+offset*16,stride)}
++    banks=ceildiv(rows*k,32768)
++    values.update({(0x201,0x1040):((12-banks)<<4)|banks,
++      (0x201,0x1010):32,(0x201,0x1020):(rows<<16)|1,(0x201,0x1028):rows,
++      (0x201,0x1044):rows*k//64,(0x201,0x107c):m,(0x201,0x1080):m-rows,(0x201,0x1084):(rows<<16)|1,
++      (0x801,0x3014):rows-1,(0x1001,0x4024):m*16,(0x1001,0x4030):rows-1,
++      (0x1001,0x4034):0,(0x1001,0x4038):0,(0x1001,0x405c):rows-1,(0x1001,0x40c0):m*128})
++    result.append(tuple(_cmd(t,r,values.get((t,r),0)) for t,r in _SDK_SPLIT_REGISTERS))
++  return tuple(result)
++
++
+ def supported_depth(k:int) -> bool:
+   return k in SMALL_DEPTHS or 512<=k<=4096 and (k%512==0 or k in NATURAL_DEPTHS or k in EXPERT_DEPTHS)
+ 
+@@ -59,6 +138,10 @@ def int8_body(m:int,n:int,k:int,lhs:int,rhs:int,dst:int,stride:int) -> tuple[int
+   banks = max(0x1b,177-15*(groups-1)-15*groups*(ceildiv(m,64)-1))
+   # One-row wide-K decode needs only one data bank. Retain eleven weight banks
+   # for the qualified wide outputs (extra/rockchip/int8_decode_cbuf.md).
++  # RKLLM target captures (2026-11-06) show CBUF_CON0=0xb1 for every single-row
++  # decode matmul across k=768/2560/4096 and n=96..8128 (ChatGLM3 and MiniCPM3).
++  # Match that allocation for the captured K set; 64-row and prefill rows keep
++  # the earlier recipe.
+   if m==1 and k==4096 and (n==512 or n>=1024 or n in NARROW_DECODE_WIDTHS and getenv('ONPU_INT8_DECODE_NARROW_CBUF',0)):
+     banks = 0xb1
+   C,O,D = 0x201,0x801,0x1001
+-- 
+2.34.1
+

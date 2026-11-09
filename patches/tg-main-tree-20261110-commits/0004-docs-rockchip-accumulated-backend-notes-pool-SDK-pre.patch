@@ -1,0 +1,984 @@
+From 35aa8ae252a71426158764db2a4fe6ce86c30b97 Mon Sep 17 00:00:00 2001
+From: lead <lead@local>
+Date: Tue, 10 Nov 2026 05:01:32 +0800
+Subject: [PATCH 4/9] docs(rockchip): accumulated backend notes (pool, SDK
+ prefill, MLA, RWKV, calibration)
+
+The Markdown design notes that accompany the kernel work: shared host pool, idle
+helper, prepare pool, exact preparation, SDK prefill per model family (LFM450,
+Qwen2/2.5/3, MiniCPM4, Spark), k-split/Hadamard quantization, biased SwiGLU, pack
+alias policy, recurrent/RWKV preparation and text calibration.
+---
+ extra/rockchip/biased_swiglu.md            |  11 ++
+ extra/rockchip/calibrate_text_int8.py      | 203 +++++++++++++++------
+ extra/rockchip/extra_pack_upload_policy.md |  38 ++++
+ extra/rockchip/hadamard_quantization.md    |  24 +++
+ extra/rockchip/lfm450_ksplit_prefill.md    |  43 +++++
+ extra/rockchip/lfm450_sdk_prefill.md       |  11 ++
+ extra/rockchip/minicpm4_sdk_prefill.md     |   9 +
+ extra/rockchip/qwen25_sdk_prefill.md       |  22 +++
+ extra/rockchip/qwen2_ksplit_prefill.md     |  55 ++++++
+ extra/rockchip/qwen2_static_prefill.md     |  23 +++
+ extra/rockchip/qwen3_sdk_prefill.md        |  28 +++
+ extra/rockchip/recurrent_direct_decode.md  |   9 +
+ extra/rockchip/recurrent_preparation.md    |  79 ++++++++
+ extra/rockchip/shortconv_static_prefill.md |  40 ++++
+ extra/rockchip/spark_half_sdk_prefill.md   |  49 +++++
+ extra/rockchip/spark_head_gate.md          |  13 ++
+ extra/rockchip/spark_pack_alias.md         |  32 ++++
+ extra/rockchip/spark_sdk_prefill.md        |  13 ++
+ extra/rockchip/spark_shared_pool.md        |  29 +++
+ extra/rockchip/text_calibration.md         |  25 +++
+ 20 files changed, 700 insertions(+), 56 deletions(-)
+ create mode 100644 extra/rockchip/biased_swiglu.md
+ create mode 100644 extra/rockchip/extra_pack_upload_policy.md
+ create mode 100644 extra/rockchip/hadamard_quantization.md
+ create mode 100644 extra/rockchip/lfm450_ksplit_prefill.md
+ create mode 100644 extra/rockchip/lfm450_sdk_prefill.md
+ create mode 100644 extra/rockchip/minicpm4_sdk_prefill.md
+ create mode 100644 extra/rockchip/qwen25_sdk_prefill.md
+ create mode 100644 extra/rockchip/qwen2_ksplit_prefill.md
+ create mode 100644 extra/rockchip/qwen2_static_prefill.md
+ create mode 100644 extra/rockchip/qwen3_sdk_prefill.md
+ create mode 100644 extra/rockchip/recurrent_direct_decode.md
+ create mode 100644 extra/rockchip/recurrent_preparation.md
+ create mode 100644 extra/rockchip/shortconv_static_prefill.md
+ create mode 100644 extra/rockchip/spark_half_sdk_prefill.md
+ create mode 100644 extra/rockchip/spark_head_gate.md
+ create mode 100644 extra/rockchip/spark_pack_alias.md
+ create mode 100644 extra/rockchip/spark_sdk_prefill.md
+ create mode 100644 extra/rockchip/spark_shared_pool.md
+ create mode 100644 extra/rockchip/text_calibration.md
+
+diff --git a/extra/rockchip/biased_swiglu.md b/extra/rockchip/biased_swiglu.md
+new file mode 100644
+index 000000000..ab6f8031b
+--- /dev/null
++++ b/extra/rockchip/biased_swiglu.md
+@@ -0,0 +1,11 @@
++# Packed SwiGLU with down-projection bias
++
++The packed CPU/NPU SwiGLU path supports a static CPU FP16 or FP32 down-projection bias vector of exactly the output width. Gate/up bias, a scaled FFN down projection, and biased internal K parts remain excluded. Other gated-activation families retain their existing selection guards.
++
++The operator dequantizes each K part, adds the parts in their existing order, casts to the input dtype, shrinks to logical rows, then adds the parent bias once. This matches `RockchipInt8SplitLinear.npu`. The bias addition does not inherit a zero-tail marker; subsequent capacity conversion pads inactive rows normally.
++
++CPU tests cover installation, prefill/decode selection, supported vector types, wrong shapes/types and biased split-child rejection. The serialized NPU test compares complete biased FFNs against the existing split path: seven changed bias/input cases at each of 1, 17 and 128 rows, plus seven dynamic row rebindings and zero-padding checks. All 28 byte comparisons and both cached FP16 health checks passed.
++
++A TeleChat2 current-source candidate retains all 32×131,072 fixed-prefix logits and all 64 generated IDs against a fresh control. Its unprofiled backend measures 445.13 ms TTFT, 287.56 prefill-proxy and 10.588 decode tok/s at 128 input/64 output/context512. These are backend timings, not a qualified serving result. The unscaled candidate fails the separate original-precision quality screen, so channel calibration and actual API qualification remain required.
++
++The original CPU reference uses an isolated llama.cpp graph adapter with unchanged weights, NeoX RoPE, RMSNorm, SiLU and both output biases. It widens F16 norm/bias vectors exactly and aliases metadata in memory, including lossless tokenizer-attribute type conversion. The graph was checked against a small original-precision Tinygrad model before scoring the full checkpoint. It is not native TeleChat2 loader support and does not cover dynamic NTK beyond 8,192 tokens.
+diff --git a/extra/rockchip/calibrate_text_int8.py b/extra/rockchip/calibrate_text_int8.py
+index 4e2a4dbef..c30ad90f1 100644
+--- a/extra/rockchip/calibrate_text_int8.py
++++ b/extra/rockchip/calibrate_text_int8.py
+@@ -1,40 +1,30 @@
+ """Calibrate existing INT8 input-channel scaling on separate text prompts.
+ 
+-X/s and W*s preserve the real-valued projection. Calibration observes the FP16
+-GPU path directly; it never reads the held-out quality corpus or logits.
++X/s and W*s preserve the real-valued projection. Observe the checkpoint CPU/GPU
++path or the existing INT8 CPU/NPU path; never use held-out quality data.
+ """
+-import argparse, json, os
++import argparse, contextlib, json, os
+ from pathlib import Path
+ import numpy as np
+ from extra.rockchip.quality_inference import digest, sources, check_sources
+ 
+ 
+ def load_scales(path:Path, checkpoint_hash:str):
+-  from tinygrad import Tensor, dtypes
+-  data = json.loads(path.read_text())
+-  if data.get('schema_version')!=1 or data.get('checkpoint_sha256')!=checkpoint_hash:
+-    raise ValueError('Text input calibration does not match the checkpoint')
+-  result = {}
+-  for group in data['groups'].values():
+-    values = np.array(group['scales'],np.float32)
+-    if values.ndim!=1 or not values.size or not np.isfinite(values).all() or np.any(values<=0):
+-      raise ValueError('Input channel scales must be finite positive vectors')
+-    scale = Tensor(values,device='CPU',dtype=dtypes.float)
+-    for name in group['members']:
+-      if name in result:raise ValueError('Duplicate calibrated projection')
+-      result[name] = scale
+-  return result
+-
+-
+-def collect_modules(model, skip_down:bool=True) -> dict:
++  from tinygrad.llm.kernels.rockchip_calibration import load_input_scales
++  return load_input_scales(path,checkpoint_hash)
++
++
++def collect_modules(model, skip_down:bool=True, linear_type:type|None=None) -> dict:
+   """Use the backend's dotted attribute/list/dict paths for every prepared Linear."""
+   from tinygrad import Tensor
+-  from tinygrad.llm.kernels.mali import MaliLinear
++  if linear_type is None:
++    from tinygrad.llm.kernels.mali import MaliLinear
++    linear_type = MaliLinear
+   modules,seen = {},set()
+   def visit(obj, prefix=''):
+     if id(obj) in seen or isinstance(obj,(Tensor,type)):return
+     seen.add(id(obj))
+-    if isinstance(obj,MaliLinear):
++    if isinstance(obj,linear_type):
+       if not skip_down or 'ffn_down' not in prefix.split('.'):modules[prefix] = obj
+       return
+     items = enumerate(obj) if isinstance(obj,list) else obj.items() if isinstance(obj,dict) else (
+@@ -74,62 +64,159 @@ def weight_column_max(weight, max_chunk_bytes:int=8*1024**2):
+   return maximum
+ 
+ 
+-def main():
+-  parser = argparse.ArgumentParser(description=__doc__)
+-  parser.add_argument('--checkpoint',type=Path,required=True)
+-  parser.add_argument('--dataset',type=Path,required=True)
+-  parser.add_argument('--output',type=Path,required=True)
+-  parser.add_argument('--alpha',type=float,default=.5)
+-  parser.add_argument('--skip-down',action=argparse.BooleanOptionalAction,default=True)
+-  args = parser.parse_args()
+-  if not 0<=args.alpha<=1:parser.error('Alpha must be between0 and1')
+-  if args.output.exists():raise FileExistsError(args.output)
+-  os.environ['DEV'] = 'CL'
++@contextlib.contextmanager
++def cpu_reference_execution(linear_type:type, max_chunk_bytes:int=8*1024**2):
++  """Evaluate CPU row lookups and checkpoint projections without vocabulary reductions."""
++  from tinygrad import Device, Tensor, dtypes, nn
++  if type(max_chunk_bytes) is not int or max_chunk_bytes<1:raise ValueError('Reference chunk budget must be positive')
++  original = linear_type.__call__
++  original_embedding = nn.Embedding.__call__
++  def embedding(self,indices):
++    weight = self.weight
++    if (indices.device!='CPU' or not dtypes.is_int(indices.dtype) or weight.device!='CPU'
++        or weight.ndim!=2 or weight.dtype not in (dtypes.half,dtypes.float)):
++      raise ValueError('CPU reference embedding requires CPU integer indices and floating weights')
++    ids = indices.numpy()
++    result = np.zeros((*ids.shape,weight.shape[1]),np.float16 if weight.dtype is dtypes.half else np.float32)
++    output = result.reshape(-1,weight.shape[1])
++    for row,token in enumerate(ids.reshape(-1)):
++      if 0<=token<weight.shape[0]:
++        output[row] = weight[int(token):int(token)+1].numpy()[0]
++    return Tensor(result,device='CPU')
++  def project(self,x):
++    weight = self.weight
++    if (x.device!='CPU' or weight.device!='CPU' or x.dtype not in (dtypes.half,dtypes.float)
++        or weight.dtype not in (dtypes.half,dtypes.float) or x.ndim<2 or weight.ndim!=2 or x.shape[-1]!=weight.shape[1]):
++      raise ValueError('CPU reference GEMM requires compatible FP16/FP32 CPU operands')
++    rows,depth = weight.shape
++    values = x.numpy().astype(np.float32).reshape(-1,depth)
++    half = x.dtype is dtypes.half and weight.dtype is dtypes.half
++    output = np.empty((values.shape[0],rows),np.float16 if half else np.float32)
++    chunk_rows = max(1,max_chunk_bytes//(depth*(weight.dtype.itemsize+4)))
++    for start in range(0,rows,chunk_rows):
++      matrix = weight[start:min(start+chunk_rows,rows)].numpy().astype(np.float32)
++      output[:,start:start+matrix.shape[0]] = np.matmul(values,matrix.T)
++    result = Tensor(output,device='CPU').reshape(*x.shape[:-1],rows)
++    return result if self.bias is None else result+self.bias
++  allocator = Device['CPU'].allocator
++  previous_lru = allocator.lru
++  try:
++    allocator.lru = False
++    allocator.free_cache()
++    linear_type.__call__ = project
++    nn.Embedding.__call__ = embedding
++    yield
++  finally:
++    linear_type.__call__ = original
++    nn.Embedding.__call__ = original_embedding
++    try:allocator.free_cache()
++    finally:allocator.lru = previous_lru
++
++
++def capture_activations(model, modules:dict, linear_type:type, data:list, tokenizer, device:str) -> dict:
++  """Observe eager projection inputs and restore both hooks on every exit."""
+   from tinygrad import Tensor
+-  from tinygrad.llm.model import Transformer, GatedDeltaNetBlock
+-  from tinygrad.llm.cli import SimpleTokenizer
+-  from tinygrad.llm.kernels.mali import MaliLinear, configure
+   import tinygrad.llm.model as model_module
+-  model,kv = Transformer.from_gguf(args.checkpoint,max_context=512,realize=True)
+-  recurrent_blocks = sum(isinstance(block,GatedDeltaNetBlock) for block in model.blk)
+-  gpu_kernels = configure(model,recurrent_scan=bool(recurrent_blocks))
+-  if gpu_kernels.get('fused_gated_delta_blocks',0)!=recurrent_blocks:
+-    raise ValueError('Calibration requires the qualified GPU scan for every GatedDeltaNet block')
+-  tokenizer = SimpleTokenizer.from_gguf_kv(kv)
+-  modules = collect_modules(model,skip_down=args.skip_down)
+-  if not modules:raise ValueError('No supported calibration projections')
+   names = {id(module):name for name,module in modules.items()}
+-  activations = {}
+-  original = MaliLinear.__call__
++  activations:dict[str,np.ndarray] = {}
++  original,original_function = linear_type.__call__,model_module.function
+   def observe(self,x):
+     if (name:=names.get(id(self))) is not None:
+-      values = x.numpy().reshape(-1,x.shape[-1])
++      if name not in activations and len(activations)%16==0:
++        print(json.dumps({'calibration_projection':name,'observed_before':len(activations)}),flush=True)
++      values = x.numpy().astype(np.float32).reshape(-1,x.shape[-1])
+       if not np.isfinite(values).all():raise ValueError('Calibration activations must be finite')
+       maximum = np.abs(values).max(axis=0)
+       activations[name] = np.maximum(activations[name],maximum) if name in activations else maximum
+     return original(self,x)
+-  hashes = sources()
+-  data = json.loads(args.dataset.read_text())
+-  original_function = model_module.function
+-  # Eager blocks expose real tensors to the observer rather than compiler PARAMs.
++  # Eager blocks expose tensors rather than compiler PARAMs. This CLI owns its process.
+   model_module.function = lambda fxn=None,**kwargs:fxn if fxn is not None else lambda actual:actual
+-  MaliLinear.__call__ = observe
++  linear_type.__call__ = observe
+   try:
+     for index,row in enumerate(data):
+       ids = tokenizer.encode(row['input'])[:128]
+       if not ids:raise ValueError('Empty calibration prompt')
+-      result = model.logits(Tensor([ids],device='CL',dtype='int32'),0).realize().numpy()
++      result = model.logits(Tensor([ids],device=device,dtype='int32'),0).realize().numpy()
+       if not np.isfinite(result).all():raise ValueError('Invalid calibration logits')
+       print(json.dumps({'calibration_prompt':index,'tokens':len(ids)}),flush=True)
+   finally:
+-    MaliLinear.__call__ = original
++    linear_type.__call__ = original
+     model_module.function = original_function
+   if missing:=modules.keys()-activations.keys():raise ValueError(f'Unobserved calibration projections: {sorted(missing)}')
++  return activations
++
++
++def main():
++  parser = argparse.ArgumentParser(description=__doc__)
++  parser.add_argument('--checkpoint',type=Path,required=True)
++  parser.add_argument('--dataset',type=Path,required=True)
++  parser.add_argument('--output',type=Path,required=True)
++  parser.add_argument('--alpha',type=float,default=.5)
++  parser.add_argument('--skip-down',action=argparse.BooleanOptionalAction,default=True)
++  parser.add_argument('--device',choices=('CL','CPU'),default='CL',help='FP16 GPU or eager INT8 CPU/NPU calibration')
++  parser.add_argument('--cpu-reference',action='store_true',
++                      help='Use unquantized checkpoint CPU projections instead of initializing the NPU')
++  parser.add_argument('--npu-domains',type=int,choices=(1,2,3),default=3)
++  args = parser.parse_args()
++  if not 0<=args.alpha<=1:parser.error('Alpha must be between0 and1')
++  if args.cpu_reference and args.device!='CPU':parser.error('--cpu-reference requires --device CPU')
++  if args.output.exists():raise FileExistsError(args.output)
++  os.environ['DEV'] = args.device
++  if args.device=='CPU' and not args.cpu_reference:
++    os.environ['ONPU_NPU_DOMAINS'] = str(args.npu_domains)
++    os.environ['ONPU_NPU_DOMAIN_BYTES'] = str(3*1024**3)
++  from tinygrad import Device
++  from tinygrad.llm.model import Transformer, GatedDeltaNetBlock, TransformerBlock
++  from tinygrad.llm.cli import SimpleTokenizer
++  model,kv = Transformer.from_gguf(args.checkpoint,max_context=512,realize=args.device=='CL',mapped_cpu=args.device=='CPU')
++  recurrent_blocks = sum(isinstance(block,GatedDeltaNetBlock) for block in model.blk)
++  if args.device=='CL':
++    from tinygrad.llm.kernels.mali import MaliLinear, configure
++    linear_type:type = MaliLinear
++    placement = configure(model,recurrent_scan=bool(recurrent_blocks))
++    if placement.get('fused_gated_delta_blocks',0)!=recurrent_blocks:
++      raise ValueError('Calibration requires the qualified GPU scan for every GatedDeltaNet block')
++  elif args.cpu_reference:
++    from tinygrad import nn
++    if any(type(block) is not TransformerBlock for block in model.blk) or model.config.num_experts:
++      raise ValueError('CPU reference calibration currently requires dense Transformer blocks')
++    linear_type = nn.Linear
++    placement = None
++  else:
++    if any(type(block) is not TransformerBlock for block in model.blk) or model.config.num_experts:
++      raise ValueError('CPU/NPU calibration currently requires dense Transformer blocks')
++    from tinygrad.llm.kernels.rockchip import RockchipLinear, configure as configure_npu
++    linear_type = RockchipLinear
++    allocator = Device['CPU'].allocator
++    previous = allocator.lru
++    try:
++      allocator.lru = False
++      allocator.free_cache()
++      placement = configure_npu(model,prefill='on',decode='on',precision='int8',prefill_rows=128,tile_columns=24384,
++                                cpu_attention=True,cpu_norm=True,cpu_fast_softmax=True,split_down=True)
++    finally:
++      try:allocator.free_cache()
++      finally:allocator.lru = previous
++  tokenizer = SimpleTokenizer.from_gguf_kv(kv)
++  modules = collect_modules(model,skip_down=args.skip_down,linear_type=linear_type)
++  if not modules:raise ValueError('No supported calibration projections')
++  hashes = sources()
++  data = json.loads(args.dataset.read_text())
++  with cpu_reference_execution(linear_type) if args.cpu_reference else contextlib.nullcontext():
++    activations = capture_activations(model,modules,linear_type,data,tokenizer,args.device)
+   groups = calibration_groups(modules)
+   report = {'schema_version':1,'checkpoint_sha256':digest(args.checkpoint),'dataset_sha256':digest(args.dataset),
+             'calibration_prompts':len(data),'alpha':args.alpha,'skip_down':args.skip_down,'source_sha256':hashes,
+-            'capture_mode':'eager FP16 GPU blocks outside compiler function boundaries',
+-            'gpu_kernels':gpu_kernels,'observed_projections':sorted(activations),
++            'capture_mode':('eager checkpoint CPU blocks' if args.cpu_reference else
++                            'eager FP16 GPU blocks' if args.device=='CL' else 'eager INT8 CPU/NPU blocks') +
++                           ' outside compiler function boundaries',
++            'gpu_kernels':placement if args.device=='CL' else None,
++            'cpu_npu_placement':placement if args.device=='CPU' and not args.cpu_reference else None,
++            'cpu_reference':args.cpu_reference,'capture_weight_dtypes':sorted({str(module.weight.dtype) for module in modules.values()}),
++            'cpu_reference_gemm':('bounded FP32 BLAS; projection dtype rounding before bias' if args.cpu_reference else None),
++            'cpu_reference_embedding':('direct selected rows; invalid indices zero-filled' if args.cpu_reference else None),
++            'npu_submissions':sum(Device[name].submit_count for name in Device._opened_devices if name.split(':')[0]=='ROCKCHIP'),
++            'observed_projections':sorted(activations),
+             'harness_sha256':digest(Path(__file__)),'groups':{}}
+   for name,members in groups.items():
+     amax = np.maximum.reduce([activations[member] for member in members])
+@@ -138,6 +225,10 @@ def main():
+     scale = np.where((amax==0)|(wmax==0),1,scale).astype(np.float32)
+     report['groups'][name] = {'members':members,'scales':scale.tolist()}
+   check_sources(hashes)
++  if args.cpu_reference and any(name.split(':')[0] not in ('CPU','NPY','PYTHON','DISK') for name in Device._opened_devices):
++    raise RuntimeError('CPU reference calibration opened an accelerator device')
++  report['opened_devices'] = sorted(Device._opened_devices)
++  report['activation_statistics_dtype'] = 'float32'
+   args.output.write_text(json.dumps(report,indent=2)+'\n')
+   print(json.dumps({'complete':True,'groups':len(groups),'alpha':args.alpha,'skip_down':args.skip_down}),flush=True)
+ 
+diff --git a/extra/rockchip/extra_pack_upload_policy.md b/extra/rockchip/extra_pack_upload_policy.md
+new file mode 100644
+index 000000000..1cb147f5e
+--- /dev/null
++++ b/extra/rockchip/extra_pack_upload_policy.md
+@@ -0,0 +1,38 @@
++# Separate packed input aliases from large-allocation cache cleaning
++
++`ONPU_REPLAY_EXTRA_PACK_ALIAS=1` admits SDK quantization and erf packing to the
++existing full-write, ownership, overlap and future-reader proof. It does not
++permit arbitrary CPU outputs to borrow NPU memory.
++
++`ONPU_REPLAY_EXTRA_PACK_NATIVE_CLEAN` defaults to one, retaining the previous
++large-allocation native-clean exception. Set it to zero to retain driver TO
++synchronization for those views while keeping accepted input aliases. Ordinary
++small-allocation native cleaning and all output-invalidation guards are unchanged.
++Both original defaults and the original producer whitelist are preserved.
++
++The exact LFM/context-512 app profile selects aliases=1/native-clean=0. Its
++qualified static capture has 67 input aliases, zero prefill native-clean sites,
++and 83 decode native-clean sites. It records 26 direct SDK provenance entries;
++that count differs from total aliases because recognizing future full writes can
++also make earlier uploads safe to redirect. Startup checks require the supported
++policy and the actual warmed native capture, rather than assuming env settings
++activated it.
++
++The November 3 full native-clean experiment was numerically exact but lost the
++paired API comparison: TTFT 102.26→119.53 ms. Its temporary extension of native
++provenance to ordinary quantization/SwiGLU was not retained. The alias-only path
++keeps driver synchronization and reduces paired API TTFT 122.70→112.48 ms. Each
++timed request proves its expected alias count and increases the selected native
++execution counter. The first timed control call was its first native execution
++after three ordinary warmup requests; independent default workers are reported
++separately.
++
++A post-numerical export assertion expected 42 provenance records instead of 26.
++The original failed exit is preserved. An independent receipt verifies saved
++32×65536 teacher-logit bytes, all 1,024 natural-target hashes, repeated data and
++0/67/83 execution counts; no inference was repeated to repair that metadata error.
++
++See `~/oNPU/docs/benchmark-lfm450-upload-policy-20261103.json` for both slower and
++selected cohorts, source epochs and restoration. These tests cover text/context
++512. They do not establish independent RKLLM quality, model maximum, image
++processing or concurrent generation. No board settings change is needed.
+diff --git a/extra/rockchip/hadamard_quantization.md b/extra/rockchip/hadamard_quantization.md
+new file mode 100644
+index 000000000..666d86f42
+--- /dev/null
++++ b/extra/rockchip/hadamard_quantization.md
+@@ -0,0 +1,24 @@
++# Fixed-sign block-Hadamard INT8 quantization
++
++`ONPU_INT8_HADAMARD=128` enables an experimental CPU transform for projection input depths 2048, 3072 and 4096. The default is zero. The exact TeleChat2 F16 checkpoint/context-512 app recipe enables it; this is not an all-model or maximum-context qualification.
++
++Each 128-channel block uses the same fixed sign vector for activations and weights, followed by a Walsh-Hadamard transform. Static weights are divided by 128 after the transform; activations are not normalized. For an unnormalized Hadamard matrix `H` and sign diagonal `D`, `(x D H) (W D H / 128)^T = x W^T` in real arithmetic. FP32 rounding and quantization change outputs, so the implementation requires independent quality checks rather than an exact-original-logit claim.
++
++The signs reproduce PCG64 seed `1281536 + projection_depth`. Packed sign bits avoid a NumPy dependency in the inference runtime. Signs are fixed before the held-out quality screen and are not selected against its targets. The approach is motivated by [QuaRot](https://arxiv.org/html/2404.00456v2), but this implementation only changes individual INT8 projection inputs and weights; it does not implement that paper's complete network/KV transformation.
++
++`RockchipInt8Linear.prepare` selects the normalized weight role. Both parts of an existing split projection prepare independently, using their own depth's signs. The ordinary activation quantizer transforms inputs before computing the row maximum and signed INT8 codes. The fused FFN producer first computes activation and optional channel division, then transforms each existing K4096/K2048 down-input partition, recomputes finite/max checks and writes its original payload layout. NPU command registers, matrix shapes, packing and FP32 output dequantization are unchanged.
++
++The transformed quantizer caches its unpooled program, then applies the current shared-worker scope. This prevents an earlier unpooled invocation from hiding later pool selection. FFN program keys include the block choice explicitly. Calibrated down-input fusion is enabled only with this flag; default routing remains unchanged. SDK blocked-layout quantization and norm/quant fusion are rejected for a supported rotated depth until separately qualified.
++
++CPU checks compare complete payload/scale bytes against an independent NumPy transform and the ordinary quantizer, including zeros, signed zero, nonfinite values, overflow and active-row tails. Separate tests exercise actual base/split weight preparation and transitions between ordinary and shared workers. The production decode/prefill quantizers and FFN kernels compile to the measured prototype's ELF bytes after normalizing only the CPU dispatcher address. GNU disassembly confirms NEON arithmetic. The optional `llvm-objdump` command was unavailable; no installation or driver change was needed.
++
++The initial linked-component experiment estimated an added 28.93 ms per TeleChat prefill and 0.90 ms per decode step, below its declared 100 ms / 2 ms screen budgets. Those estimates are not complete-request measurements. The first model cohort measures 262.54 prefill-proxy / 10.438 decode tok/s for 128 uncached inputs and 64 outputs at context 512. Its unchanged 1024-target original-reference screen passes: mean delta NLL 0.002922, case-bootstrap upper 0.012010 and worst-case delta 0.042436, below limits 0.02 / 0.04 / 0.20. Independent broad quality, maximum context and ordinary API qualification are separate gates.
++
++Raw prototype evidence is under `/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/telechat2-hadamard-quality-20261103-v1`; the production CPU oracle/ELF checks are in `staged/telechat2-hadamard-port-cpu-20261103-v1`. Keep those measured source epochs distinct from later integration edits. Full-model native graphs must show rotated activation quantizers and all 24 rotated FFN producers, with no weight preparation inside requests and no fallback. Borrowing, cache-cleaning and lifetime guards retain their existing policies.
++
++
++## Production API qualification, November 3, 2026
++
++Two fresh ordinary TeleChat workers measure 238.50 prefill-proxy / 10.45 decode tok/s across 20 requests, all leading both published rates, with 38 serving checks. Streaming, cancellation/recovery, cached-versus-uncached one-token output and the 448+64 boundary pass. The app profile is exact-checkpoint/context512 only; its calibration asset is hash-bound and expands 97 groups to 169 projections. Admission budgets 5 GiB plus a separate 2 GiB reserve.
++
++This is a limited-screen-passing published-reference result, not broad/model-maximum quality certification. The first cached-prefix request compiles a new shape and takes about 1.90–1.91 seconds; those latencies are retained separately from the warmed uncached benchmark. Original services/settings/selection and fresh replies are restored. See `/home/orangepi/oNPU/docs/benchmark-telechat-hadamard-20261103.json` for both measured epochs and all limits.
+diff --git a/extra/rockchip/lfm450_ksplit_prefill.md b/extra/rockchip/lfm450_ksplit_prefill.md
+new file mode 100644
+index 000000000..33a5879ba
+--- /dev/null
++++ b/extra/rockchip/lfm450_ksplit_prefill.md
+@@ -0,0 +1,43 @@
++# Exact K-split down projection for LFM2.5-VL 450M
++
++The guarded static-128 SwiGLU capability now covers both 896→4864→896 and
++1024→4608→1024. Partial/symbolic chunks, scalar decode and other geometries
++retain their existing path. The exact LFM/context-512 app profile enables the qualified K-split/packer
++flags; other app profiles keep their previous recipe.
++
++LFM retains the original K4096 activation maximum and scale. Two K2048 products
++use exact slices of the original packed weight codes; their INT32 results are
++added before FP32 conversion and dequantization. Quantizing each half separately
++or adding dequantized floats would change the numerical contract.
++
++| Segment | Header offset | Payload offset | Payload |
++|---|---:|---:|---|
++| First K2048 half | 0 | 512 | 128×2048 |
++| Second K2048 half | 262656 | 263168 | 128×2048 |
++| Original K512 tail | 525312 | 525824 | 128×512 |
++
++The complete packet is 591360 bytes; the first two headers contain identical
++scale bytes. The prepared halves add 64 MiB across 16 FFNs. Original weights
++remain available for decode and fallback. These are immutable prepared inference
++artifacts; changing weights requires reconfiguration.
++
++Existing ordinary INT8 command geometry executes two M128/K2048 calls instead
++of two M64/K4096 calls. The primitive passes fourteen full INT32 oracles, all
++output guards, weight-slice checks and 29 interleaved FP16 health checks. Median
++device time falls from 0.806 to 0.590 ms, with twelve positive paired blocks.
++That timer excludes CPU activation packing, reduction and dequantization.
++
++Four private full-model processes run control/split/split/control, each with
++three warmups, three measured 128-input/64-output/context-512 requests and
++200 ms idle. Control TTFT medians are 127.45/128.84 ms; split medians are
++103.33/104.52 ms. All preserve the saved 32 full-vocabulary vectors and all
++1,024 natural target vector hashes. The candidate includes the qualified batched
++CPU producer as well as K-split; the full-model gain is not attributable solely
++to NPU tiling. The generalized backend port independently passes those same
++numerical gates and confirms all 32 intended K2048 calls.
++
++The actual API gains10.65%in a balanced resident-worker test and passes two
++fresh production workers. Current results and every slower/failed cohort are in
++`~/oNPU/docs/benchmark-lfm450-ksplit-20261103.json`.
++No sudo, clock/governor, IRQ or idle setting changes are needed. Original/RKLLM
++quality, model maximum, image processing and concurrent generation remain open.
+diff --git a/extra/rockchip/lfm450_sdk_prefill.md b/extra/rockchip/lfm450_sdk_prefill.md
+new file mode 100644
+index 000000000..a61398453
+--- /dev/null
++++ b/extra/rockchip/lfm450_sdk_prefill.md
+@@ -0,0 +1,11 @@
++# LFM2.5-VL 450M text-decoder prefill
++
++The qualified INT8 gate/up shape is M128, N9216, K1024, split into three N3072 cores. The A16 input and C4 output use the existing SDK-style command and packing path. For this bounded shape, the feature surface follows M: register 0x107c is M*4 and the output surface pitch is M*16. The 128-row, 1024-depth input fits the existing CBUF allocation. No new decode schedule is selected.
++
++The private primitive retained identical INT8 weights, compared changed inputs against an independent INT32 oracle, and interleaved FP16 health calls. All 14 integer checks and 15 FP16 health checks passed. The device-call median changed from 2.429 to 1.002 ms; this excludes input packing and is not full-model throughput.
++
++The actual backend port additionally materializes the ten small short-convolution coefficient tensors at startup with their original dtype. The CPU tests compare ordinary and A16/C4 activation packets and FP32 scales across active-row tails and nonfinite rows. All 32 x 65,536 regression values and all 1,024 natural full-vocabulary vectors retain their original byte hashes. The natural-text reference is the same Q8_0 checkpoint evaluated by llama.cpp CPU; its limited NLL screen does not qualify RKLLM quality equivalence or maximum context.
++
++The oNPU profile is pinned to the exact checkpoint and context 512. It checks six attention blocks and ten short-convolution blocks, enables the measured shared workers and scalar decoder, and disables static uncached prefill because the convolution state is recurrent. The GGUF is the text decoder: these measurements do not include the vision encoder or connector.
++
++Evidence lives under `/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/`: `lfm450-sdk-primitive-20261101-v1`, `lfm450-sdk-model-20261101-v1`, and `lfm450-sdk-port-quality-20261101-v1`. API results and operating-condition differences must be reported separately from backend timing; the first app recipe missed prefill parity despite a raw-token backend lead.
+diff --git a/extra/rockchip/minicpm4_sdk_prefill.md b/extra/rockchip/minicpm4_sdk_prefill.md
+new file mode 100644
+index 000000000..0366340e6
+--- /dev/null
++++ b/extra/rockchip/minicpm4_sdk_prefill.md
+@@ -0,0 +1,9 @@
++# MiniCPM4 A16/C4 gate/up prefill
++
++The qualified shape is M128/K1024/N8192, with core widths2752/2752/2688. Both native108-word command bodies match captured SDK writes. Input channels use16-channel blocks; outputs use4-channel blocks. Runtime commands use fresh owned addresses. Existing per-core command/task construction remains unchanged.
++
++The shared legacy direct-division SwiGLU path accepts this shape through `SDK_SILU_DIV_PREFILL_SHAPES`. Full/tail CPU tests preserve every payload/scale byte; independent integer oracles and32full-model vectors pass. Other dimensions continue through their existing qualified paths. The app pins the MiniCPM4 checksum/context512, enables `ONPU_INT8_SDK_PREFILL=1`, and checks descriptor plus activation capability before loading.
++
++The same-worker screen improved, but two fresh HTTP process medians were971.90 and868.27prefill tok/s. The pooled result is889.60prefill /57.59decode versus published946.12/45.34. Prefill parity remains unproven. All36functional checks pass and original GPU/NPU sessions are restored with fresh replies. Independent quality and model-maximum context remain unqualified.
++
++Evidence: `/home/orangepi/oNPU/docs/benchmark-minicpm4-sdk-api-20261031.json`. The ordinary feature-grain64 alternative was slower and was not ported.
+diff --git a/extra/rockchip/qwen25_sdk_prefill.md b/extra/rockchip/qwen25_sdk_prefill.md
+new file mode 100644
+index 000000000..f7a8939de
+--- /dev/null
++++ b/extra/rockchip/qwen25_sdk_prefill.md
+@@ -0,0 +1,22 @@
++# Qwen2.5 1.5B split prefill
++
++The opt-in A16/C4 path supports M128/K1536 gate/up matrices with 12,288 and 5,632 output columns. Three NPU cores receive widths 4,096/4,096/4,096 or 1,888/1,888/1,856 respectively. Each core executes two linked tasks: the last 44 rows at offset 84, followed by the first 84 rows. Physical input/output row strides remain 128.
++
++The 12 CBUF banks are 32 KiB each. The captured plan allocates three data/nine weight banks for 44 rows and four data/eight weight banks for 84 rows. `int8_sdk_bodies` derives these bounded fields and retains the SDK's ordered configuration/reset writes. The CPU golden fixture checks all 648 captured words across the three core widths, including duplicate writes and normalized addresses.
++
++Each task has 108 body words. The first task's tail points to the second command block and supplies its register amount; the second terminates the core's chain. The CPU-only descriptor test verifies links, bounds, amount fields and termination for all three cores, plus unchanged single-task paths. **Changing task counts/subcore ranges without constructing PC links is insufficient.** The first experimental replay omitted those links and timed out; it was stopped and never promoted. Original sessions recovered and answered fresh requests before the corrected replay ran.
++
++The shared CPU consumer reads C4 output in four-row batches. One packed input upload serves all down-projection K groups, retaining their independent scales and rounding. No arithmetic approximation was introduced.
++
++Evidence workspace: `/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/`.
++
++| Evidence | Outcome |
++|---|---|
++| `qwen25-core-sdk-capture-v1/results/` | Passive SDK captures of all three exact core widths. |
++| `qwen25-sdk-primitive-v2/results/single.json` | Corrected single-core replay, exact changed inputs; 2.4061 / 1.8547 ms ordinary / SDK. The summary's three-core scope string is corrected in `execution-audit.json`. |
++| `qwen25-sdk-primitive-v2/results/full.json` | Three-core replay exact for both matrices; wide tile 3.8178 / 2.9616 ms, smaller tile 1.3511 / 1.4599 ms. Both gains and losses retained. |
++| `qwen25-sdk-model-v2/results/sdk-upload.json` | Shared-upload candidate: 308.43 ms first-token median, exact 32-vector regression. |
++| `qwen25-sdk-production-v1/results/qwen25.json` | Actual port: 310.85 ms backend first-token median / 17.61 decode tok/s, exact regression. |
++| `qwen25-sdk-api-v1/results/qwen25-api.json` | Ten uncached 128-input/64-output API requests at context 512: 352.89 ms TTFT, 362.72 prefill-proxy / 17.61 decode tok/s. All ten beat both published targets; all 18 serving checks pass. |
++
++The original OpenCL model remained resident. No governor, clock-limit, IRQ or idle settings were changed. API first-text TTFT and backend first-token time remain separate metrics. Independent RKLLM quality equivalence and model-maximum context are unqualified; the failed v1 and recovery records remain preserved.
+diff --git a/extra/rockchip/qwen2_ksplit_prefill.md b/extra/rockchip/qwen2_ksplit_prefill.md
+new file mode 100644
+index 000000000..1e0b2f47e
+--- /dev/null
++++ b/extra/rockchip/qwen2_ksplit_prefill.md
+@@ -0,0 +1,55 @@
++# Static Qwen2 prefill with K-split down projections
++
++The oNPU recipe for checkpoint
++`a07bd33b0e52babc1083e97d9bb6018197d7af25697552cc4d0b751e035158ff`
++enables `ONPU_SWIGLU_K_SPLIT=1` at context 512. The backend capability is
++limited to static 128-row SwiGLU with dimensions 896→4864→896, a shared CPU
++pool, SDK gate/up packing, and the qualified batched activation producer.
++Partial or symbolic chunks and scalar decode use the ordinary fused path.
++Other app profiles keep their existing defaults.
++
++The 4096-channel down group formerly used two M64/K4096 tasks. The split path
++uses two M128/K2048 tasks with distinct halves of the same original INT8
++weight codes. This reduces the scheduled weight bytes for that group while
++preserving the original **4096-channel** activation maximum and scale. It
++does not quantize each 2048-channel half independently.
++
++CPU code adds the two INT32 partials before conversion to FP32 and before
++dequantization. Converting/dequantizing the halves separately and adding
++floats would change rounding. The original 768-channel group is dequantized
++and added afterward, retaining the original group-addition order.
++
++The combined upload packet occupies 624128 bytes:
++
++| Part | Scale header offset | Payload offset | Payload shape |
++|---|---:|---:|---|
++| First half of K4096 | 0 | 512 | 128×2048 |
++| Second half of K4096 | 262656 | 263168 | 128×2048 |
++| Original K768 tail | 525312 | 525824 | 128×768 |
++
++The first two headers contain identical scale bytes. The producer fully
++writes headers and payloads, preserving the existing packed-upload and native
++borrowing contracts. Its exponential polynomial, normal-range guard and
++exceptional fallback match the production producer; nearest-even conversion
++is bounded by the same row maximum. Tests compare every packet byte and
++scale, including zeros, nonfinite inputs and overflow.
++
++Preparation slices the original packed K-block axis and materializes two
++standalone weight tensors. This adds 88080384 bytes (84 MiB) across 24 blocks.
++The original weights remain available to decode. These are prepared inference
++artifacts; weight changes require reconfiguration, as for other prepared
++projections.
++
++`split_prefill_stats()` reports preparation and program construction, not
++per-request execution counts. oNPU additionally inspects the warmed static
++capture before ready: positive native runs, no runtime variables, and 48
++K2048 matmul calls. The actual backend/API qualification retains 32 full
++vocabulary vectors and generated IDs exactly. CPU tests also cover the
++integer addition, packed-weight slice order, shape fallback and rebinding.
++
++Measurement receipts and source epochs are recorded in
++`~/oNPU/docs/benchmark-qwen2-ksplit-production-20261101.json` and
++`~/oNPU/docs/benchmark-qwen2-ksplit-source-20261101.json`. The two HTTP workers
++each pass streaming, cached continuation, cancellation/recovery and the
++448+64 context boundary. Independent original/RKLLM quality, model maximum,
++and broader repeatability remain open.
+diff --git a/extra/rockchip/qwen2_static_prefill.md b/extra/rockchip/qwen2_static_prefill.md
+new file mode 100644
+index 000000000..15b79d4ff
+--- /dev/null
++++ b/extra/rockchip/qwen2_static_prefill.md
+@@ -0,0 +1,23 @@
++# Qwen2 first-chunk and IRQ-helper work
++
++`ONPU_STATIC_PREFILL=1` gives greedy, uncached full first chunks a separate capture with constant input extent and cache position zero. Partial chunks, cached prefixes and sampling keep the dynamic path. The CPU token buffer remains owned and realized; the new capture has no scalar bindings. Rockchip supplies the normal prefill scope and persistent workers. oNPU warms both full and partial captures before reporting ready.
++
++`ONPU_ASYNC_IRQ_WAKE=1` makes IRQ-helper wake and stop requests nonblocking. The helper accesses only its own atomic state. A stop request cancels work immediately; reactivation can reuse a pending worker, and final close still joins it. The worker sets `busy` under its mutex so cancellation cannot race with a late activation. Switching back to synchronous operation drains any pending stop.
++
++Under a bounded normal-priority CPU0 load, the former stop acknowledgement reached 281 ms. Nonblocking stop measured about 0.03 ms and passed 10,000 rapid re-entry scopes. Lifecycle tests also cover cancellation, restart, synchronous mode, mixed modes and final join. These are CPU scheduling measurements, not inference speed claims.
++
++The selected Qwen2 profile also uses decode event waits. Their API cohort reduced request temperatures from roughly 78–81°C to 66–67°C. No board governor, clock limit, IRQ affinity or idle configuration was changed.
++
++Evidence workspace: `/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/`.
++
++- `qwen2-static-prefill-production-v2/results/`: control 122.96 ms versus static 113.17 ms backend first-token medians, with exact 32-vector regression.
++- `qwen2-deferred-irq-production-v1/results/qwen2.json`: final helper behavior; exact 32 full-vocabulary vectors and matching 64-token requests.
++- `qwen2-deferred-irq-api-v1/results/qwen2-api.json` and `qwen2-deferred-irq-api-v2/results/qwen2-api.json`: two fresh workers, ten measured requests and 18 functional checks each.
++
++The final pooled API result is **150.84 ms TTFT / 848.58 prefill-proxy tok/s / 48.85 decode tok/s**, for 128 uncached input and 64 actual output tokens at context 512. Prefill still trails published RKLLM 877.31 tok/s; decode leads 41.58 tok/s. Four of 20 requests beat the prefill reference. An earlier single-process 910 tok/s result did not repeat and is retained separately, not selected as the final result.
++
++Smaller CPU FFN row batches, scratch padding, alternate CPU GQA tiles and NPU attention were evaluated and rejected. The NPU-attention proposal required a corrected non-multiple-of-four head partition, then passed its numerical error check but was over twice as slow. None of those prototypes was promoted. Diagnostic wrapper import/CPU faults remain recorded separately from production inference.
++
++The exact M64/K4096 SDK down-projection captures were completed. Their M-split replay was about31%slower; grouped K-split was neutral. Neither was ported. Further output-copy, cache-maintenance, pointwise-dispatch and eight-row SwiGLU proposals also failed complete-model/worker gates. See `/home/orangepi/oNPU/docs/benchmark-qwen2-prefill-followup-20261031.json`. That exact fusion is now implemented and qualified as described below; it still misses the prefill target. The next experiment is exact packed-key/FP32-value attention with CPU bounds, numerical and complete-serving gates. Independent RKLLM quality and model-maximum context remain unqualified.
++
++`ONPU_NORM_QUANT=1` now enables exact RMSNorm/row-quantization fusion for static128-row/896-wide inputs in the active shared scope. Other layouts use the ordinary path. Both packed layouts preserve every scale, header and padding byte; gamma remains a live input. The pinned app profile verifies both layouts before ready. Current API medians are858.73prefill /48.75decode tok/s, so prefill still misses877.31. See `/home/orangepi/oNPU/docs/benchmark-qwen2-norm-quant-20261031.json`.
+diff --git a/extra/rockchip/qwen3_sdk_prefill.md b/extra/rockchip/qwen3_sdk_prefill.md
+new file mode 100644
+index 000000000..3ed8e503a
+--- /dev/null
++++ b/extra/rockchip/qwen3_sdk_prefill.md
+@@ -0,0 +1,28 @@
++# Qwen3 0.6B gate/up prefill
++
++The optional SDK prefill path now accepts `(M,N,K)=(128,6144,1024)`, split across three NPU cores as `(128,2048,1024)`. This is a bounded shape qualification, not a generalization to other widths or depths.
++
++An observation-only GDB capture of the installed RKNN Matmul SDK produced one task for the exact per-core shape and checked all 262,144 integer outputs. The capture tracks GEM mappings, pre/post-submit structures and ordered command words; it does not patch the inferior or read live MMIO. It is a standalone SDK operation, not a dump of a complete RKLLM model.
++
++The existing SDK A16/C4 command recipe needs these additional M128 fields for this particular width:
++
++| Register | Value | Contract |
++|---|---:|---|
++| CNA 0x107c | 512 | Feature surface stride follows the blocked M dimension. |
++| CORE 0x3014 | 127 | M128 output orientation. |
++| DPU 0x405c | 127 | Corresponding output surface geometry. |
++
++Addresses are freshly allocated and relocated by the normal runtime. The implementation retains the existing qualified CBUF configuration, command ordering, cache synchronization and blocking completion. Input quantization writes A16; the CPU consumer must read C4 output. Reusing the row-major consumer would be incorrect.
++
++The raw SwiGLU consumer keeps the original direct division rounding (`silu_div`) and uses four-row batches with the persistent CPU pool. Earlier raw-FFN measurements without `cpu_prefill_pool=True` created temporary workers and do not establish the performance of this path. The separate exact normal-range exp2 path retains the existing polynomial and rounding contract. Decode retains the previous graph.
++
++Evidence workspace: `/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/`.
++
++- `qwen3-gate-sdk-capture-v1/results/capture.json`: passive capture, SDK/library hashes and raw task evidence.
++- `qwen3-gate-sdk-primitive-v1/results/primitive.json`: seven changed-input cases for both layouts, all integer outputs checked, native replay exercised. Paired primitive medians were 1.5084 ms ordinary / 1.2212 ms SDK.
++- `qwen3-sdk-ffn-cpu-v1/results/cpu.json`: exact payload/header/scale checks, including invalid scales, infinite weights and zeros. CPU packing costs are measured separately from NPU gains.
++- `qwen3-sdk-pooled-model-v1/results/`: raw-pooled control and SDK candidate. Candidate first-token median 139.41 ms; full 32-vector regression exactly matches the prior local recipe.
++- `qwen3-sdk-production-v1/results/qwen3.json`: actual port, 140.99 ms first-token median / 40.79 decode tok/s; all 32 full-vocabulary vectors match the control.
++- `qwen3-sdk-api-v1/results/qwen3-api.json`: separate real HTTP worker qualification. Use its completed report for serving numbers; backend timings do not establish API performance.
++
++These are local numerical regression and published-reference speed comparisons. Independent RKLLM quality equivalence, model-maximum context and VLM image processing remain outside this qualification. Failed and losing token-block, affinity and CPU-unroll experiments remain in the same workspace.
+diff --git a/extra/rockchip/recurrent_direct_decode.md b/extra/rockchip/recurrent_direct_decode.md
+new file mode 100644
+index 000000000..bdebc2fd8
+--- /dev/null
++++ b/extra/rockchip/recurrent_direct_decode.md
+@@ -0,0 +1,9 @@
++# Direct-row GDN decode
++
++The opt-in `ONPU_GDN_DIRECT_DECODE` path avoids transposing the full recurrent state into temporary column-major storage for one decode row. It transposes 4×4 state tiles with SIMD shuffles, accumulates keys in their original order, then updates the same state rows. This keeps the existing FP32 reduction and rounding order.
++
++The fast path requires `rows=capacity=1`, `start>0`, scalar alpha, no history, and key/value dimensions divisible by four. It also requires the complete state and output ranges to be disjoint from one another and from q, k, v, beta, and alpha. Any failed condition uses the snapshot-based general path. The option is captured in the compiled-kernel cache key.
++
++The Qwen3.5-4B recipe enables the path only for the pinned checkpoint at context 512. The current backend preserves all 32×248,320 logit values and improves paired median decode from 6.235 to 6.424 tok/s across twelve alternating requests. The actual API passes 18 serving checks over ten measured requests, with median 78.45 prefill-proxy and 6.432 decode tok/s; 10/10 prefill and 9/10 decode requests exceed the published targets. Original sessions are restored with two fresh replies. Independent quality and model-maximum context remain unqualified; the CPU microbenchmark is not a full-model performance result. The pre-final-guard private CPU screen measured 0.387674 ms versus 0.154605 ms. Those timings do not establish a serving win.
++
++Verification currently includes 35 CPU tests and three actual captured-rewrite fixtures. The implementation and tests are [rockchip_recurrent.c](../../tinygrad/llm/kernels/rockchip_recurrent.c), [rockchip_recurrent.py](../../tinygrad/llm/kernels/rockchip_recurrent.py), and [test_cpu_gdn_scan.py](../../test/models/test_cpu_gdn_scan.py). The model recipe is in [rockchip_options.py](../../../oNPU/onpu/rockchip_options.py). Staged Qwen3.5-4B inputs and source pins are in [the trial manifest](../../../vlm-bench/baseline-20261021/main-task-20261023/staged/qwen4b-direct-decode-20261101-v2/manifest.json), with the 128- and 448-token request artifacts [here](../../../vlm-bench/baseline-20261021/main-task-20261023/staged/qwen4b-direct-decode-20261101-v2/qwen35-4b-128.json) and [here](../../../vlm-bench/baseline-20261021/main-task-20261023/staged/qwen4b-direct-decode-20261101-v2/qwen35-4b-448.json).
+diff --git a/extra/rockchip/recurrent_preparation.md b/extra/rockchip/recurrent_preparation.md
+new file mode 100644
+index 000000000..75a5f4c46
+--- /dev/null
++++ b/extra/rockchip/recurrent_preparation.md
+@@ -0,0 +1,79 @@
++# CPU preparation for hybrid GatedDeltaNet models
++
++The October 30 Qwen3.5 0.8B/2B port improves raw-token prefill at context 512. It combines four compatible recurrent projections, shares CPU workers through the request, and parallelizes four costly CPU preparation shapes. It preserves existing INT8 boundaries and FP32 operation order. This is a backend performance result, not independent RKLLM quality certification or model-maximum-context qualification.
++
++`fused_recurrent_projections=True` combines QKV, output gate, beta and alpha for ordinary GDN blocks. They consume the same FP16 input. Their independent output-channel scales, FP16 projection rounding and subsequent sigmoid/decay operations remain intact. KDA's extra projection stages keep their original path. The combined 8,224-column matrices at K=1,024/2,048 passed eight independent INT32 oracle cases, followed by full-model regression.
++
++The native scan processes 64 independent value lanes when available. Each lane retains the original serial key reduction and update grouping. Smaller widths retain the prior 16-lane or partial-vector implementation. Reset, valid-row bounds, canonical state layout and prefix-history writes remain unchanged. CPU coverage includes scalar/per-key decay, odd key dimensions, history and padding.
++
++`ONPU_GDN_DECODE_SPIN=1` keeps the existing workers active between recurrent calls during a token operation. The enclosing pool scope parks them afterward. `ONPU_SHARED_HOST_POOL=1` also admits the bounded context-512 hybrid graph once all threaded helpers use the same pool; KDA, experts and unrelated graph families remain excluded. These flags change request dispatch, not governors, IRQ settings or clock limits.
++
++`ONPU_GDN_PREP_POOL=1` splits independent outer loops in six reviewed source variants representing four CPU preparation shapes. Their output regions are disjoint across workers and reduction scratch is private. Admission checks the full original source hash, CPU target and separate output/input slots. Unrecognized source falls back. The rewritten SOURCE and BINARY are both retained in the captured program; production does not monkeypatch the compiler. The generic CPU renderer's empty default selector is valid alongside explicit CLANG; an integration test exercises an ordinary CPU JIT with that metadata.
++
++The source gate is intentionally conservative. A compiler/layout change requires reviewing the new outer-loop dependencies and repeating qualification. It must not silently parallelize an unrelated kernel with a similar name. Serving checks the actual preparation records after warmup, so an unavailable fast path fails its selected recipe rather than reporting an unexercised feature.
++
++Narrow SwiGLU FFNs need a separate rounding contract. The older single-K fused kernel divides gate directly by the sigmoid denominator; the wide pipeline materializes a rounded reciprocal first. `legacy_division` retains the former when replacing an enabled narrow fused FFN. Both packers initialize the same headers, padding and INT8 payloads. CPU tests compare all payload/scale bits against the original packer across row counts and row batches. A prototype using the other contract preserved generated IDs but changed full logits and was rejected.
++
++Actual port cohorts use 128 raw input IDs, 64 actual output tokens, three full warmups and three unprofiled measurements. All 32 full-vocabulary teacher vectors and generated sequences match the same-day controls bit for bit. Each model reports six rewritten preparation sources and positive native/NPU work. All original serving sessions were restored with fresh replies; the original GPU remained resident. Decode still trails the published reference.
++
++[Measurements, rejected prototypes and restoration receipts](../../../oNPU/docs/benchmark-qwen-remaining-20261030.json) distinguish the actual port from staged experiments. The failed first microbenchmark is excluded because it called the wrong ELF entry; its replacement verifies entry offset, actual output writes and the production CPU operator before timing.
++
++## October 31: decode preparation and host waiting
++
++The later port adds separate approvals for one-row decode convolution, SiLU and
++normalization. `ONPU_GDN_DECODE_PREP_POOL=1` applies these approvals only to the
++captured decode graph. The approved outer bounds are 2,16,32,512 and1024; two
++outer iterations use two workers. Every per-head reduction keeps its serial
++order. Multi-output/state-update programs and programs that read output slot0
++remain excluded. Prefill and decode records are separate, including when an
++identical source is independently approved for both phases.
++
++The scalar decoder enters the model's shared scope, so preparation callbacks
++reuse active workers through a bounded native batch. An ExitStack unwinds the
++pool and shared flag if the IRQ helper fails to enter. Regression tests check
++that a subsequent request can reacquire the pool.
++
++`ONPU_HOST_POOL_WFE=1` uses ARM event waits between jobs. Submission, completion,
++parking and shutdown notify waiting workers; the producer repeats notifications
++until completion/shutdown acknowledgements, and all workers reach the condition
++wait outside requests. This retains the stock adaptive governors. A paired2B
++cohort retained13.68 vs13.67decode tok/s while request-end temperatures fell from
++about83C to68C. Futex sleeping reduced the rate to10.17tok/s as worker frequencies
++fell; it was rejected. No fan, governor, IRQ or clock-limit settings changed.
++
++The4B preparation layouts passed independent CPU bit/ABI checks before admission.
++The final staged decode treatment reports2B14.08 and4B6.34decode tok/s, with all32
++full-vocabulary vectors equal to controls. Actual-port numerical and API checks
++are recorded separately; staging timings must not be relabeled as current API
++results. The current recipes are limited to their pinned checkpoints/context512.
++
++`trim_cpu_preparation_cache()` releases unused CPU allocation-cache entries after
++configuration returns. The4B worker also trims after each warmup shape, retaining
++live model, captured and NPU buffers. This reclaimed roughly1.1GB of preparation
++scratch and allowed testing alongside the original40k-context GPU model.
++
++[October31 evidence and qualification status](../../../oNPU/docs/benchmark-qwen-remaining-20261031.json)
++retains rejected runs and distinguishes backend and HTTP measurements.
++
++The final actual-port API cohorts report2B242.44/14.16 and4B82.52/6.32
++prefill/decode tok/s, with all ten requests above both published references for
++each model. Both pass18serving checks and exact local full-logit regression.
++These are context512 text results, with independent RKLLM quality still pending.
++
++The current-source margin refresh also enables the five approved decode
++preparation programs and event waits for Qwen3.5 0.8B: backend decode increased
++from27.52 to29.54tok/s, and the actual API reports29.47tok/s. Full logits match.
++For Qwen3-VL text decoding, the scalar loop alone increased API decode to15.80
++tok/s. Event waits lost VL prefill in the controlled screen and remain disabled
++for that profile. Waiting policy must therefore be qualified per workload.
++[Refresh trials and source scope](../../../oNPU/docs/benchmark-qwen-margin-refresh-20261031.json)
++retain the slower combination and all controls.
++
++
++## Four-worker head partition, November 3, 2026
++
++Two exact source hashes for the 128-row, 32-value-head convolution/SiLU/normalization layout previously ran serially. Their outer repeat has extent two; partitioning the next 16-head axis gives four independent worker ranges. Each head owns 16,384 output floats per repeat. The two repeats cover all 524,288 floats; all other buffers are read-only. The source hash guard keeps every other generated layout on its existing path.
++
++The transformation preserves the complete arithmetic of every output. Both actual-source fixtures cover changed inputs, signed zero, subnormals, wide values, nonfinite values, active workers and parked fallback. Production compiled ELF bytes match the prototype at the same dispatcher address. The CPU component improves about 8.1 to 2.05 ms. Four full-model ABBA prototype processes preserve all 32 full-vocabulary vectors each and all generated sequences, with 20.42% and 19.93% lower backend TTFT. Decode is unchanged within measurement variation.
++
++The production API result is 101.34 prefill-proxy and 6.48 decode tok/s over 20 requests across two workers, with 36 serving checks. Context is 512 with 128 uncached inputs and 64 actual outputs. This does not qualify independent original/RKLLM output quality or model-maximum context. See `/home/orangepi/oNPU/docs/benchmark-qwen-inner-heads-20261103.json` for all raw cohorts, source epochs, gates and restoration.
+diff --git a/extra/rockchip/shortconv_static_prefill.md b/extra/rockchip/shortconv_static_prefill.md
+new file mode 100644
+index 000000000..02cc82618
+--- /dev/null
++++ b/extra/rockchip/shortconv_static_prefill.md
+@@ -0,0 +1,40 @@
++# Optional static first chunks for short convolution
++
++`ONPU_SHORTCONV_STATIC_PREFILL=1` extends the existing
++`ONPU_STATIC_PREFILL=1` CPU-token route to models containing only ordinary
++attention and short-convolution blocks. Both flags default to zero. Serial
++recurrent scans, MLA and other block types retain the dynamic route.
++
++The route still requires greedy generation, position zero and a complete first
++chunk. Partial chunks, cached continuations, sampling and scalar decode keep
++the existing route. The model retains `has_recurrent_block` and its conservative
++prefix reuse, failure and completed-state publication rules.
++
++For a literal zero position, short convolution constructs zero history directly.
++The dynamic path previously created a bound position variable even for this
++constant case. The new route retains the convolution store and its dependency
++on the output; it does not discard or reset the continuation state afterward.
++
++CPU tests compare complete output and history bytes for FP32/FP16, kernel sizes
++three/four, changed initial chunks and single-token continuations. A real small
++short-convolution Transformer exercises full, partial, cached and early-closed
++generation against the original dynamic path.
++
++The November 2 private LFM2.5-VL 450M screen uses exact API input IDs, context
++512, 128 uncached inputs, 64 outputs and 200 ms between requests. Its balanced
++screen improves median TTFT from 134.39 to 125.83 ms, with three of four blocks
++positive and unchanged generated IDs. This is a backend screen, not an API
++speed claim or RKLLM parity. Both the prototype and actual port preserve the
++saved 32 full-vocabulary vectors and all 1,024 natural-target vector hashes.
++The exact LFM/context-512 app profile now enables this route after the balanced API comparison (9.51% lower median TTFT) and two fresh default workers. See `~/oNPU/docs/benchmark-lfm450-static-default-20261102.json`; broader quality and model maximum remain open.
++
++Raw cohorts under `~/vlm-bench/baseline-20261021/main-task-20261023/`:
++
++- `lfm450-static-screen-20261102-v1`
++- `lfm450-static-quality-20261102-v1`
++- `lfm450-static-port-quality-20261102-v1`
++
++The separate balanced idle diagnostic finds 82.26 ms without idle versus
++130.29 ms after 200 ms idle. That warm-backend result cannot replace the declared
++API workload. Independent RKLLM quality, model maximum and image processing
++remain unqualified. No board governor, voltage, IRQ or idle setting is changed.
+diff --git a/extra/rockchip/spark_half_sdk_prefill.md b/extra/rockchip/spark_half_sdk_prefill.md
+new file mode 100644
+index 000000000..51cebe229
+--- /dev/null
++++ b/extra/rockchip/spark_half_sdk_prefill.md
+@@ -0,0 +1,49 @@
++# Spark half-row SDK prefill
++
++The explicit SDK path supports `(M,N,K)=(64,12288,2048)` and `(64,1024,2048)`.
++The first shape uses three 4096-column cores. The second uses 352, 352 and
++320 columns. Each core executes one task, retaining the SDK's 108 ordered
++register writes. The input is A16, the output is C4, the feature surface
++register `0x107c` is 256, and output surface pitch `0x4024` is 1024.
++
++These are observed M64 commands, rather than truncated M128 commands. Four
++single-core SDK captures (including width 1024) pass their integer oracles.
++The three widths selected by the new full shapes match every ordered capture
++word in CPU tests. Existing M64/N1024-per-core generation, used by the older
++full N3072 shape, retains its separate recipe.
++
++Both the experimental literal commands and the production generator pass
++28 full INT32 comparisons, guarded output checks and 29 alternating FP16
++health calls. The production device-call medians, ordinary versus SDK, are
++1.659/1.175 ms for N12288 and 0.582/0.465 ms for N1024. These omit packing and
++do not measure complete inference. Tensor graph/native FFN replay, streaming
++overlap, quality and API qualification are still required.
++
++The intended next experiment overlaps independent row halves:
++
++1. Produce gate/up for rows 0–63, then start gate/up for rows 64–127.
++2. Pack the first half on the CPU while the NPU produces the second half.
++3. Start the first half's down projections while packing the second half.
++4. Complete the second half's down projections and preserve the original
++   per-K-group dequantization and FP32 addition order.
++
++CPU prerequisites already pass at active row counts 1, 17, 64, 65, 127 and
++128: independently quantized A16 halves match the full input, SDK C4 raw
++halves produce byte-identical packed activations, and reassembled scale bits
++match the original 128-row operation. An entirely inactive half is skipped
++and receives zero codes with minimum scales.
++
++Use separate GEM allocations for concurrently accessed halves. A blocking
++submission completing one half does not authorize CPU access to an allocation
++that the NPU is still writing. Retain explicit cache synchronization, buffer
++lifetimes, worker ownership and blocking completion. First prove a complete
++mixed pipeline with changed inputs and an independent integer oracle, then
++measure paired unprofiled complete requests. Do not infer a full-model gain
++from the matrix-call timings or the CPU layout proof.
++
++Evidence is under
++`/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/`:
++`spark-half-sdk-capture-20261102-v1`,
++`spark-half-sdk-primitive-20261102-v1`,
++`spark-half-sdk-production-20261102-v1`, and
++`staged/spark-half-ffn-layout-20261102-v1`.
+diff --git a/extra/rockchip/spark_head_gate.md b/extra/rockchip/spark_head_gate.md
+new file mode 100644
+index 000000000..555507e78
+--- /dev/null
++++ b/extra/rockchip/spark_head_gate.md
+@@ -0,0 +1,13 @@
++# CPU head-gate denominator materialization
++
++`--cpu-head-gate` opts into the `configure(..., cpu_head_gate=True)` hook for models with head-gated attention. The default remains off. It computes the small sigmoid denominator before broadcasting division across each head's channels.
++
++Both operands must be CPU FP32 values backed by a buffer or explicit kernel output. Unevaluated CPU expressions retain the original graph. A CPU matmul regression exposed a one-ULP difference when a new boundary changed reduction fusion; the guard and two lazy-expression regression tests preserve that original path. Half inputs also retain the original computation.
++
++A synthetic CPU fixture already hoisted the denominator outside its inner loop and was slower with materialization (0.447 to 0.504 ms). That fixture did not represent Spark's generated flattened kernel. The actual captured source recomputes the denominator for every four-channel group. A linked test using that source improves 1.005 to 0.262 ms, with finite bits and nonfinite classes checked on changed inputs. Both results are retained.
++
++Separate native profiles distinguish kernels by source hash. Head-gating prefill costs are 43.69 ms before and 7.84 ms after; CPU ELF objects and disassembly are retained. Other stage timings also vary between these diagnostic processes and should not be attributed to this change. The actual decoder retains identical head-gate source and operation labels.
++
++Spark-X2.5 1.7B's actual backend control/candidate medians are 274.95 / 297.64 prefill tok/s and 15.76 / 15.48 decode tok/s. All 32 full-vocabulary vectors and 24 fixed-count sequences match across the prototype and actual cohorts. The fresh decode candidate median trails the published 15.61 reference. Prefill also trails 331.41; no complete speed win, independent quality equivalence, stock API or maximum-context qualification is claimed.
++
++The focused CPU suite passes 50 tests, with mypy across 289 source files and whole-tree Ruff passing. Evidence and individual trials: `/home/orangepi/oNPU/docs/benchmark-spark-head-gate-20261031.json`.
+diff --git a/extra/rockchip/spark_pack_alias.md b/extra/rockchip/spark_pack_alias.md
+new file mode 100644
+index 000000000..148df2e90
+--- /dev/null
++++ b/extra/rockchip/spark_pack_alias.md
+@@ -0,0 +1,32 @@
++# Experimental packing copy aliases
++
++`ONPU_REPLAY_EXTRA_PACK_ALIAS=1`, together with `ONPU_FFN_PACKED_UPLOAD=1`,
++allows replay's complete-write classifier to recognize the internal
++`rockchip_int8_erf_gelu_pack` output. The same opt-in also recognizes the
++complete `rockchip_quantize_sdk` output, which does not require the FFN flag. This is a capture-time opt-in; build
++fresh captures when comparing policies. The default remains disabled.
++
++The producer fills all packed activation bytes, scales, inactive rows and
++header padding. CPU tests initialize the output with two opposing poison
++patterns and compare every byte against the independent Tensor activation
++and quantization reference. They cover one-row decode, full and partial
++128-row capacity, and nonfinite weights. The classifier still checks the
++exact output extent and rejects input slots and larger buffer ranges.
++
++An accepted alias from either recognized producer also records its exact
++allocation identity, address and byte count. With the experiment enabled,
++native TO-device cleaning may cover that proven view (at most 1 MiB) inside
++an already clean arena of at most 16 MiB. Cache-line alignment, containment,
++flags and clean-version checks still apply. This cleans only the producer's
++view, including when other NPU outputs share the arena; unrelated buffers
++keep the original allocation limit. CPU tests reject missing or mismatched
++provenance, dirty metadata, oversized views/arenas and misaligned ranges.
++
++This classification does not itself establish that an alias is safe. The
++existing future-reader, lifetime, overlap and cache-ownership checks still
++apply. Before promotion, compare native replay with the flag off/on using
++identical physical weights and complete FP32 input/output work. Record the
++actual copy aliases and cache-maintenance guard decisions; verify changed
++inputs, invalid-input rejection and recovery, full model logits and API
++behavior. No performance gain or hardware qualification is claimed by the
++CPU complete-write tests.
+diff --git a/extra/rockchip/spark_sdk_prefill.md b/extra/rockchip/spark_sdk_prefill.md
+new file mode 100644
+index 000000000..1cccd71ef
+--- /dev/null
++++ b/extra/rockchip/spark_sdk_prefill.md
+@@ -0,0 +1,13 @@
++# SDK-derived K2048 prefill and erf-GELU packing
++
++The optional SDK prefill path accepts full `(M,N,K)` shapes `(128,12288,2048)`, `(128,3072,2048)` and `(128,1024,2048)`. Captured per-core widths are 4096, 1024, 352 and 320. The ordinary path remains selected unless `ONPU_INT8_SDK_PREFILL=1`.
++
++The SDK uses two 64-row tasks per core, processing rows 64–127 before rows 0–63. Each task has four data and eight weight CBUF banks, compared with eight data and four weight banks for the ordinary 128-row task. Input/output addresses advance by `64*16` bytes inside the A16/C4 surface; the full 128-row surface pitch remains unchanged. Command generation retains all 108 ordered register writes per task, including duplicate reset/configuration writes, and builds fresh PC links and buffer addresses.
++
++For the captured erf-GELU gate/up geometry `(128,13312,2048)`, the raw FFN uses the 12288- and 1024-column SDK tiles. CPU packing retains the existing per-K-group quantization and arithmetic. `ONPU_SWIGLU_PREFILL_ROWS=4` also batches erf-GELU packing when every source tile has SDK C4 layout. Ordinary-layout erf-GELU retains one-row packing: its previous row-batching screen did not show a useful gain. Channel scratch is not enabled by this qualification.
++
++CPU golden tests compare every ordered word in eight captured task bodies (864 words), verify three-core chain boundaries and reject unsupported shapes. Packet/scale tests cover active-row tails and ensure ordinary layout does not accidentally select the new batching path. The explicit hardware experiment passes 56 complete INT32 matrix checks and 64 mixed INT8/FP16 checks.
++
++Spark-X2.5 1.7B's current backend candidate records about 285.80 prefill / 15.85 decode tok/s, versus the published 331.41 / 15.61. It does not establish prefill parity or consistent decode wins. All 32 full-vocabulary local regression vectors match; independent quality, model-maximum context and stock API qualification remain open. The app profile is unchanged.
++
++Evidence is recorded in `/home/orangepi/oNPU/docs/benchmark-spark-sdk-prefill-20261031.json`. The evidence retains the earlier invalid exporter reports separately; their saved arrays/timings were audited without rewriting their failed completion fields. Current production runs use the corrected exporter and no prototype patches.
+diff --git a/extra/rockchip/spark_shared_pool.md b/extra/rockchip/spark_shared_pool.md
+new file mode 100644
+index 000000000..5e0405c01
+--- /dev/null
++++ b/extra/rockchip/spark_shared_pool.md
+@@ -0,0 +1,29 @@
++# Shared CPU dispatch for Spark
++
++The checked head-gated erf-GELU graph can use the existing shared host pool
++without prepared QKV fusion. It requires context 512, both projection phases
++on, one CPU attention/erf activation/raw FFN/decode FFN/head gate per ordinary
++TransformerBlock, and no static CPU projections. Existing outer guards still
++reject recurrent, expert and MLA graphs and require the normalization and
++prefill-pool coverage.
++
++Every threaded helper in the saved Spark prefill source inventory is generated
++by a shared-program factory: activation quantization, dequantization or RMS
++normalization. The pool rewrite retains the original work partitions and
++arithmetic. Existing attention and raw FFN helpers already use the same pool.
++The caller runs on CPU4, workers on CPUs5–7, and workers park outside the
++inference scope. Sampled/cached and API paths still need separate qualification.
++
++Four raw-token backend processes, control/shared/shared/control, use identical
++128-input/64-output/context-512 settings and stock adaptive governors. Their
++prefill medians are 306.26/399.41/403.79/311.71 tok/s. Decode medians are
++15.86/15.81/15.84/15.80 tok/s. Each process matches all 32 full-vocabulary
++regression vectors exactly. These measurements qualify the dispatch change at
++backend scope; independent original/RKLLM quality and maximum context remain
++open. API qualification is tracked separately in oNPU.
++
++The packing-alias experiment remains disabled for this model comparison. Its
++separate native-FFN tests do not establish an additional stable model gain.
++
++Raw evidence:
++`/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/spark-shared-model-20261102-v1/`.
+diff --git a/extra/rockchip/text_calibration.md b/extra/rockchip/text_calibration.md
+new file mode 100644
+index 000000000..9cef81cd0
+--- /dev/null
++++ b/extra/rockchip/text_calibration.md
+@@ -0,0 +1,25 @@
++# Text input-channel calibration
++
++`calibrate_text_int8.py` keeps FP16 OpenCL calibration as its default. Its optional `--device CPU` route observes the current INT8 CPU/NPU path without loading another full GPU model. That route currently accepts dense Transformer blocks, uses deferred file-backed CPU weights and bounded CPU preparation scratch, and keeps projections unfused while collecting their inputs.
++
++For unquantized checkpoint inputs without another GPU model, use `--device CPU --cpu-reference`. This dense-Transformer mode reads only selected embedding rows and evaluates projections with chunked FP32 BLAS over checkpoint weights. It rounds each projection to its input/weight result dtype before bias. Weight tiles are bounded; activations and outputs remain model-sized. CPU scratch caching and both temporary hooks are restored on every exit. No accelerator is configured, and the report records the opened devices and arithmetic used.
++
++```sh
++DEV=CPU OPENBLAS_NUM_THREADS=4 python extra/rockchip/calibrate_text_int8.py --device CPU --cpu-reference \
++  --checkpoint /path/to/model.gguf --dataset /path/to/calibration-prompts.json \
++  --output /path/to/reference-input-scales.json --alpha .5 --no-skip-down
++```
++
++Use a separate calibration prompt set. Keep held-out quality data out of calibration and parameter selection. For example:
++
++```sh
++DEV=CPU python extra/rockchip/calibrate_text_int8.py --device CPU \
++  --checkpoint /path/to/model.gguf --dataset /path/to/calibration-prompts.json \
++  --output /path/to/input-scales.json --alpha .5 --skip-down
++```
++
++The JSON dataset is a list of objects with an `input` string. At most 128 tokens per prompt are observed. Channel maxima are collected from actual eager projection inputs; weight maxima are reduced in bounded CPU chunks. Q/K/V and gate/up share scale tensors. Leaving FFN down unscaled retains the prepared QKV and packed SwiGLU paths. The backend evaluates `X/s` and `W*s` with its existing NPU matmuls, but quantization changes, so a fresh independent quality and complete-request performance check is required.
++
++CPU/NPU statistics come from an already quantized execution. The CPU reference mode skips that quantization. All activation statistics widen to FP32 before scale exponentiation, including FP16 GPU inputs. Reports from earlier source epochs retain their original statistics. Scales are calibration evidence, not proof of preserved model quality. The output binds the checkpoint, prompt dataset, source and harness hashes. Failed observations restore the temporary hooks; startup restores the CPU allocator policy on success or failure.
++
++CPU checks cover wrapper discovery without opening the NPU, shared scale identity, bounded weight reductions, finite inputs, observer restoration, and mocked CLI startup/cleanup. The full Phi3 run observed 193 projections in 97 groups from eight separate 128-token prompts. Its fixed-alpha 0.5 scales passed the unchanged 1,024-target limited original-checkpoint screen and were verified through the oNPU API at context 512. This does not qualify other checkpoints, model maximum context, or general task accuracy.
+-- 
+2.34.1
+

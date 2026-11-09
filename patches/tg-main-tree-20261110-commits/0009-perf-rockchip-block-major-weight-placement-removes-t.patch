@@ -1,0 +1,64 @@
+From d0fc42b2261b395043182f769e7adb55486f548a Mon Sep 17 00:00:00 2001
+From: allbilly <53866088+allbilly@users.noreply.github.com>
+Date: Tue, 10 Nov 2026 05:05:22 +0800
+Subject: [PATCH 9/9] perf(rockchip): block-major weight placement removes the
+ IOMMU domain switches
+
+The rknpu driver detaches and re-attaches the IOMMU domain on every blocking
+submit whose iommu_domain_id differs from the previous submit's
+(rknpu_iommu_domain_get_and_switch -> iommu_detach_device + iommu_attach_device,
+smmu TLB work, plus a pr_info line); in blocking mode the previous job's domain
+refcount is already 0, so the switch is paid synchronously inside the next
+submit. Weight tensors are placed sequentially by int8_weight_device() into the
+three NPU weight domains (ONPU_NPU_DOMAINS=3, 3 GB budgets), and the shipped
+two-pass prepare made all fused joint projections (qkv, gate+up) advance the
+domain cursor in one pass and all standalone projections (attn_output,
+ffn_down) in a second pass. Result: a layer's four submits landed in alternating
+domains - the recorded execution order is [0,1,0,0,1,1] per layer = 111 domain
+switches/token, and dmesg's ring buffer is full of "switch iommu domain" lines.
+
+ONPU_BLOCK_DOMAIN_ORDER (default off) prepares each block's standalone linears
+immediately after its joint groups, so the domain cursor walks block-major and a
+whole layer stays in one domain. Packed weight bytes are identical - only which
+domain a tensor lives in changes (bit-exact by construction).
+
+Measured on hardware (A/B): 111 -> 4 domain switches/token, NPU phase 192.37 ->
+189.94 ms, submit count 113 -> 114 (two layers straddle a 3 GB boundary and their
+down-pair merge falls back, as predicted), all 64 ids bit-exact. This is the
+lever that turned parity into a win: soak-v18 (55 C cold start, n=3 pairs, 5
+trials, every arm at 55 C, independent gate checker PASS) read oNPU 5.1180-5.1214
+tok/s vs RKLLM 5.0560-5.0630, paired median ratio 1.0115 (+1.15%), every pair
+ahead, sd 0.0010; soak-v17 read +1.72%.
+---
+ tinygrad/llm/kernels/rockchip.py | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/tinygrad/llm/kernels/rockchip.py b/tinygrad/llm/kernels/rockchip.py
+index 3bc6df5b8..7a5e8a7f8 100644
+--- a/tinygrad/llm/kernels/rockchip.py
++++ b/tinygrad/llm/kernels/rockchip.py
+@@ -698,6 +698,21 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
+         group = RockchipProjections(members,tile_columns,share_packed=share_projection_weights)
+         setattr(block,name,group)
+         groups.append(group)
++      # ONPU_BLOCK_DOMAIN_ORDER (default OFF, bit-exact): the historical placement
++      # prepares every fused joint projection (qkv, gate+up) in this block loop and
++      # only later prepares the standalone projections (attn_output, ffn_down) in a
++      # second `layers` pass. The two passes advance the sequential iommu-domain
++      # cursor separately, so a layer's four NPU submits end up in different weight
++      # domains, and the blocking submit path then pays an iommu detach/attach
++      # (rknpu_iommu_switch_domain) on nearly every submit. Preparing each block's
++      # standalone projections right after its joints makes the cursor walk
++      # block-major, so a layer stays in one domain and switches collapse to the
++      # few domain boundaries per token. See scripts/probe_submit_domain.py.
++      if share_projection_weights and getenv('ONPU_BLOCK_DOMAIN_ORDER',0):
++        for member in getattr(block,'__dict__',{}).values():
++          if (isinstance(member,RockchipLinear) and member.shared_projection is None
++              and (member.prefill!='off' or member.decode!='off')):
++            member.prepare()
+   if share_projection_weights:
+     for layer in layers:
+       if layer.shared_projection is None and (layer.prefill!='off' or layer.decode!='off'):layer.prepare()
+-- 
+2.34.1
+
