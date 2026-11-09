@@ -85,6 +85,7 @@ tinygrad/llm/kernels/rockchip.py             +ONPU_HOST_PHASE_FAST phase-wrapper
 test/runtime/test_jit_input_cache.py         new: cache == full path, flag off no-op, hits
 test/models/test_generate_host_fast.py       new: token-identical generate, helper identity
 scripts/bench_host_fast.py                   new: CPU before/after us/token table
+scripts/bench_generate_loop.py               new: closed-loop CPU A/B of the generate loop
 scripts/bench_external_pieces.py             new: the decomposition in section 1
 scripts/probe_external_breakdown.py          new: hardware probe for the Lead (below)
 patches/jit-trim-host-fast-20261110.patch     patch vs /home/orangepi/tg-exp-stream
@@ -103,17 +104,55 @@ The hardware probe decides whether the remaining ~450 us of the bucket is reacha
 is a hidden lazy realize / host kernel launch, the same fast paths are built to skip exactly
 those calls, and `external_pieces_ms.prep`/`item`/`generate_rest`/`mystery_ms` will show it.
 
-## 5. Validation status (2026-11-10 03:55)
+## 5. Validation status (2026-11-10 ~05:05, after the block-order HW window closed)
+
+Patch rebased onto the current `/home/orangepi/tg-exp-stream` (which now carries the Lead's
+`ONPU_BLOCK_DOMAIN_ORDER` lever, soak-v17/v18 **+1.72%/+1.15% vs RKLLM**): `patch -p1
+--dry-run` from the tg-exp-stream root applies all 9 files cleanly.
+
+Base-file sha256 the patch was generated against (drift => regenerate/ask me):
+```
+7e91838fb3f3593661d771459775ef3e2811ba1038c58f06c9d5c359cac0bec8  tinygrad/engine/jit.py
+5edd1f30ce74538bdd716478c0146bb893dbc2ae0f6dab54dbd78ae3801bc23b  tinygrad/llm/model.py
+3797ed8eb3cffd60b56c0c4a740e913d1ff68f32138c26631e01a0af271d5be1  tinygrad/llm/kernels/rockchip.py
+```
+Patch sha256: `3f9b3bb7fc4aeb4199507ead3a61de101700d061d129ace8fd8b2389ae946e24`.
 
 * `python -m py_compile` on all 8 files: PASS.
 * `python -m ruff check` on all 8 files: **All checks passed**.
-* `pytest` on the two new test files: **NOT YET RUN** - blocked by the Lead's hardware
-  window (the box is memory/I-O fragile during the block-order soak). Commands are queued:
-  `DEV=CPU ROCKCHIP_TEST=0 python -m pytest test/runtime/test_jit_input_cache.py
-  test/models/test_generate_host_fast.py -x -q -n2`
-* `scripts/bench_host_fast.py` (CPU us/token before/after): **NOT YET RUN**, same reason.
-* Patch `jit-trim-host-fast-20261110.patch` dry-runs clean against `/home/orangepi/tg-exp-stream`
-  (`patch -p1 --dry-run` all 8 files OK).
+* New tests: `DEV=CPU ROCKCHIP_TEST=0 python -m pytest test/runtime/test_jit_input_cache.py
+  test/models/test_generate_host_fast.py -x -q -n2` -> **20 passed**.
+* Existing JIT/generate goldens: `test/models/test_cpu_token_inputs.py test/runtime/test_jit.py`
+  -> **66 passed, 8 skipped**; `test/runtime/test_symbolic_jit.py test/runtime/test_jit_cases.py
+  test/runtime/test_jit_footguns.py` -> **49 passed**; rockchip CPU goldens
+  `test_rockchip_attention.py test_rockchip_async_idle.py` -> **4 passed, 1 skipped**.
+* Closed-loop CPU end-to-end A/B on the real `Transformer.generate` loop
+  (`scripts/bench_generate_loop.py`, 200 decode tokens/arm, ABBA x2, `ids_identical: true`):
+  **0.8733 -> 0.7608 ms/decode-token = -112.6 us/token measured end-to-end**.
+* `scripts/bench_host_fast.py` CPU before/after (us/token, same call shapes as decode):
+
+| piece | off (shipped) | on (flag) | saving |
+|---|---:|---:|---:|
+| in_phase 2x197 phase writes + 28-block scan | 9.06 | 0.06 | **9.00** |
+| `_prepare_jit_inputs` (incl. one `v.bind(100)` in both arms) | 80.16 | 25.73 | **54.43** |
+| token readback `int(out.item())` | 32.11 | 0.37 | **31.75** |
+| `v_start_pos.bind(start_pos)` | 22.55 | 9.63 | **12.92** |
+| no-op `Tensor.realize()` | 9.06 | 3.15 | **5.91** |
+| no-op `Tensor.contiguous()` | 7.92 | 0.64 | **7.28** |
+| `v_toks.bind(n_toks)` memoized | 12.94 | 0.09 | **12.85** |
+| **total** | **173.8** | **39.7** | **-134.1 us/token** |
+
+Closed-loop end-to-end CPU A/B on the real `Transformer.generate` loop
+(`scripts/bench_generate_loop.py`, 200 decode tokens/arm, ABBA x2, `ids_identical: true`):
+**0.8733 -> 0.7608 ms/decode-token = -112.6 us/token measured end-to-end** (the piece sum
+over-counts slightly because a few of the replaced calls only happen on some tokens).
+
+So the honest expected effect of `ONPU_DECODE_HOST_FAST=1` is **-0.11 to -0.13 ms/token**
+(198.0 -> ~197.87-197.89 ms, **+0.06-0.07% tok/s**). The hardware probe decides whether part
+of the remaining ~450 us of the bucket is reachable by the same fast paths (it already skips
+every call the probe can attribute to prep/item/realize/contiguous).
+
+Still pending: the hardware probe run and the hardware A/B (`--env ONPU_DECODE_HOST_FAST=1`).
 
 ## 6. Lead commands
 

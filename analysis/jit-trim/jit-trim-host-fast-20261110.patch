@@ -532,7 +532,7 @@
 +  lazy = Tensor([9], device='CPU', dtype=dtypes.int32).reshape(1, 1)
 +  assert _fast_token_int(lazy, cache) == 9 == int(lazy.item())
 +  # a view whose shape does not cover the whole buffer cannot be cast -> fallback
-+  view = Tensor.arange(4, device='CPU').reshape(2, 2).realize()[0:1, 0:1]
++  view = Tensor.arange(4).reshape(2, 2).to('CPU').realize()[0:1, 0:1]
 +  assert _fast_token_int(view, cache) == int(view.item())
 +
 +
@@ -730,6 +730,97 @@
 +                'Real per-token saving is this sum minus any fallback (flag off => exactly 0).'),
 +  }
 +  print(json.dumps(out_json, indent=1))
++  return 0
++
++
++if __name__ == '__main__':
++  raise SystemExit(main())
+--- a/scripts/bench_generate_loop.py
++++ b/scripts/bench_generate_loop.py
+@@ -0,0 +1,88 @@
++#!/usr/bin/env python3
++"""CPU-only end-to-end delta of ONPU_DECODE_HOST_FAST on the real Transformer.generate loop.
++
++Uses a tiny deterministic CPU model (same generate/__call__ code as the real one) and counts
++200 decode tokens per arm, ABBA interleaved. The per-token JIT execution itself is identical
++in both arms (it is a real, tiny CPU JIT); only the host-side per-token Python under test
++changes, so the measured delta isolates the flag's effect.
++
++Usage (check /home/orangepi/oNPU/.hw-lock first):
++  DEV=CPU JIT=1 ROCKCHIP_TEST=0 PYTHONPATH=/home/orangepi/tg-exp-jit \
++  taskset -c 4 /home/orangepi/tinygrad/.venv/bin/python \
++  /home/orangepi/tg-exp-jit/scripts/bench_generate_loop.py
++"""
++from __future__ import annotations
++import itertools
++import json
++import os
++import statistics
++import sys
++import time
++from types import SimpleNamespace
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++from tinygrad import Tensor, TinyJit, dtypes  # noqa: E402
++from tinygrad.helpers import Context  # noqa: E402
++from tinygrad.llm.model import Transformer  # noqa: E402
++
++TOKENS = 200
++ROUNDS = 2
++
++
++class TokenModel:
++  generate = Transformer.generate
++  __call__ = Transformer.__call__
++  get_start_pos = Transformer.get_start_pos
++  has_recurrent_block = False
++
++  def __init__(self):
++    self.max_context, self._cached_tokens, self._greedy_generation = 4096, [], False
++    self.token_embd = SimpleNamespace(weight=Tensor.ones(1, device='CPU').realize())
++    self.blk = [SimpleNamespace(_reusable_prefix_len=lambda prefix, cached: prefix)]
++
++    def forward(tokens, pos, *args):
++      return ((tokens.sum(axis=1, keepdim=True) + Tensor(pos, device='CPU', dtype=dtypes.int32)) % 1009).cast(dtypes.int32).realize()
++
++    self.greedy_prefill_jit, self.greedy_rollout_jit = TinyJit(forward), TinyJit(forward)
++    self.greedy_uncached_jit = TinyJit(lambda ids: forward(ids, 0))
++    self.prefill_jit, self.rollout_jit = TinyJit(forward), TinyJit(forward)
++
++  def prefill_chunk_size(self, requested): return requested
++
++
++def run_arm(flag: int, tokens: int) -> tuple[float, list[int]]:
++  with Context(DEV='CPU', ONPU_CPU_TOKEN_INPUTS=1, ONPU_GENERATE_FAST=flag):
++    model = TokenModel()
++    t0 = time.perf_counter()
++    ids = list(itertools.islice(model.generate(list(range(1, 18)), chunk_size=128), tokens))
++    dt = time.perf_counter() - t0
++  # per decode token (the first yield also pays the prefill; charge it to the prefill and drop it)
++  return dt / (tokens - 1) * 1e3, ids
++
++
++def main() -> int:
++  arms: dict[int, list[float]] = {0: [], 1: []}
++  ids = {0: None, 1: None}
++  for _ in range(ROUNDS):
++    for flag in (0, 1, 1, 0):  # ABBA within a round
++      ms, got = run_arm(flag, TOKENS)
++      arms[flag].append(ms)
++      ids[flag] = got
++  out = {
++      'cpu_only': True,
++      'tokens_per_arm': TOKENS,
++      'rounds': ROUNDS,
++      'ids_identical': ids[0] == ids[1],
++      'first_tokens': {str(k): v[:4] for k, v in ids.items()},
++      'per_decode_token_ms': {'off': round(statistics.median(arms[0]), 4),
++                              'on': round(statistics.median(arms[1]), 4)},
++      'measured_saving_us_per_token': round((statistics.median(arms[0]) - statistics.median(arms[1])) * 1000, 2),
++      'raw_ms': {str(k): [round(x, 4) for x in v] for k, v in arms.items()},
++  }
++  print(json.dumps(out, indent=1))
 +  return 0
 +
 +
