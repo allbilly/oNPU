@@ -136,6 +136,30 @@ Then verify integrity against the hashes in
 `PROVENANCE.txt` was refreshed on 2026-11-09 because its old `rockchip_int8.py`
 hash had gone stale after an edit — re-check it before trusting any result.
 
+**SESSION-2 (2026-11-10) tree state.** The benchmark tree now carries the four new
+levers and a refreshed `PROVENANCE.txt` (11 files listed, including the three newly
+diverged ones: `rockchip_qkv.py`, `rockchip_gelu_ffn.py`, `model.py`). The benchmark
+tree files are byte-identical to the verified stack tree `/home/orangepi/tg-exp-stream`
+and to the snapshots in the session-2 backup. To restore the *pre*-session-2 state:
+
+```
+BK=/home/orangepi/oNPU/patches/tg-decode-all-20261110-session2
+cd /home/orangepi/tg-decode-all
+for f in tinygrad/llm/kernels/rockchip_int8.py tinygrad/llm/kernels/rockchip.py \
+         tinygrad/llm/kernels/rockchip_replay.py tinygrad/llm/kernels/rockchip_qkv.py \
+         tinygrad/llm/kernels/rockchip_gelu_ffn.py tinygrad/llm/model.py; do cp "$BK/$f" "$f"; done
+cp $BK/PROVENANCE-before.txt PROVENANCE.txt
+```
+
+That backup also contains the session-1 versions of `rockchip_cpu.py`,
+`rockchip_norm_quant.py`, `ops_rockchip.py`, `support_rockchip_int8.py` and
+`extra/rockchip/benchmark_inference.py` (unchanged by session 2), plus the new unit
+tests. The **main git tree `/home/orangepi/tinygrad` has NOT been updated** with the
+session-2 changes — the durable copies are this benchmark tree, the session-2 backup
+and the oNPU commit `c3ef916`. Porting to the main tree is the first follow-up for
+the next session (the four levers are all flag-gated, so the port is mechanical but
+must be re-validated with the CPU goldens).
+
 **Caveat on `main-tree.diff`:** it is generated against the main tree's *working
 copy*, which is dirty (~48 tracked files modified). It applies cleanly to that
 working copy, but against clean `HEAD` two files fail
