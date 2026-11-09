@@ -45,6 +45,80 @@ TOKENS = Path("/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/"
               "staged/chatglm-mapped-weights-v1/chatglm3-6b.tokens")
 RKMODEL = ROOT / "artifacts/chatglm3-6b-rk3588-w8a8-opt0.rkllm"
 
+# ------------------------------------------------------------------ recipes --
+# A recipe pins everything model-specific: checkpoint + sha256, tokenised prompt,
+# RKLLM artifact/runner, the per-model oNPU CLI flags and the recorded env. The
+# protocol numbers (context/tokens/warmups/runs/target) stay on the command line so
+# both engines always get identical measurement settings.
+MINI_ROOT = Path("/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023")
+MINICPM3_CKPT = Path("/home/orangepi/vlm-bench/baseline-20261021/checkpoints/MiniCPM3-4B/MiniCPM3-4B.Q8_0.gguf")
+MINICPM3_TOKENS = MINI_ROOT / "staged/w8a8-missing-domains-v1/minicpm3-4b.tokens"
+MINICPM3_RKMODEL = ROOT / "artifacts/MiniCPM3-4B_RK3588_w8a8.rkllm"
+
+RECIPES: dict[str, dict] = {
+    # The shipped ChatGLM3 stack (soak-v13..v18). Do not change: soak-v18 is the
+    # recorded reference for this recipe.
+    "chatglm3": {
+        "checkpoint": CKPT,
+        "checkpoint_sha256": "ff3a1fdb079623ce66db88c005d7cc4c03aa0640e01cac5418cdaa2e9271973b",
+        "tokens": TOKENS,
+        "rkllm": RKMODEL,
+        "rkllm_runner": "greedy",
+        "tile_columns": "24576",
+        "onpu_args": [
+            "--fuse-projections", "--cpu-attention", "--native-replay", "--fused-qkv", "--cpu-norm",
+            "--split-down", "--cpu-fast-softmax", "--cache-cleaning", "--wake-helper",
+            "--share-projection-weights", "--cpu-pool", "--cpu-prefill-pool",
+            "--fused-ffn", "--defer-weight-realization", "--file-backed-cpu-weights",
+            "--fused-swiglu-ffn", "--cpu-q8-embedding",
+        ],
+        "onpu_env": {
+            "ONPU_WIDE_RAW_SWIGLU": "1", "ONPU_NPU_DOMAINS": "3", "ONPU_NPU_DOMAIN_BYTES": "3221225472",
+            "ONPU_VECTOR_SIGMOID": "1", "ONPU_CPU_DECODE_POOL": "1", "ONPU_HOST_POOL_WFE": "1",
+            "ONPU_EXP2_FAST_PATH": "1", "ONPU_GROUPED_DECODE_DOWN": "1", "ONPU_CPU_RMS_ALL_ROWS": "1",
+            "ONPU_INT8_DECODE_NARROW_CBUF": "1", "ONPU_MERGE_SUBMITS": "2",
+            "ONPU_WIDE_RAW_SWIGLU_DECODE": "1", "ONPU_DECODE_FUSED_QKV_ROPE": "1",
+            "ONPU_REPLAY_FAST_VALID": "1", "ONPU_BLOCK_DOMAIN_ORDER": "1",
+            "ONPU_INT8_REUSE_ACTIVATION": "1",
+        },
+    },
+    # MiniCPM3-4B: the recorded best recipe (clean 2407.2 ms / 5.3807 tok/s cohort
+    # measured on /home/orangepi/tinygrad; the q-split default pooled cohort read
+    # 2300.4 ms / 5.3089). The session-2/3 model-agnostic levers (merge submits,
+    # block-major domain order, fast replay valid) are on by default and are expected
+    # to transfer; override any with --env NAME=0 for a baseline arm.
+    "minicpm3": {
+        "checkpoint": MINICPM3_CKPT,
+        "checkpoint_sha256": "a7741eca9cf158d51c7a55da432b0609382b16fe9134aa7e1308f09784f56215",
+        "tokens": MINICPM3_TOKENS,
+        "rkllm": MINICPM3_RKMODEL,
+        "rkllm_runner": "official",  # recorded MiniCPM3 RKLLM reference: 5.785 tok/s / 1461.6 ms TTFT
+        "tile_columns": "24384",
+        "onpu_args": [
+            "--fuse-projections", "--cpu-attention", "--native-replay", "--fused-qkv", "--cpu-norm",
+            "--split-down", "--cpu-fast-softmax", "--cache-cleaning", "--wake-helper",
+            "--share-projection-weights", "--cpu-pool", "--cpu-prefill-pool",
+            "--fused-ffn", "--defer-weight-realization", "--file-backed-cpu-weights",
+            "--fused-swiglu-ffn", "--fused-swiglu-decode", "--trim-preparation-cache",
+            "--cpu-mla-weights", "--cpu-mla-attention", "--cpu-mla-projections", "--cpu-mla-pack-once",
+            "--cpu-mla-decode-pool",
+        ],
+        "onpu_env": {
+            # recorded MiniCPM3 recipe (run_onpu_minicpm_only.sh)
+            "ONPU_MLA_CAUSAL_WORK": "1", "ONPU_MLA_FUSED_SOFTMAX": "1", "ONPU_CPU_MLA_PROJECTION_POOL": "1",
+            "ONPU_SWIGLU_PREFILL_ROWS": "4", "ONPU_FFN_PACKED_UPLOAD": "1",
+            "ONPU_INT8_NATURAL2304": "1", "ONPU_INT8_SDK_PREFILL": "0",
+            "ONPU_NPU_DOMAINS": "3", "ONPU_NPU_DOMAIN_BYTES": "3221225472",
+            "ONPU_CPU_TOKEN_INPUTS": "1", "ONPU_ZERO_PAD_VIEWS": "1",
+            "ONPU_REPLAY_BORROW_OUTPUTS": "1", "ONPU_REPLAY_BORROW_BATCH": "1",
+            "ONPU_REPLAY_NATIVE_FROM": "1", "ONPU_REPLAY_NATIVE_FROM_LARGE": "1",
+            "ONPU_INT8_DECODE_NARROW_CBUF": "0", "ONPU_SWIGLU_K_SPLIT": "0", "ONPU_SHARED_HOST_POOL": "0",
+            # model-agnostic session-2/3 levers, expected to transfer (override with --env NAME=0)
+            "ONPU_MERGE_SUBMITS": "2", "ONPU_REPLAY_FAST_VALID": "1", "ONPU_BLOCK_DOMAIN_ORDER": "1",
+        },
+    },
+}
+
 
 def temp_c() -> int:
     return int(ZONE.read_text().strip()) // 1000
@@ -107,88 +181,38 @@ def cool_to(target: int, timeout_s: int = 1800) -> bool:
     return False
 
 
-def run_onpu(out: Path, runs: int, tokens: int = 64, tree: Path | None = None,
-             extra_env: dict[str,str] | None = None) -> dict | None:
-    out.mkdir(parents=True, exist_ok=True)
-    cmd = [
+def onpu_command(out: Path, runs: int, tokens: int, tree: Path, recipe: dict) -> list[str]:
+    """The exact oNPU benchmark command for a recipe (also printed by --dry-run)."""
+    return [
         "taskset", "-c", "4-7", "/home/orangepi/tinygrad/.venv/bin/python",
         "-m", "extra.rockchip.benchmark_inference",
-        "--checkpoint", str(CKPT), "--input", str(TOKENS), "--device", "CPU",
+        "--checkpoint", str(recipe["checkpoint"]), "--input", str(recipe["tokens"]), "--device", "CPU",
         "--prefill", "on", "--decode", "on", "--context", "512", "--tokens", str(tokens),
         "--warmups", "2", "--runs", str(runs), "--precision", "int8",
-        "--tile-columns", "24576", "--chunk-size", "128", "--fuse-projections",
-        "--cpu-attention", "--native-replay", "--fused-qkv", "--cpu-norm",
-        "--split-down", "--cpu-fast-softmax", "--cache-cleaning", "--wake-helper",
-        "--share-projection-weights", "--cpu-pool", "--cpu-prefill-pool",
-        "--fused-ffn", "--defer-weight-realization", "--file-backed-cpu-weights",
-        "--fused-swiglu-ffn", "--cpu-q8-embedding",
-        # vectorised Q8 embedding dequant: E_128_32_64_4 2.696 -> 0.005 ms/token,
-        # measured +1.82% bit-exact. Kept explicit so the artifact records it.
+        "--tile-columns", recipe["tile_columns"], "--chunk-size", "128",
+        *recipe["onpu_args"],
         "--report", str(out / "backend.json"),
     ]
+
+
+def onpu_env(tree: Path, recipe: dict, extra_env: dict[str,str] | None = None) -> dict[str,str]:
+    """The exact oNPU benchmark environment for a recipe (also printed by --dry-run)."""
+    return {**os.environ,
+            "ONPU_BENCHMARK_CHECKPOINT_SHA256": recipe["checkpoint_sha256"],
+            "ONPU_EVIDENCE_RUN": "soak", "DEV": "CPU", "HALF": "1", "JIT": "1",
+            "CAPTURING": "1", "PARALLEL": "0", "DEBUG": "0", "PROFILE": "0",
+            "VIZ": "0", "PYTHONPATH": str(tree), "PYTHONDONTWRITEBYTECODE": "1",
+            **recipe["onpu_env"],
+            **(extra_env or {})}
+
+
+def run_onpu(out: Path, runs: int, tokens: int = 64, tree: Path | None = None,
+             extra_env: dict[str,str] | None = None, recipe: dict | None = None) -> dict | None:
+    recipe = recipe or RECIPES["chatglm3"]
+    out.mkdir(parents=True, exist_ok=True)
     tree = tree or TREE
-    env = {**os.environ,
-           "ONPU_WIDE_RAW_SWIGLU": "1", "ONPU_NPU_DOMAINS": "3",
-           "ONPU_NPU_DOMAIN_BYTES": "3221225472",
-           "ONPU_BENCHMARK_CHECKPOINT_SHA256":
-               "ff3a1fdb079623ce66db88c005d7cc4c03aa0640e01cac5418cdaa2e9271973b",
-           "ONPU_EVIDENCE_RUN": "soak", "ONPU_VECTOR_SIGMOID": "1", "DEV": "CPU", "HALF": "1", "JIT": "1",
-           # Fourth win: decode attention onto the parked pool. WFE is mandatory --
-           # spinning idle workers steal bandwidth from the main thread's
-           # bandwidth-bound kernels and cost more than the 2x head split saves.
-           "ONPU_CPU_DECODE_POOL": "1", "ONPU_HOST_POOL_WFE": "1", "ONPU_EXP2_FAST_PATH": "1",
-           # Re-tested with the interrupt instrument: tasks/token 704.6 -> 541.9
-           # (-23.1%) and 4.8936 -> 4.9108 tok/s (+0.35%) in single runs. Earlier
-           # soak-v8 gave +0.16% arm / -0.04% ratio, so n=3 settles it.
-           "ONPU_GROUPED_DECODE_DOWN": "1",
-           # At decode rows=1 the dedicated vectorised RMSNorm kernel was NOT
-           # selected (the gate required rows>=16) and the generic elementwise
-           # decomposition ran instead. Extending the gate to width==4096 at any
-           # row count, together with making the kernel's arithmetic bit-exact
-           # with that decomposition (FMA variance chain + division-form rsqrt),
-           # is worth +0.52% over 3 interleaved rounds, all 6 arms bit-exact.
-           "ONPU_CPU_RMS_ALL_ROWS": "1",
-           # The 2816 gate+up tail splits into 960/960/896 and n>=1024 is FALSE
-           # for those parts, so they fell through to the narrow CBUF recipe
-           # (banks=0x1b) while every fast kernel's >=1024-wide parts got the
-           # wide 0xb1 that RKLLM's captures show. Extending 0xb1 to
-           # NARROW_DECODE_WIDTHS (contains 896, 960): 2816 tail 12.55 -> 10.86 ms,
-           # 25.71 -> 29.65 GB/s, NPU phase 195.24 -> 194.02. A/B +0.70% median,
-           # 3/4 rounds positive, 8/8 arms bit-exact.
-           "ONPU_INT8_DECODE_NARROW_CBUF": "1",
-           # Tested soak-v10: host 7.407 -> 7.216 but the ratio moved -0.16pp
-           # (0.9754 -> 0.9738). Real host reduction, no wall pass-through.
-           # Left OFF so the soaked reference stays the best config.
-           # reuse_activation: gate+up packs as two output tiles sharing one
-           # activation; the plain path quantizes it once per tile. Wrapper:
-           # rockchip_quantize -0.178 ms/token. Bit-exact in every A/B arm, but
-           # individually below soak resolution, so it is stacked with rms_all.
-           # SESSION-2 (2026-11-10) WINS, all bit-exact and soak-verified. Each is
-           # the flip of a default-off flag, so the code stays able to run the old
-           # configuration for A/B:
-           #   merge 57 adjacent NPU submits into one ioctl (171 -> 113 submits/token,
-           #   ~2 ms/token; probe_merged_submit.py + soak-v15/16),
-           #   fused FFN/down host chain (11 launches -> 1 pool-parallel pack,
-           #   ~0.9-1.0 ms; soak-v14 -0.94% -> soak-v15 parity),
-           #   prepared INT8 QKV dequant+partial-rotary+KV-cache kernel (~0.5 ms net
-           #   after the per-token QKV-bias materialisation was realised once),
-           #   epoch-gated replay guard (valid 0.425 -> 0.018 ms/token).
-           "ONPU_MERGE_SUBMITS": "2",
-           "ONPU_WIDE_RAW_SWIGLU_DECODE": "1",
-           "ONPU_DECODE_FUSED_QKV_ROPE": "1",
-           "ONPU_REPLAY_FAST_VALID": "1",
-           # SESSION-3 (2026-11-10) WIN: weight placement is block-major so each
-           # layer's four NPU submits stay in ONE iommu domain. The shipped
-           # two-pass prepare put qkv/attn_out/gate+up/ffn_down in alternating
-           # domains, and every blocking submit whose domain differs pays an
-           # iommu detach/attach. Measured: 111 -> 4 domain switches/token and
-           # NPU phase 192.4 -> 189.9 ms with all 64 ids bit-exact (block-order
-           # probe A/B). Only changes which domain a weight lives in.
-           "ONPU_BLOCK_DOMAIN_ORDER": "1",
-           "ONPU_INT8_REUSE_ACTIVATION": "1",
-           "CAPTURING": "1", "PARALLEL": "0", "DEBUG": "0", "PROFILE": "0",
-           "VIZ": "0", "PYTHONPATH": str(tree), "PYTHONDONTWRITEBYTECODE": "1",
-           **(extra_env or {})}
+    cmd = onpu_command(out, runs, tokens, tree, recipe)
+    env = onpu_env(tree, recipe, extra_env)
     with (out / "backend.log").open("w") as log:
         rc = subprocess.run(cmd, cwd=tree, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
     if rc != 0:
@@ -199,21 +223,52 @@ def run_onpu(out: Path, runs: int, tokens: int = 64, tree: Path | None = None,
     return {"trial_tps": [x["decode_tps"] for x in trials], "raw": d}
 
 
-def run_rkllm(out: Path, runs: int, tokens: int = 64) -> dict | None:
+def rkllm_command(out: Path, runs: int, tokens: int, recipe: dict) -> list[str]:
+    """The exact RKLLM command for a recipe (also printed by --dry-run)."""
+    return ["/home/orangepi/tinygrad/.venv/bin/python", str(ROOT / "run_rkllm_bench.py"),
+            "--model", str(recipe["rkllm"]), "--tokens", str(recipe["tokens"]),
+            "--new-tokens", str(tokens), "--warmups", "2", "--runs", str(runs),
+            "--runner", recipe["rkllm_runner"],
+            "--report", str(out / f"rkllm-{recipe['rkllm_runner']}.json")]
+
+
+def run_rkllm(out: Path, runs: int, tokens: int = 64, recipe: dict | None = None) -> dict | None:
+    recipe = recipe or RECIPES["chatglm3"]
     out.mkdir(parents=True, exist_ok=True)
-    cmd = ["/home/orangepi/tinygrad/.venv/bin/python", str(ROOT / "run_rkllm_bench.py"),
-           "--model", str(RKMODEL), "--tokens", str(TOKENS),
-           "--new-tokens", str(tokens), "--warmups", "2", "--runs", str(runs),
-           "--runner", "greedy", "--report", str(out / "rkllm-greedy.json")]
+    cmd = rkllm_command(out, runs, tokens, recipe)
     env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
     with (out / "run.log").open("w") as log:
         rc = subprocess.run(cmd, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
     if rc != 0:
         say(f"  rkllm rc={rc} (see {out}/run.log)")
         return None
-    d = json.loads((out / "rkllm-greedy.json").read_text())
+    d = json.loads((out / f"rkllm-{recipe['rkllm_runner']}.json").read_text())
     rows = [x for x in (d.get("measured") or d.get("runs") or []) if not x.get("warmup")]
     return {"trial_tps": [x["decode_tps"] for x in rows], "raw": d}
+
+
+def prewarm(target: int, timeout_s: int = 420) -> bool:
+    """Heat the SoC to the target before pair 1.
+
+    cool_to() returns as soon as the temperature is <= target, so a box sitting at
+    ambient (e.g. 49C) would start pair 1 below target and the pair would be
+    rejected on a >2C start gap (soak-v17 pair 1). Raising the box to the target
+    first removes that failure mode: every arm then starts at the target.
+    """
+    if temp_c() >= target - 1:
+        say(f"  prewarm: already at {temp_c()}C (target {target}C)")
+        return True
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        # 20 s of pure integer spin on the benchmark cores: heats the SoC without
+        # touching the NPU, the checkpoint or the tinygrad cache.
+        subprocess.run(["taskset", "-c", "4-7", "/home/orangepi/tinygrad/.venv/bin/python", "-c",
+                        "import time\nt=time.time()\nwhile time.time()-t<20: pass"], check=False)
+        say(f"  prewarm: {temp_c()}C / {target}C")
+        if temp_c() >= target - 1:
+            return True
+    say(f"  prewarm: timed out at {temp_c()}C (target {target}C)")
+    return False
 
 
 def main() -> int:
@@ -231,10 +286,29 @@ def main() -> int:
                     help="extra env for the oNPU arm (repeatable; candidate flags)")
     ap.add_argument("--tree", default=str(TREE),
                     help="benchmark tree to run the oNPU arm from (default: official)")
+    ap.add_argument("--recipe", choices=sorted(RECIPES), default="chatglm3",
+                    help="model recipe: chatglm3 (shipped stack) or minicpm3")
+    ap.add_argument("--prewarm", action="store_true",
+                    help="heat the box to --target-c before pair 1 (avoids the soak-v17 "
+                         "pair-1 start-gap rejection)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="print the exact oNPU/RKLLM commands + env for the recipe, run nothing")
     ap.add_argument("--force", action="store_true",
                     help="overwrite an existing soak.json in --out (refused by default)")
     args = ap.parse_args()
+    recipe = RECIPES[args.recipe]
     out_root = Path(args.out)
+    if args.dry_run:
+        print(f"recipe: {args.recipe}")
+        print("oNPU command:")
+        print("  " + " ".join(onpu_command(out_root, args.runs, args.tokens, Path(args.tree), recipe)))
+        print("oNPU env (recipe + protocol; parent env inherited):")
+        for key in sorted(recipe["onpu_env"]):
+            print(f"  {key}={recipe['onpu_env'][key]}")
+        print("  ONPU_BENCHMARK_CHECKPOINT_SHA256=" + recipe["checkpoint_sha256"])
+        print("RKLLM command:")
+        print("  " + " ".join(rkllm_command(out_root, args.runs, args.tokens, recipe)))
+        return 0
     out_root.mkdir(parents=True, exist_ok=True)
     # Refuse to clobber a completed run: --out defaults to a directory that
     # already holds a real cohort, so a forgotten --out would destroy evidence.
@@ -262,8 +336,15 @@ def main() -> int:
     say(f"=== soak cold-start: {args.pairs} pairs, {args.runs} trials each, "
         f"target {args.target_c}C ===")
 
-    results = {"target_c": args.target_c, "runs": args.runs, "tree": str(Path(args.tree).resolve()),
-               "tokens": args.tokens, "extra_env": args.env, "pairs": []}
+    results = {"recipe": args.recipe, "target_c": args.target_c, "runs": args.runs,
+               "tree": str(Path(args.tree).resolve()), "tokens": args.tokens, "extra_env": args.env,
+               "checkpoint": str(recipe["checkpoint"]), "checkpoint_sha256": recipe["checkpoint_sha256"],
+               "tokens_file": str(recipe["tokens"]), "rkllm_model": str(recipe["rkllm"]),
+               "rkllm_runner": recipe["rkllm_runner"], "pairs": []}
+    if args.prewarm:
+        if not prewarm(args.target_c):
+            say("ABORT: could not prewarm to target")
+            return 2
     for i in range(1, args.pairs + 1):
         pair = {"pair": i}
         for engine, fn in (("onpu", run_onpu), ("rkllm", run_rkllm)):
@@ -289,8 +370,8 @@ def main() -> int:
             for item in args.env:
                 k, _, v = item.partition("=")
                 if k: extra_env[k.strip()] = v.strip()
-            r = fn(out_root / f"p{i}-{engine}", args.runs, args.tokens, args.tree, extra_env) if engine=="onpu" \
-                else fn(out_root / f"p{i}-{engine}", args.runs, args.tokens)
+            r = fn(out_root / f"p{i}-{engine}", args.runs, args.tokens, args.tree, extra_env, recipe) if engine=="onpu" \
+                else fn(out_root / f"p{i}-{engine}", args.runs, args.tokens, recipe)
             if r:
                 r["temp_before_c"] = t_before
                 r["temp_after_c"] = temp_c()
