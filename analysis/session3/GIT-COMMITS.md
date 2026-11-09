@@ -26,7 +26,7 @@ Branch **`codex/decode-parity-20261110`**, based on `oNPU` HEAD `3a1b2e1c9`,
 built in the separate worktree **`/home/orangepi/tg-commit`** so the dirty main
 working tree (48 tracked + untracked files of other pending work) is untouched.
 
-9 commits, 169 files, +19787/-381:
+10 commits, 170 files, +19928/-381:
 
 | commit | files | what |
 |---|---|---|
@@ -39,9 +39,10 @@ working tree (48 tracked + untracked files of other pending work) is untouched.
 | `4c04ae856` | 5 | perf(rockchip): prepared INT8 QKV dequant+partial-rotary+KV-cache kernel |
 | `922bbad8d` | 3 | perf(rockchip): fuse the decode FFN/down host chain into the raw SwiGLU pack |
 | `d0fc42b22` | 1 | perf(rockchip): block-major weight placement removes the IOMMU domain switches (the winning lever) |
+| `582b25649` | 1 | docs(agents): AGENTS.md — session-3 status, ChatGLM decode qualified, MiniCPM3 remaining |
 
 Reproduce/export: `git format-patch 3a1b2e1c9..codex/decode-parity-20261110`
-is saved in `patches/tg-main-tree-20261110-commits/` (9 patches).
+is saved in `patches/tg-main-tree-20261110-commits/` (10 patches).
 
 ### Verification of the branch (done before export)
 
@@ -90,6 +91,6 @@ until hardware-soaked.
 
 Applied with `git am` to a fresh worktree at base `3a1b2e1c9`: all 9 patches apply
 cleanly (one pre-existing whitespace-at-EOF warning), and the resulting tree hash
-`8e667eaf3e57a543a8b48b05226ecb55b4957a7d` is **identical** to the branch tree;
+`ee8574a8b1c60fe664384ee9e312e5c3f445fc42` is **identical** to the branch tree;
 the 6 lever files hash as above. So the exported series reproduces the reviewed
 branch byte-for-byte from the committed base.
