@@ -1,12 +1,17 @@
 # ChatGLM3-6B INT8 decode: progress against RKLLM
 
 **Objective: make oNPU faster than RKLLM on ChatGLM3-6B INT8 decode.**
-**STATUS: MET on 2026-11-10.** soak-v17 (55 °C cold start, n=3 pairs, 5 trials,
-64 tokens, all ids bit-exact): oNPU **5.1240–5.1275 tok/s (195.0–195.2 ms/token)**
-vs RKLLM **5.0350–5.0520 (198.3–198.6)**, paired median ratio **1.0172 = oNPU
-+1.72%** on the accepted pairs (+1.84% / +1.61%; the third pair was rejected on a
-5 °C start-temp gap yet still read +1.43%), sd 0.0016. oNPU is now faster on every
-accepted pair.
+**STATUS: MET on 2026-11-10.** Two independent soaks of the final stack, all
+`generated_ids` bit-exact on every trial:
+- **soak-v18 — the authoritative clean run: PASS on every hard gate, all 3 pairs
+  accepted (0 °C start gaps). oNPU 5.1180–5.1214 tok/s (195.3–195.4 ms/token) vs
+  RKLLM 5.0560–5.0630 (197.5–197.8), paired median ratio 1.0115 = oNPU +1.15%,
+  every pair ahead (1.0109–1.0129), sd 0.0010.**
+- soak-v17: +1.72% on its accepted pairs (1.0184/1.0161; third pair rejected on a
+  5 °C start gap but +1.43% anyway), sd 0.0016.
+
+The gap is now **−2.2 ms/token in oNPU's favour** (195.3 vs 197.5 ms), from +11.74 ms
+against it at session start.
 
 Path: session start 4.7711 tok/s (soak-v3, gap 11.74 ms) → soak-v13 4.9611
 (−1.76%) → session-2 parity 4.96→5.05 (§0.3–0.4e) → **session-3 win 5.124
@@ -229,6 +234,9 @@ independent estimate (22–34 µs) from the profile residuals and the domain pro
 soak-v17: oNPU 5.1240 / 5.1275 / 5.1240 tok/s vs RKLLM 5.0520 / 5.0350 / 5.0430 →
 ratios 1.0143 / 1.0184 / 1.0161; paired median **1.0172 (+1.72%)**, sd 0.0016. Pair 1
 rejected only because its arms started 5 °C apart (it read +1.43% anyway).
+**soak-v18 is the clean confirmation** (box pre-warmed so every pair started at
+55 °C): ratios 1.0129 / 1.0115 / 1.0109, paired median **1.0115 (+1.15%)**, sd
+0.0010, 3/3 pairs accepted, verifier gate checker VERDICT: PASS.
 
 **Follow-up levers already built and validated but not yet in the shipped soak**
 (they would add a further ~0.6–0.9 ms/token of margin; all default-OFF, CPU-tested):
