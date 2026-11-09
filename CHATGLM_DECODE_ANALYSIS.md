@@ -1,5 +1,16 @@
 # ChatGLM3-6B decode: why RKLLM is faster, and the measured path to parity
 
+**STATUS 2026-11-10 — RESOLVED: parity became a qualified win (+1.15%).**
+soak-v18 (55 °C cold start, n=3 pairs, 5 trials, 64 tokens, gate checker PASS):
+oNPU 5.1212 tok/s / 195.3 ms vs RKLLM 5.0630 / 197.5 ms, paired median 1.0115,
+all pairs ahead, sd 0.0010; soak-v17 +1.72%; all 64 ids bit-exact. The decisive
+lever was **not** host-work removal (this document's original thesis): it was
+the rknpu driver's per-submit IOMMU domain switch — block-major weight placement
+cut 111 switches/token to 4 and the NPU phase 192.37 → 189.94 ms. Submit
+merging, the prepared INT8 QKV kernel and the fused FFN/down chain contributed
+the rest. Sections below remain the measured basis of the host-work
+decomposition; see progress.md §0.3–0.4f for the final budget.
+
 Standalone summary. Every figure below is measured on this board under the reference
 protocol; sources are named. Written 2026-11-09.
 

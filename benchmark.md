@@ -1,5 +1,2098 @@
 # Model Performance Benchmark
 
+## ChatGLM3-6B decode now wins; one model remains — November 10, 2026
+
+**Status: 2 of the 3 tracked RKLLM target models are qualified in every phase
+they are measured in. The remaining target is MiniCPM3-4B (both phases).**
+
+Soak-v18 (55 °C cold start, n=3 pairs, 5 trials, 64 output tokens, W8A8, every
+arm started at exactly 55 °C, independent gate checker PASS): oNPU
+**5.1212 tok/s / 195.3 ms/token** vs local RKLLM **5.0630 / 197.5 ms** — paired
+median ratio **1.0115 (+1.15%)**, all three pairs ahead (1.0109 / 1.0115 /
+1.0129), sd 0.0010; soak-v17 read **+1.72%** (its pair 1 was rejected only by the
+>2 °C start-gap gate yet read +1.43%). All 64 `generated_ids` are bit-identical
+to the reference on every trial and every device. This converts the earlier
+parity result (soak-v15 +0.03% / soak-v16 −0.19%) into a qualified win; the full
+path is 4.7711 → 5.1212 tok/s (+7.3%).
+
+The decisive lever was the **driver's per-submit IOMMU domain switch**, not host
+code: a blocking submit whose `iommu_domain_id` differs from the previous one
+detaches and re-attaches the IOMMU domain, and the old two-pass weight prepare
+alternated a layer's four submits across the three weight domains (recorded
+execution order `[0,1,0,0,1,1]` per layer = 111 switches/token; dmesg's ring
+buffer was full of switch lines). Block-major placement
+(`ONPU_BLOCK_DOMAIN_ORDER=1`) collapsed it to 4 switches/token and cut the NPU
+phase 192.37 → 189.94 ms. Submit merging (171 → 113 ioctls; the fixed ~34.6 µs
+cost is per ioctl, not per task), a prepared INT8 QKV kernel, a fused FFN/down
+host chain and fast replay validation complete the stack. Details:
+[progress.md](progress.md) §0.3–0.4f; commits and the review branch:
+[analysis/session3/GIT-COMMITS.md](analysis/session3/GIT-COMMITS.md).
+
+Updated target table (the older rows below retain their historical scope and
+dates):
+
+| Model (128 in / 64 out / ctx 512, W8A8) | Local RKLLM (clean) | Local oNPU (validated stack) | Verdict |
+|---|---:|---:|---|
+| LFM2.5-VL 450M | 103.70 ms / 54.58 tok/s | 70.13 ms / 67.59 tok/s | oNPU wins both (unchanged) |
+| ChatGLM3-6B | 1372.5 ms prefill / 5.0630 decode | **1261.5 ms prefill / 5.1212 decode** | prefill 1.09x, **decode 1.0115x (win, soak-v18)** |
+| MiniCPM3-4B | 1461.6 ms / 5.785 tok/s | 2300.4–2412.5 ms / 5.309–5.342 tok/s | **remaining target: behind both phases** |
+
+Fairness: W8A8 only; a win claim requires identical `generated_ids` across all
+trials; the MiniCPM3 checkpoint-identity caveat stated below still applies.
+
+## Three-model continuation update — November 7, 2026
+
+MiniCPM3's pinned HF toolkit-1.3.1 W8A8/normal/opt-0 conversion attempt exited **137**. The kernel OOM log confirms a global OOM kill of QEMU while loading the model; its receipt remains `complete:false`, and no output artifact or provenance was produced. No memory-safe/native conversion route is established yet. No MiniCPM timing from this artifact exists, and the old toolkit-1.3.0 export is not a fair opt-0 substitute.
+
+The serialized ChatGLM decode controls are complete: local RKLLM A/B measured **4.981 / 5.042 tok/s** (10 requests each, all 63 decode steps), and oNPU measured **4.5325 tok/s** (10 requests). The oNPU rate trails those arms by **9.0% / 10.1%**; its TTFT was 1259.4 ms versus 1373.5 / 1367.6 ms for RKLLM. All arms reported NPU at 1 GHz; RKLLM also reported DDR 2112 MHz and CPU4/6 at 2.256 GHz. The two RKLLM process medians differ by 1.2%, narrowing the earlier process-drift uncertainty. RKLLM did not save token IDs, so there is no cross-engine token-equality claim. Full receipts and hashes: [corrected cohort record](docs/benchmark-rkllm-target-chatglm-priority-20261107.json).
+
+The H13 model arm did **not** produce a timing: the first setup lacked `rockchip_swiglu_ksplit.py`; after dependency repair, NPU allocation failed with `OSError: [Errno 14] Bad address` before inference. A CPU-only run in `/tmp/opencode/tg-ffn-tail` passed (**24 passed, 7 skipped, 8 subtests**), but its test-file hashes differ from the earlier 22-pass receipt; preserve these as separate source epochs until reconciled. The oNPU service remains running (PID 2481701, API idle); no further NPU test was started because exclusive device ownership is not established. The service was not stopped.
+
+The capture scope is bounded: CPU hot-entry snapshots contain GPR/control and SIMD register state plus selected ISA disassembly; NPU evidence contains ordered submitted command words and task/GEM mappings, not NPU ISA or live MMIO. Historical dated rows below remain as run-time snapshots; the status in this continuation supersedes their older “running” or “pending” wording.
+
+<!-- latest-target-numbers-20261106 -->
+## Latest target numbers and corrections — November 6, 2026
+
+This section supersedes earlier estimates in the file where they disagree.
+
+| Model (128 in / 64 out / ctx 512, max clocks, W8A8) | Published claim | Clean local RKLLM | Local oNPU measurements (TTFT / decode) | Verdict |
+|---|---:|---:|---:|---|
+| LFM2.5-VL 450M | 102.74 ms / 62.16 tok/s | 103.70 ms / **54.58** | **70.13 ms / 67.59** (production profile) | oNPU wins both (1.48x / 1.24x) |
+| ChatGLM3-6B | 1352.94 ms / 4.98 | 1372.5 ms / 5.013 | **1261.5 ms** / 4.536 | prefill 1.09x, decode 0.905x |
+| MiniCPM3-4B | 1408.49 ms / 5.94 | 1461.6 ms / 5.785 | clean 2407.2 / 5.381; q-split 2300.4 / 5.309; cool 2412.5 / 5.342 | neither |
+
+MiniCPM rows are separate recipes/cohorts, not one composite: q-split has the lowest measured TTFT, while the clean baseline has the highest decode rate. The existing local RKLLM row uses toolkit 1.3.0 with optimization level unstated, so it is not an exact reproduction of the published opt-0 export. The pinned-HF toolkit-1.3.1 W8A8/normal/opt-0 conversion attempt failed with exit 137: the host-global OOM killer terminated QEMU during model loading. Its receipt is incomplete and there is no artifact/provenance; no matched timing exists. The oNPU input is the Q8_0 GGUF at `mradermacher/MiniCPM3-4B-GGUF` revision `cfa7256f…`; its model card names `openbmb/MiniCPM3-4B` but does not pin the source-weight revision, so exact checkpoint identity is not established.
+
+Corrections to earlier text:
+
+1. **ChatGLM CPU attention was measured at CPU6 ~408 MHz**, not max clock. The 28.2 ms attention and 12.4 ms SwiGLU figures are low-clock numbers; at 2.256 GHz the whole max-clock CPU+copies residue is **~14.2 ms**. The earlier "bound" that compared 28 ms against a max-clock total is withdrawn.
+2. **ChatGLM NPU-only is 206.3 ms** (NPU+copies) at 29.3 GB/s vs RKLLM's entire token 199.5 ms at 30.0 GB/s. Per-core N tiling matching RKLLM (QKV 3x1536; 4096-wide 1376/1344/1376; FFN 3x~9120) and retiling the 2816/1536 tails predicts **6-11 ms**, i.e. 5.05-5.18 tok/s combined with CPU/NPU overlap. This is a live fair path, not an impossible one.
+3. **MiniCPM kernel sum is 174.22 ms vs RKLLM 174.73 ms** — the MLA/matmul math is already at parity. The final harness is **185.86 ms**, i.e. **11.6 ms outside its own labels**, so the gap is host/submission/serialization, not MLA math. CPU MLA is 27.17 ms (qk 9.48, pv 9.49, softmax 0.89, projection 7.32).
+4. **Submission anatomy (ChatGLM):** 227 submissions/token are all INT8 matmuls, each paired 1:1 with a quantize, upload, D2H copy and dequantize. 30 quantizes are duplicates (gate/up second tile, head tiles). Grouping the three 4096-deep down parts via the existing `ONPU_INT8_GROUPED_SPLIT` path and reusing payloads reaches **169 submissions/token**, matching RKLLM. Predicted gain 4-8 ms (safe) to 12-15 ms (unqualified full-depth down).
+5. **LFM conversion pipeline — audited, claim discrepancy still unresolved:** toolkit **1.3.1** (`release-v1.3.1`, 2026-09-29) was used for the local text-decoder export (`load_huggingface(dtype=float16)` → `build(w8a8, normal, optimization_level=0, ctx512)` → `export_rkllm`). The official benchmark at upstream revision [`f739053`](https://github.com/airockchip/rknn-llm/blob/f7390530443bf84f0394255a449d7cbe81e69d1c/benchmark.md) says models use **optimization_level=0**; the separate multimodal example's opt1 setting is not evidence for the published benchmark's LFM export. The local **opt0** run reports **432.2 MB** runtime memory vs published **436.94 MB**, so the earlier `.rkllm` file-size comparison (500.3 MB) is not like-for-like and the **+14.5% decode explanation is withdrawn**. Local opt0 reproduces prefill closely (**103.70 vs 102.74 ms**) but measures **54.58 vs 62.16 decode tok/s** (12.2% lower). This is a discrepancy, not proof the published claim is wrong: the exact published export/calibration provenance is not established. A separate text-only opt1 export has **completed** (artifact SHA256 `4bde3cfcc090710dd4322d4a46bbd739440fc711857d0432a1fb31729856081f`), but it is an explicitly **non-equivalent diagnostic**, not a fair reproduction or replacement for the opt0 comparison. The selected oNPU profile still beats the measured local opt0 run on both phases (**70.13 ms / 67.59 tok/s vs 103.70 / 54.58**); do not re-convert or re-benchmark LFM unless its execution path changes.
+6. **Measurement status:** ABBA paired blocks (A-B-B-A, 6 runs/engine) were contaminated in A2/B2 by overlapping sha256 reads; only the clean A1/B1 pair is used (1.083x prefill / 0.903x decode). A fresh ABBA is required for any promoted change.
+7. **Fairness rule:** no speculative draft model and no lower precision will be used; those are not like-for-like and were explicitly rejected.
+8. **ChatGLM cache-cleaning flag rejected:** `noclean` (`--cache-cleaning` off) measured **4.4525 tok/s** decode and 1337.5 ms prefill vs 4.536 / 1261.5 baseline. Cache maintenance is not the gap; keep `--cache-cleaning`.
+9. **Flag sweep invalidated by an owner race:** the `async`/`wfe`/`borrow`/`domains1`/`tile24384` cohorts overlapped a concurrent ABBA (a watcher started between queue children; `domains1` failed with `Rockchip NPU is owned by another worker`). Their numbers (4.28 / 4.53 / 4.18 / fail / 3.90) are **not results** and must not be cited. Only `noclean` above is clean.
+10. **Grouped decode-down measured — rejected:** `ONPU_GROUPED_DECODE_DOWN=1` groups the three K=4096 down parts into one submission plus the 1536 tail. The clean ABBA confirmed **227 → 171 submissions/token** and **64/64 token IDs**, but decode was **4.5183 vs 4.5209** tok/s pooled (0.9994x) and prefill 1.0022x. Removing 56 of 227 submissions/token does not move decode, so it is not submission-bound. This closes the last equal-precision ChatGLM decode lever; keep the flag default-off.
+11. **MiniCPM q-assembly split accepted:** removing the 288-wide `q_nope.cat(q_rope)` and passing two pointers to the CPU QK kernel (legacy control `ONPU_MLA_LEGACY_Q=1`) measured six requests per arm across A1/A2 and B1/B2. Pooled medians were TTFT **2444.110 → 2300.373 ms**, prefill proxy **52.3768 → 55.6453 tok/s (1.0625x)**, and decode **5.2216 → 5.3089 tok/s (1.0167x)**; all **12/12 64-ID sequences match**. NPU endpoint snapshots were 800→800 MHz in 9/12 requests and 1000→800 MHz in 3/12; no continuous 1 GHz operation is established. The launcher sets the A/B mode, which is not recorded in each JSON receipt. The split path is now the default; the legacy path remains available for A/B. MiniCPM still trails local RKLLM in both phases.
+12. **ChatGLM attention/o_proj pipelining (H29) rejected:** exact overlap is impossible because the activation scale is per full row (`largest/127`), so a head group cannot be quantized until all heads exist; per-group scales change arithmetic. The runtime cannot overlap anyway: `ops_rockchip.py:245` submits `PC|BLOCK|PINGPONG` with `fence_fd=-1`, and the running kernel has `CONFIG_ROCKCHIP_RKNPU_FENCE` unset, so `FENCE_OUT` fails and `NONBLOCK` has no completion primitive. Even an ideal zero-overhead overlap is **210.5 ms / 4.75 tok/s**, above RKLLM 199.5 ms. This closes the last structural CPU-overlap path; the residual is the DRAM floor (192.6 ms) plus 14.2 ms serialized CPU, and a win needs a changed precision/algorithm basis.
+13. **ChatGLM greedy RKLLM 10-request remeasure is inconclusive as a local decode baseline:** with identical model/token/runner/runtime hashes and 3 warmups + 10 measured runs, the first process median was **4.7225 tok/s** (8/10 at 1 GHz; 1 GHz-only median 4.7740; last two at 800 MHz), while the later drift-control process was **5.0555 tok/s** (10/10 at 1 GHz). Both emitted 63 decode steps; CPU clocks, prompt and binaries matched. The process medians differ by **7.05%**, so do not replace the earlier clean 5.013 result or claim a fair local win from the slower block. The matched oNPU 10-request block was stable at **4.5416 tok/s** (4.5320–4.5465), with 10/10 outputs matching each other and 64/64 matching the earlier clean run. Depending on which RKLLM block is used, oNPU is 3.8–10.2% slower; a balanced independent-process comparison is still needed. The 10-request official runner median was 4.9965, but it emitted only **16 decode steps/request**, so it checks the claim path and is not the 64-output fair comparator. Raw per-arm reports and hashes: `/home/orangepi/vlm-bench/rkllm-target-reproduction-20261106/runs/remeasure-chatglm-10x/`; analysis: `/home/orangepi/vlm-bench/rkllm-target-reproduction-20261106/results/remeasure-chatglm-10x.json`.
+14. **ChatGLM small flag cohorts did not close decode:** clean 3-run medians were `wfe` 4.5499, `borrow` 4.5619, `domains3_2g` 4.5521, and `async` 4.5569 tok/s versus the 4.5362 baseline; cooled baseline/CPU-affinity-0–7 were 4.5528/4.5533. These sub-1% single-block changes are not a qualified win. The no-shared-projections cohort failed preparation (`Configured Rockchip weight domains are full`), so it has no timing result.
+15. **H13 full-width ChatGLM FFN chain: CPU gate passed on rerun; timing pending:** the isolated worktree `/tmp/opencode/tg-ffn-tail` gates a 27,392-wide decode joint behind `ONPU_DECODE_FULL_FFN_TILE`; the intended static layout is `(0,8192),(8192,960),(9152,8192),(17344,960),(18304,8192),(26496,896)` = 6 tasks / 3 cores / 2 chained tasks per core. The first H13 CPU retry failed two assertions (preserved at `/tmp/opencode/chatglm-h13-cpu-retry.log`); a later CPU-only rerun passed 22 tests, skipped 7, and passed 8 subtests (receipt 0). The earlier failure's cause is unknown. A new serialized model cohort is running; its timing remains pending output and condition validation. Its expected 2.7–3.6 ms remains a hypothesis, not a result. [Failure log](/tmp/opencode/chatglm-h13-cpu-retry.log).
+16. **MiniCPM MLA CPU pool is already active in the accepted q-split cohort:** its report records 62 MLA attention blocks, `cpu_prefill_pool=true`, `cpu_mla_decode_pool=true`, and native prefill execution. Do not repeat an enable-pool experiment. The next substantial untested candidate is the planned dense NPU MLA QK/PV path; predicted savings are speculative and exact IDs/full outputs must gate any model timing.
+
+
+## RKLLM target reproduction at stock clocks — MiniCPM3 first, November 6, 2026
+
+The published RKLLM table is a **maximum-clock** claim. At this board's stock DDR frequency (528 MHz instead of the official 2,112 MHz), the verified MiniCPM3-4B RK3588 w8a8 export does **not** reproduce 1408.49 ms / 5.94 tok/s:
+
+| MiniCPM3-4B, 128 in / 64 out / context 512 | Prefill TTFT | Prefill proxy | Decode | Conditions |
+|---|---:|---:|---:|---|
+| Published RKLLM claim | 1408.49 ms | 90.88 tok/s | 5.94 tok/s | max CPU/NPU/DDR clocks |
+| Local RKLLM, official sampler | **9181.5 ms** | **13.94 tok/s** | **2.611 tok/s** | DDR 528 MHz, NPU 1 GHz, stock governors |
+| Local RKLLM, greedy 64-token | **9359.6 ms** | **13.68 tok/s** | **2.653 tok/s** | same |
+| Local oNPU, active-MLA API row | **3503.6 ms** | **36.53 tok/s** | **5.417 tok/s** | same stock DDR cohort |
+
+The published RKLLM numbers are maximum-clock claims, not stock-board measurements. At stock DDR (528 MHz) MiniCPM3-4B does not come close: **9181.5 ms prefill / 2.611 decode tok/s** (official) or **9359.6 ms / 2.653** (greedy), against the existing stock oNPU row of 3503.6 ms / 5.417. That stock comparison is why oNPU appeared to win this model by 2.6×; it is not the claim's condition.
+
+With the vendor max-clock script and a quiet machine, the local third-party 3-core W8A8 export measures **1461.6 ms / 87.59 tok/s / 5.785 decode over 63 steps** (official sampler) and **1479.6 ms / 86.53 / 5.723** (greedy) against the published **1408.49 / 90.88 / 5.94**—close (3.8% on TTFT and 2.6% on decode), but the export is toolkit 1.3.0 with optimization level unstated, so this does not prove reproduction of the published opt-0 artifact. The clean oNPU backend measures **2407.2 ms / 53.17 tok/s prefill proxy / 5.381 decode**; the separate accepted q-split cohort measures **2300.4 ms / 55.65 / 5.309**, still slower than local RKLLM in both phases. A cooler rerun (47 °C start) measured **2412.5 ms / 53.06 / 5.342**; its NPU endpoint snapshots were 1000→800 MHz for one measured request and 800→800 for two. These snapshots do not establish continuous 1 GHz operation or isolate thermal effects. Moving the MLA projections to grouped NPU INT8 is structurally unsupported here (query/value width 256 cannot split three ways), and the FP16 grouped path runs far slower (37–42 s first token, 1.3–3.4 tok/s), so it was abandoned. [Clean evidence and thermal window](docs/benchmark-rkllm-target-clean-maxclock-20261106.json).
+
+## Target-model RKLLM CPU/NPU captures — November 6, 2026
+
+The skill-mandated target captures were run with the audited bounded capture kit (`capture.gdb` sha `345ecc1c…`, driver `9df3109c…`). CPU evidence includes phase samples, 16 bounded ISA-disassembly ranges per model (8 per phase), and 24 selected hot-entry records per model (8 prefill, 16 decode). Each hot-entry record contains `x0`–`x30`, `sp`, `pc`, `FPCR/FPSR`, all SIMD `v0`–`v31`, bounded readable pointer-byte views, and nearby instructions. This is a complete register-bank snapshot only at those selected entries—not a continuous trace, every kernel, or recoverable vendor source. NPU evidence is ordered command/register words and GEM/task mappings read through `mmap(PROT_READ)`; it is **not** NPU ISA disassembly or a live MMIO register dump. The capture helper itself only opens/maps GEMs, while the owned RKLLM inferior submits the workload. GDB breakpoints make these diagnostic runs, not timing evidence. The inferior exited 0, with 3 prefill + 3 decode windows per model. Both NPU manifests remain `complete:false` because their JSON writers raised `TypeError(JSONEncoder.__init__() got an unexpected keyword argument 'flush')` after capture; the six bounded capture files and nine task records per model are retained, but the manifest failure is not silently marked complete.
+
+| Evidence | ChatGLM3-6B | MiniCPM3-4B |
+|---|---|---|
+| Local RKLLM execution | completed (1.1.4 export on runtime 1.3.1, W8A8, 3 cores) | completed (1.3.0 export on 1.3.1, W8A8, 3 cores) |
+| RKLLM CPU analysis | fresh capture: phase samples, 8 bounded disassembly ranges/phase, 24 hot-entry records including GPR/control + all `v0`–`v31`, pointer views and nearby instructions | fresh capture, same design |
+| RKLLM NPU analysis | bounded GEM/task mappings and ordered command words; manifest `complete:false` after writer error | same; manifest `complete:false` after writer error |
+| Comparison with oNPU | **103/108 words identical** for m=1,n=1536,k=4096; only `CONV_CON1` bit 29 differs | RKLLM `CBUF_CON0=0xb1` on every captured single-row task; oNPU emits 0x75 at k=2560 |
+
+Captured decode geometries: ChatGLM `n=1536/1376/1344/8128+992, k=4096`; MiniCPM `n=96/256/1280, k=2560/768`. Every captured RKLLM task used `CBUF_CON0=0xb1`. RKLLM's hot CPU decode functions are a hand-vectorized **FP16 dot** (`fmla v*.8h`, count 160) and a **softmax-class kernel** (log2e/ln2/−12.0), plus an INT8 activation quantizer over 4608/768/3840-wide rows—so RKLLM also performs CPU attention and quantization. These bounded observations help identify equivalent work; they do not establish complete CPU/NPU execution equivalence or end-to-end parity.
+
+Copying RKLLM's `0xb1` into oNPU's k=2560/768 decode was measured and **rejected**: MiniCPM decode **4.46 vs 5.342 tok/s** (revert 5.318), because oNPU submits full N with `cores=3` while RKLLM's `0xb1` applies to per-core N. The integer goldens for the captured geometries (n=96/256/1280 at k=2560/768) pass and are retained as tests. [Capture evidence](docs/benchmark-rkllm-target-captures-20261106.json).
+
+## LFM2.5-VL 450M: conversion, claim check and the first both-phase oNPU win — November 6, 2026
+
+The LFM conversion is finally complete: the HF `LiquidAI/LFM2.5-VL-450M` text decoder was converted with toolkit 1.3.1, `w8a8`, `normal`, `optimization_level=0`, 3 cores, context 512, one calibration prompt. The artifact is **478 MB**, sha256 `4bde3cfc…56081f`. The QEMU build took about **2 h 08 m** of wall time.
+
+With the machine quiet at max clocks, the clean cohorts measure:
+
+| LFM2.5-VL 450M, 128 in / 64 out / ctx 512 | Prefill | Prefill proxy | Decode |
+|---|---:|---:|---:|
+| Published RKLLM claim | 102.74 ms | 1245.86 tok/s | 62.16 tok/s |
+| Clean local RKLLM official | 103.70 ms | 1237.09 tok/s | 54.58 tok/s |
+| Clean local RKLLM greedy | 110.99 ms | 1153.3 tok/s | 53.41 tok/s |
+| Local oNPU, default CLI recipe | 120.15 ms | 1065.32 tok/s | 63.99 tok/s |
+| **Local oNPU, production LFM profile** | **70.13 ms** | **1824.8 tok/s** | **67.59 tok/s** |
+
+The production profile (the exact environment and model options from `onpu/rockchip_options.py`: static prefill, `ONPU_INT8_SDK_PREFILL=1`, scalar decode loop, Q8 CPU embedding, upload aliases, SwiGLU static layout/K-split/C4 prefetch, decode pool) is worth **1.71× prefill and 5.6% decode** over the default CLI recipe. Against the clean local RKLLM it wins **prefill by 1.58× and decode by 1.27×**; against the published claim it wins **prefill by 1.46× and decode by 1.09×**. This is the first of the three targets where oNPU wins both phases. [Evidence](docs/benchmark-rkllm-target-lfm-clean-20261106.json).
+
+
+
+## ChatGLM3 max-clock RKLLM reproduction — November 6, 2026
+
+The **clean** max-clock cohort reproduces the published claim. This run was taken with the machine quiet (the stale LFM converter container paused, both serving sessions unloaded, no other benchmark running) and with a cool-down gate that started every cohort below 70 °C. The thermal log shows the NPU at **1 GHz for 100% of samples** and DDR at **2112 MHz** throughout the ChatGLM cohorts.
+
+| ChatGLM3-6B, 128 in / 64 out / context 512 | Prefill | Prefill proxy | Decode |
+|---|---:|---:|---:|
+| Published RKLLM claim | 1352.94 ms | 94.61 tok/s | 4.98 tok/s |
+| Clean RKLLM official sampler | 1376.0 ms | 93.04 tok/s | 5.006 tok/s over 16 EOS steps |
+| Clean RKLLM greedy 64-token | **1372.5 ms** | **93.28 tok/s** | **5.013 tok/s over 63 steps** |
+| Clean oNPU backend | **1261.5 ms** | **101.47 tok/s** | **4.536 tok/s over 63 steps** |
+
+The local greedy result is within **1.4% on prefill and 0.7% on decode** of the published claim, so the claim is accurate for this artifact, runtime and clock state. The earlier 1948 ms / 4.877 result (1.44× slower) was measured while a stale LFM QEMU converter and a memory-starved session restore were competing for CPU; that cohort is withdrawn as contaminated. The official sampler still hits EOS after 16 steps, so only the greedy run is a 64-token decode comparator.
+
+Against the local RKLLM, oNPU wins **prefill by 1.09×** (1261.5 vs 1372.5 ms) and now also beats the published prefill claim by **7.3%**. oNPU is **9.5% slower on decode** (4.536 vs 5.013). The decode gap is now understood rather than mysterious: the model is **5.99 GB of NPU-resident INT8 weights read exactly once per token**, every large matmul already runs at **24–31 GB/s** against a measured 3-core stream ceiling of **29.95 GB/s**, and RKLLM sits essentially at that DRAM ceiling. oNPU's remaining excess is serialized CPU work (attention ≈28 ms, SwiGLU pack ≈12 ms per token). Attempts to parallelize decode attention (`ONPU_CPU_DECODE_POOL=1`) measured 4.516 tok/s, i.e. no gain, and the production ChatGLM profile correctly leaves it off. [Clean evidence, thermal window and clock audit](docs/benchmark-rkllm-target-clean-maxclock-20261106.json).
+
+## ChatGLM3 corrected public API — November 6
+
+Ten unprofiled requests at128input/64output/context512 measured **2090.06ms first-token latency, 61.24 first-token prefill-proxy tok/s, and 3.70 decode tok/s**. First-visible-text latency is separately 2358.81ms; the initial generated token emits no text.
+
+All26 recorded checks pass, including identical64-token cached and uncached replies, streaming, cancellation/recovery, repeated448/64 requests,511/1 edge and overflow rejection. The profile uses wide raw SwiGLU and phase-consistent4096-wide RMSNorm; it remains below publishedRKLLM94.61prefill/4.98decode. Independent pretrained/RKLLM quality and modelmaximum remain open. The parent hardware batch is still running the shared-worker comparison before restoration. [API evidence](docs/benchmark-chatglm-public-api-20261106.json).
+
+
+**Metric correction, November 6:** ordinary API decode now uses generated-token timestamps, while `ttft_ms` retains first-visible-text latency and `first_token_ms` is reported separately. Earlier API decode rates used the first-visible-text interval and can be overstated when initial tokens emit no text. Historical values are retained with their original source epochs; they are not requalified by this correction. New ChatGLM API measurements are pending. [Failure and metric evidence](docs/benchmark-chatglm-api-metric-correction-20261106.json).
+
+
+## ChatGLM3 public wide-SwiGLU backend — November 6
+
+The guarded production backend completed ten unprofiled128/64/context-512 requests: **2034.51 ms TTFT,62.91 prefill-proxy tok/s and3.71 decode tok/s**. All32 full-vocabulary vectors match the saved private raw-packing candidate byte-for-byte. This uses `ONPU_WIDE_RAW_SWIGLU=1` with fused SwiGLU, preserves the original decode path, and contains no private kernel override.
+
+RKLLM’s published target remains94.61prefill/4.98decode, so both gaps remain. API qualification and independent model quality are pending; this backend evidence does not replace a serving qualification. [Public-source results and hashes](docs/benchmark-chatglm-public-wide-20261106.json).
+
+
+## Fresh local RKLLM baseline and CPU/NPU captures — November 6
+
+Ran the existing Qwen3-0.6B W8A8 export with RKLLM1.3.1,128 input tokens and64 requested output tokens. Run1 is retained as warmup. Runs2/3 report SDK prefill344.51/375.75tok/s and decode16.91/16.52tok/s (63 decode steps), with TTFT372.36/341.54ms. SDK pure-prefill rates differ from the input/TTFT proxy. These stock-board local results are not the published maximum-frequency reference and do not replace any target-model row.
+
+Separate diagnostic runs completed24 CPU register/operand snapshots (including SIMD),16 bounded ISA disassemblies and6 NPU submission captures: three cores for one K1024/N2048 projection in each phase. The captured prefill tile uses64 rows and bank0xa2; decode uses1 row and bank0xb1. CPU hot ranges include both FP16 FMA and widened FP32 FMA. These are representative shared-runtime observations, not captures of LFM,ChatGLM orMiniCPM3; no matching local exports were found for those models. Instrumented timings are excluded from performance comparisons. [Raw baseline/capture manifests and interpretation](docs/benchmark-rkllm-fresh-captures-20261106.json).
+
+
+## ChatGLM3 raw SwiGLU packing — first model pair, November 6
+
+Keeping raw INT32 gate/up results through SwiGLU and split-down input packing removes large float intermediates. The private candidate reuses both packed gate/up weight tiles; decode is unchanged.
+
+| Mode | TTFT (ms) | Prefill proxy (tok/s) | Decode (tok/s) |
+|---|---:|---:|---:|
+| Vector-sigmoid control | 2584.95 | 49.52 | 3.698 |
+| Raw-packing candidate | **2046.03** | **62.56** | 3.703 |
+| Published RKLLM | 1352.94 | 94.61 | 4.98 |
+
+Prefill improves 26.3% in this pair. All twelve generated 64-token sequences match, and both phases use native replay. Native prefill direct inputs fall 479→171, consistent with fewer transfers. This is a backend 128/64/context-512 experiment, not a selected API-row replacement. Replication, full-logit and API checks remain pending; the shared owner restored original sessions and fresh replies after the separate MiniCPM3 calibration timed out. [Raw evidence](docs/benchmark-chatglm-raw-pack-model-20261106.json).
+
+
+## ChatGLM3 standalone vector sigmoid — preliminary model pair, November 6
+
+Vectorizing only the existing materialized sigmoid improves the first matched backend pair. This is distinct from the previously rejected sigmoid/gate/up fusion. Stock settings, 128 uncached input tokens, 64 actual outputs and context 512; three warmups and three measurements per process.
+
+| Mode | TTFT (ms) | Prefill proxy (tok/s) | Decode (tok/s) |
+|---|---:|---:|---:|
+| Fresh control | 2790.53 | 45.87 | 3.69 |
+| Standalone vector sigmoid | **2615.85** | **48.93** | **3.73** |
+| Published RKLLM | 1352.94 | 94.61 | 4.98 |
+
+Prefill throughput improves 6.68% in this pair; all twelve warmup/measured 64-token sequences match exactly and both phases use native replay. CPU screening passes 84 byte-exact cases, including random float bits and exponent boundaries. The reverse pair also improves prefill: 2785.86→2597.92 ms (45.95→49.27 tok/s), with decode 3.709→3.697 tok/s. All 24 warmup/measured sequences across the four processes match. Both prefill pairs improve (6.68% and 7.23%); full-model logit checks and API qualification remain pending. No production/default or selected-row promotion. The candidate remains slower than RKLLM. [Raw model evidence](docs/benchmark-chatglm-vector-sigmoid-model-20261106.json) · [CPU checks](docs/benchmark-chatglm-vector-sigmoid-cpu-20261106.json).
+
+
+## ChatGLM3-6B grouped split down projection — November 5, 2026
+
+The grouped INT8 PC-chain down projection is **bit-exact** and a small but reproducible prefill win in a two-pair ABBA. The candidate stacks the three leading 4096-depth weight slices into one grouped PC chain and keeps the 1408 tail separate; a precompiled custom row-major dequantizer preserves the reference `(value*a)*w` rounding before the cross-group adds.
+
+| ChatGLM3-6B, 128 in / 64 out / context 512 | TTFT, pair A / pair B | Prefill proxy | Decode |
+|---|---:|---:|---:|
+| Fresh control | 2811.0 / 2740.9 ms | 46.11 tok/s | 3.710 tok/s |
+| Grouped split down projection | **2775.5 / 2679.7 ms** | **46.93 tok/s** | 3.717 tok/s |
+| Published RKLLM reference | 1352.94 ms | 94.61 tok/s | 4.98 tok/s |
+
+Pooled prefill improves **+1.77%**, pair A **+1.26%** and pair B **+2.23%**; decode changes +0.19% although the decode path is unchanged. All four 64-token generated ID arrays match. Prefill submissions fall **479 → 339** (exactly five fewer per layer for 28 layers) and captured CPU programs **1830 → 1466**, proving the grouped path executed rather than only being prepared. The cost is about **1.41 GB** of extra resident NPU weight memory. Keep `ONPU_INT8_GROUPED_SPLIT` default-off; it is not a selected-row replacement and remains far below RKLLM. The isolated 128×13696→4096 component is **1.88×** faster (96.63 → 51.28 ms). [ABBA](docs/benchmark-chatglm-grouped-split-abba-20261105.json) · [Component](docs/benchmark-chatglm-grouped-split-custom-dequant-micro-20261105.json) · [Exactness diagnostic](docs/benchmark-chatglm-grouped-split-diag-20261105.json).
+
+A decode extension of the same grouped chain is rejected for speed. Allowing `rows=1` cuts decode submissions **14,301 → 10,773** and CPU programs **992 → 796** with exact IDs, but decode remains **3.7055 → 3.7073 tok/s** (+0.05%, within noise). Decode is weight-streaming bound, not submission bound, so the shipped path stays prefill-only. [Decode attempt](docs/benchmark-chatglm-grouped-decode-20261105.json).
+
+## ChatGLM3-6B K-split rejection — November 5, 2026
+
+The exact INT8 K-split candidate does **not** improve ChatGLM3. It keeps the original full-depth quantization scales, splits each K=4096 weight into two K=2048 NPU tasks, sums INT32 partials before dequantization, and adds the scalar decode loop. Generated 64-token IDs match the control exactly, but the measured request is slower:
+
+| ChatGLM3-6B, 128 in / 64 out / context 512 | TTFT | Prefill proxy | Decode |
+|---|---:|---:|---:|
+| Fresh control | 2750 ms | 46.5 tok/s | 3.708 tok/s |
+| K-split + scalar decode | 2792 ms | 45.8 tok/s | 3.619 tok/s |
+| Published RKLLM reference | 1352.94 ms | 94.61 tok/s | 4.98 tok/s |
+
+Prefill changes **−1.51%** and decode **−2.39%**. Decode NPU submissions rise from 14,301 to 26,838 because the two K tasks are submitted per projection. The control itself is below the historical 55.69/4.32 row because the governor held CPU4 at 1.2–1.8 GHz and CPU6/7 at 408–600 MHz during measurement; that is a separate clock-cohort caveat, not a causal claim. Reject this candidate and keep the selected row unchanged. [Raw reports, exact IDs, clocks and source evidence](docs/benchmark-chatglm-ksplit-reject-20261105.json).
+
+The same run's decode profile (the prefill JIT did not enter native replay under `ONPU_REPLAY_PROFILE=1`) attributes the profiled 265 ms/token to NPU weight streaming: `1×24576×4096` 77.8 ms, `1×4096×4096` 65.7 ms, CPU attention 28.2 ms, `1×4608×4096` 16.9 ms and `1×2816×4096` 11.6 ms. This is a bandwidth/latency profile, not a new speed row; prefill still needs a native or task-level profile.
+
+## Latest verified API results — November 5, 2026
+
+Both models lead the published RKLLM rates in all ten measured requests. Pairs below are **RKLLM / oNPU**; bold marks the better measured value. These are exclusive runs with 128 uncached input tokens, 64 actual output tokens and context 512, with no board tuning. The original GPU model was temporarily unloaded with user authorization.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
+| Gemma4 | E2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 599.06 / **479.08** | 11.12 / **11.37** | — / — |
+| DeepSeekOCR | 3B(A570M) | W8A8 / INT8 dense and expert projections + FP32 helpers | 128 | 64 | 701.21 / **617.63** | 31.60 / **37.24** | — / — |
+
+| Model | Prefill proxy (tok/s), RKLLM / oNPU |
+|---|---:|
+| Gemma4 E2B | 213.67 / **267.18** |
+| DeepSeekOCR 3B(A570M) | 182.54 / **207.24** |
+
+Gemma4 passes 21 serving checks after the integration; its earlier resident-GPU cohort is retained separately. DeepSeekOCR passes 25 checks, including exact agreement with the backend on identical BOS-corrected input, three cached follow-ups, streaming, cancellation/recovery, sampled generation, 448/64 and 511/1 context cases, and overflow rejection. Its cached replies take 78–86 ms. All eleven expert blocks execute on the NPU. [Gemma4 API evidence](docs/benchmark-gemma4-api-current-20261105.json) · [DeepSeekOCR API evidence](docs/benchmark-deepseek-api-current-20261105.json).
+
+DeepSeekOCR's arithmetic-changing path passes the predeclared 2% perplexity criterion on **2,048 fresh English targets from 64 disjoint prefixes**. Relative to the decoded-GGUF reference, the PPL ratio is **1.002935**, with a one-sided 95% upper bound of **1.008282**; against independent llama.cpp it is **1.004585**, upper **1.009623**. The legacy fixed-32 logit-distance gate still fails and is preserved unchanged. This qualifies the reported text-likelihood screen, not image/OCR, HF-FP16 or matched-RKLLM quality. [Quality protocol, all references and limits](docs/benchmark-deepseek-independent-quality-20261105.json).
+
+The first API attempt used an incorrect response oracle: the legacy benchmark's leading whitespace token was mistaken for BOS. A fresh backend run on the API's exact input matches all ten earlier replies; that failed raw run remains incomplete, and a fresh full API run passed. [Oracle correction](docs/benchmark-deepseek-api-oracle-correction-20261105.json).
+
+The main API was reloaded with current code, and both original models, settings and selection were restored with fresh replies. Validation: 573 app tests and 30 subtests passed (three skips), backend mypy passed 295 files, and backend plus app code/test lint passed. **18/21 dated candidates now lead both published timing rates.** Model-maximum context, full VLM quality and simultaneous generation remain unqualified.
+
+## Update — November 4, 2026
+
+The selected table includes the new Gemma4 packed lookup API cohort: **16/21 dated candidates lead both published rates; five timing gaps remain**. Gemma4 improves to 199.22 prefill / 11.40 decode tok/s; its prefill remains below RKLLM. The latest LFM GPU-packing experiments are exact but slower than the current CPU path (best GPU 2.262 ms versus CPU 1.471 ms including ownership synchronization). They are rejected and are not new model timings. Both experiment leases restored the original sessions and verified two fresh replies. [Latest primitive results](docs/benchmark-lfm450-gpu-pack-primitive-20261104.json).
+
+The bounded SDK INT8 register test is now complete: changing only `FEATURE_GRAINS` 2→4 on one M128×N3072×K1024 core passes eight independent integer/canary checks and thirteen mixed cached-FP16 checks, but median latency increases from 1.24554 to 1.24919 ms (30 ABBA blocks, 60 calls per mode). Reject this field change; no model trial or public port follows. The owner restored both original sessions and verified two fresh replies. [Raw result and scope](docs/benchmark-lfm450-sdk-grain4-primitive-20261104.json).
+
+The private row-major CPU scratch-layout variant also fails the speed screen: all 48 payload/scale comparisons pass, but hot latency is 0.59714 versus 0.58785 ms (1.58% slower), and pre-call cache-sweep latency is effectively tied at 1.21725 versus 1.21682 ms. Timings ran after serving restoration, using ordinary CPU RAM. Reject without a model trial; no public source or selected timing changes. [CPU screen](docs/benchmark-lfm450-row-major-scratch-20261104.json).
+
+## Gemma4 CPU screens closed — November 4, 2026
+
+The fresh five-flag profile still attributes about 98.3 ms of prefill to fused GELU packing. Two CPU-only candidates pass 64 numerical cases each but fail their speed screens. Denominator saturation improves the outlier-heavy fixture by only 4–6% and regresses the lower-magnitude fixture by about 13%. Interleaving quantization across the four scratch rows is effectively tied with the current loop. Both are rejected before any model run or production port. [All cases and retained timings](docs/benchmark-gemma4-closed-cpu-screens-20261104.json) · [Fresh phase profile](docs/benchmark-gemma4-side-querynorm-profile-20261104.json).
+
+## Gemma4 small gate and query normalization: public API — November 4, 2026
+
+Ten measured HTTP requests and all 19 serving checks pass at 128 input tokens, 64 output tokens and context 512. Native readiness proves 245 row transforms and 35 small-gate kernels, preserving 55 SDK projections, 35 fused aliases and both packed lookup fast paths. Decode retains the baseline execution path.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RKLLM / oNPU | Tokens/s, RKLLM / oNPU | memory(MB) |
+| :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
+| Gemma4 | E2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **599.06** / 642.49 | 11.12 / **11.40** | — / — |
+
+Prefill proxy is **213.67** / 199.22 tok/s. API TTFT improves 6.15% against the preceding worker cohort; this is a separate-worker comparison. All ten decode rates exceed 11.12 tok/s, with a 2.48% median lead. Prefill still needs 43.43 ms less latency. Independent RKLLM quality and model-maximum context remain unqualified. Earlier API replies and the 448-input + 64-output boundary reply match; streaming, cancellation and recovery pass.
+
+The first cached follow-up takes 363.97 ms versus 636.32 ms uncached, with identical tokens. This regresses from the preceding cohort's 183.67 ms. Only the first cached follow-up was measured; its cause and steady-state latency remain open. The app suite passes 530 tests and 30 subtests, with three skips; lint is clean. Original GPU residency is preserved, and final restoration is recorded with the batch evidence. [API measurements and cached regression](docs/benchmark-gemma4-side-querynorm-api-20261104.json) · [Executed sources](docs/benchmark-gemma4-side-querynorm-api-source-20261104.json).
+
+## Gemma4 small gate and query normalization — November 4, 2026
+
+One fresh reverse pair passes the3%TTFT/2%decode gates. The candidate uses the existing vector GELU kernel for the checked128×256auxiliary gate and the existing row dispatcher for four exact query-normalization sources. NPU commands and the qualified tile/packing recipe are fixed.
+
+| Backend cohort | TTFT (ms) | Prefill proxy (tok/s) | Decode (tok/s) |
+|---|---:|---:|---:|
+| Fresh public tile/pack control | 650.97 | 196.63 | 10.650 |
+| Private small-gate/query-norm candidate | **599.38** | **213.55** | 10.633 |
+| Published RKLLM | 599.06 | 213.67 | 11.12 |
+
+TTFT improves7.92%;decodechanges−0.16%. The candidate is0.32msabove the published target, effectivelytiedwithinvariation,notaverifiedwin. This is onepair,notcompleteABBA. All64savedfull-vocabularyvectors are independently rechecked bit-exact; allgeneratedsequences match. Prefillproves245rowtransforms/35smallgatekernels versus210/0control, with55SDK/35packs/35aliases/35attention8preserved;decode unchanged.
+
+The public port is default-off through `ONPU_CPU_SMALL_GELU_PREFILL=1` and `ONPU_CPU_QUERY_NORM_ROWS=1`; it passes58CPUtests(1skip),mypy295files,lint,and29new-testrechecks including overlap fallbacks. The freshpublic-onlymodelnowpasses:608.93msTTFT/210.21prefill/10.58decode,32fullvectorsandallIDsbitexact. APIqualificationisinprogress;selectedAPIremains186.97/11.40. The precedingbatchrestoredoriginalswithtwofreshreplies;newpublic/API/profileleaseisactive. [Publicmodel](docs/benchmark-gemma4-side-querynorm-public-model-20261104.json). [All trials, numerical artifacts and port evidence](docs/benchmark-gemma4-side-querynorm-model-20261104.json).
+
+## Gemma4 CPU packing and attention: public API — November 4, 2026
+
+The public recipe passes ten measured requests and all19servingchecks atcontext512. Readiness proves35batched packs,35prefetch packs and35attention8kernels in prefill andnone in decode, alongside55SDK/210rows/35aliases andbothpackedlookupfastpaths.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RKLLM / oNPU | Tokens/s, RKLLM / oNPU | memory(MB) |
+| :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
+| Gemma4 | E2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **599.06** / 684.59 | 11.12 / **11.40** | — / — |
+
+Prefill proxy is **213.67** / 186.97 tok/s. TTFT decreases2.25%from the preceding API cohort; separate-worker variation remains, while the private paired backend result independently supports the recipe. Allten measureddecode rates exceed11.12, with2.55%medianlead. Prefillstillneeds85.53mslesslatency; independentquality/modelmaximumareunqualified. PriorAPI and448+64boundaryreplies match, andcachedfollow-up/streaming/cancellation/recovery pass. App525tests/3skips/30subtests andlintpass. OriginalGPUresidentidle; the owner retained oneleaseforthefollowuppair,thenrestoredoriginalsessions/settings/selectionwithtwofreshreplies. [Full API evidence](docs/benchmark-gemma4-cpu-tiles-api-20261104.json) · [Executed sources](docs/benchmark-gemma4-cpu-tiles-api-source-20261104.json).
+
+## Gemma4 CPU packing and attention: private paired result — November 4, 2026
+
+Four fresh processes complete ABBA, with six measured128/64/context512requests each. Both pairs pass3%TTFT/2%decode gates: TTFT reductions5.68% and7.47%, decode changes−0.13%/+0.14%. All128full-vocabulary vectors and generated sequences are exact.
+
+| Backend cohort | TTFT (ms) | Prefill proxy (tok/s) | Decode (tok/s) |
+|---|---:|---:|---:|
+| Public packed-lookup controls | 664.19 | 192.72 | 10.608 |
+| Private combined CPU recipe | **632.93** | **202.23** | 10.611 |
+| Published RKLLM | 599.06 | 213.67 | 11.12 |
+
+The recipe combines SDK tanh packing with C4prefetch16/shared four-vector exp2/bounded quantization and eight-query attention tiles. Original NPU commands,55SDKcalls,210rowtransforms and35FFN aliases remain intact. Candidate prefill proves35batched packs,35prefetch packs and35attention8kernels; decode has none. This is a combined-recipe backend gain, still below both published rates in this backend harness. Selected API remains182.77prefill/11.42decode; those API rates cannot be mixed with these backend rates.
+
+The public port is opt-in through `ONPU_SWIGLU_BATCHED_PACK=1`, `ONPU_SWIGLU_C4_PREFETCH=16` and `ONPU_CPU_PREFILL_WIDE_TILE=1`, restricted to checked layouts/shapes. Public CPU checks pass42tests(4skips),mypy295files,lint and24independent packet/scale cases. The fresh public-only model now passes:625.71msTTFT/204.57prefill/10.63decode,32full-vocabularyvectors and allIDs exact,all native counts retained. The guarded API profile is now under isolated HTTP qualification;selectedAPIremains182.77/11.42. The preceding ABBA batch restored originals with two fresh replies;the new public/API lease remains active. [Public model](docs/benchmark-gemma4-cpu-tiles-public-model-20261104.json) · [All trials, exactness, paired gates and port evidence](docs/benchmark-gemma4-cpu-tiles-model-20261104.json).
+
+## Gemma4 packed-recipe phase profile — November 4, 2026
+
+A separate native diagnostic run completes two measured requests after three warmups, with generated token IDs matching the public packed backend. Counters exclude warmup. Per prefill request: fused GELU pack122.54ms, SDK projections100.23ms, CPUattention89.76ms and the main down-projectiongroup88.94ms. Decode is dominated by the wide output/projectiongroup37.19ms perstep. These are instrumented execution groups, not new speed results or independent gains to add together.
+
+The prepared attention query/channel variants pass128exact CPU cases. A private four-vector exp2/bounded-quantization extension for SDK tanh packing passes48packet/scale cases against the independent oracle. Component timings are now complete: attention8-query/channel2 is about8%faster, predicting only~1%requestgain. Shared exp2 alone regresseshidden6144; combined C4prefetch16+sharedexp2/boundedquant improves packing5.82→4.33ms(hidden6144) and9.60→6.36ms(hidden12288). A fresh combined-recipe ABBA now tests the model; production sources and selectedAPI182.77/11.42remain unchanged. [All CPU cases and trials](docs/benchmark-gemma4-cpu-tiles-packing-20261104.json). Source review rules out a proposed sliding-window guard change because the public wrapper already canonicalizes windows covering the allocated context. [Current phase evidence](docs/benchmark-gemma4-packed-profile-20261104.json).
+
+## Gemma4 packed lookup: public API — November 4, 2026
+
+The revised public main/side packed lookup profile passes ten measured requests and all 19 serving checks at context 512. Both helpers execute without fallback, with two native lookups per phase; SDK55, row210 and all35 fused FFN aliases remain proved.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RKLLM / oNPU | Tokens/s, RKLLM / oNPU | memory(MB) |
+| :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
+| Gemma4 | E2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **599.06** / 700.33 | 11.12 / **11.42** | — / — |
+
+Prefill proxy: **213.67** / 182.77 tok/s. TTFT is **8.41% lower** than the preceding API cohort; this is a separate-worker comparison. All ten decode measurements exceed 11.12 tok/s, with a 2.72% median lead. Prefill still needs 101.27 ms less latency. Independent RKLLM quality and model-maximum context remain unqualified.
+
+Previous API replies and the 448-input + 64-output boundary reply match exactly. Cached first reply is162.55ms versus727.31ms uncached; streaming, cancellation and recovery pass. Public backend separately matches all32×262144saved logits. GPU residency is preserved; simultaneous generation is unqualified. Both original sessions, options, settings and selection are restored, with two fresh replies; no board settings changed. [API measurements and native proof](docs/benchmark-gemma4-packed-api-20261104.json) · [Executed sources](docs/benchmark-gemma4-packed-api-source-20261104.json).
+
+## Gemma4 packed embedding follow-up — November 4, 2026
+
+The latest completed private combined-lookup backend screen uses exact packed lookups for both embedding tables. These figures are separate from the selected API cohort:
+
+| Gemma4 E2B cohort | TTFT (ms) | Prefill proxy (tok/s) | Decode (tok/s) |
+|---|---:|---:|---:|
+| Published RKLLM | 599.06 | 213.67 | 11.12 |
+| Previous SDK-fusion API | 764.61 | 167.41 | **11.23** |
+| Fresh SDK-fusion backend control | 776.32 | 164.88 | 10.375 |
+| Private combined-lookup backend candidate | 674.78 | 189.69 | 10.627 |
+| Revised public combined-lookup backend | 696.52 | 183.77 | 10.617 |
+
+The candidate reduces TTFT by **13.08%** against its fresh backend control. All 32 × 262,144 saved logits and generated sequences match. This is one reverse pair, not a complete ABBA comparison or API qualification; prefill still trails RKLLM. The API decode lead is small and needs repetition. Independent RKLLM quality and model-maximum context remain unqualified.
+
+Actual-checkpoint CPU tests match row and scaled bits across segment boundaries and active lengths 1/17/127/128. Main lookup reduces 128-row CPU time from 12.38 to 0.74 ms. Sixteen separate side-chunk wrappers are rejected as slower; one whole-table lookup reduces side lookup from 20.94 to 2.48 ms.
+
+The opt-in public `--cpu-q8-side-embedding` implementation adds explicit positive-zero canonicalization and source-weight, geometry and training fallback guards. It passes 10 CPU tests (1 skipped), mypy over 295 files, lint, four actual-checkpoint row cases and signed-zero/nonfinite/extreme-quant/invalid-ID oracles. The fresh public full-model test now passes: six measured requests give 696.52 ms TTFT / 183.77 prefill / 10.617 decode, with the fixed 32-vector hash, all token IDs, SDK/row/fusion proofs and both lookup fast paths without fallback. This is a separate source cohort; API qualification has since passed in the packed-lookup API cohort above. [Public backend report](docs/benchmark-gemma4-packed-public-model-20261104.json). Both original sessions were restored with two fresh replies after the completed batch. [Measurements, semantic correction and public-port evidence](docs/benchmark-gemma4-whole-embedding-20261104.json).
+
+## Gemma4 SDK fusion: public API — November 4, 2026
+
+The public flag and its guarded API profile both qualify. The fresh backend model matches all 32×262144 reference logits; the fresh HTTP worker completes ten measured 128/64/context512 requests and all 19 serving checks.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RKLLM / oNPU | Tokens/s, RKLLM / oNPU | memory(MB) |
+| :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
+| Gemma4 | E2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **599.06** / 764.61 | 11.12 / **11.23** | — / — |
+
+Prefill proxy is **213.67** / 167.41 tok/s. The API's median TTFT is 16.88% below the preceding 919.91 ms cohort, with identical deterministic replies; the paired backend ABBA separately establishes the recipe's repeatable gain. All ten measured decode requests exceed the published 11.12 tok/s reference in this worker, but the approximately 1% margin and independent output-quality qualification remain open. Prefill still needs 165.55 ms less latency to match the reference.
+
+Cached first reply is 162.85 ms versus 760.74 ms uncached, with identical tokens. Streaming, cancellation/recovery and 448-input plus 64-output replies pass, and the boundary reply matches the earlier API exactly. Native proof confirms 35 fused SDK blocks, 55 SDK projections, 210 row transforms, and 35 four-row packed-output aliases in prefill, with baseline decode. Context512, one worker and GPU residency only are qualified; model maximum and simultaneous generation remain open. Original sessions are restored with two fresh replies; the existing controller is preserved, and a new app process loads this profile. [Public model evidence](docs/benchmark-gemma4-sdk-gelu-public-model-20261104.json) · [Full API evidence](docs/benchmark-gemma4-sdk-gelu-api-20261104.json).
+
+## Gemma4 SDK-preserving FFN fusion — November 4, 2026
+
+The new combined recipe preserves the fast SDK projections while fusing dequantization, tanh-GELU and down-input packing. Four fresh backend processes complete ABBA order, with six measured128/64/context512requests each.
+
+| Mode | TTFT (ms) | Prefill proxy (tok/s) | Decode (tok/s) |
+| :--- | ---: | ---: | ---: |
+| Current public SDK + rows | 891.13 | 143.64 | 10.379 |
+| Combined private fusion | **768.86** | **166.48** | 10.375 |
+| Published RKLLM | 599.06 | 213.67 | 11.12 |
+
+The two pairs reduce TTFT by16.73% and13.65%; decode changes−0.34% and+0.26%, passing the fixed gates. All128full-vocabulary vectors and36generated sequences are exact. Candidates prove55SDKprojections,35fused packs/output aliases and35packs in teacher prefill; decode remains on the baseline. CPU48packet checks and NPU16operator/20FP16health checks also pass. This is a combined-recipe result, not attribution to one flag, and remains below RKLLM. The backend path is now ported behind the default-off `--fused-gelu-sdk-prefill` flag (with `--fused-gelu-ffn`). Both public CPU sources and ELF binaries match the private prototype exactly; 41 CPU tests, 3 skips and 45 subtests pass, as do mypy over 295 files and lint. The subsequent public-model/API qualification is complete and is reported in the SDK-fusion API section above; it measures 167.41 prefill / 11.23 decode tok/s. Original sessions are restored with two fresh replies. [Complete model and operator evidence](docs/benchmark-gemma4-sdk-gelu-model-20261104.json).
+
+## Gemma4 earlier row-preparation API — November 4, 2026
+
+The new checkpoint-guarded profile completes ten ordinary HTTP requests and all 19 serving checks at context 512. It uses the public SDK and row-preparation paths, with native execution proved before READY.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RKLLM / oNPU | Tokens/s, RKLLM / oNPU | memory(MB) |
+| :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
+| Gemma4 | E2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **599.06** / 919.91 | 11.12 / **11.20** | — / — |
+
+Prefill proxy: **213.67** / 139.14 tok/s. Nine of ten decode requests exceed the published reference, but the 0.74% median margin is within observed variation and is not a certified win. Prefill remains slower. The first cached reply is 170.75 ms versus 945.81 ms uncached, with identical tokens. Streaming, cancellation/recovery and the 448-input plus 64-output boundary pass. The 4.75 GiB admission budget has a separate 2 GiB reserve and requires the exact hash, geometry and recipe. Original GPU residency is preserved; simultaneous generation, independent quality and model maximum remain unqualified. Original sessions are restored with two fresh replies; the existing controller is preserved and a new app process loads this profile. [Full API, execution-proof and memory evidence](docs/benchmark-gemma4-api-20261104.json).
+
+## Gemma4 public row preparation: paired result — November 4, 2026
+
+Four fresh public-backend processes complete ABBA order, with 24 measured 128-input/64-output requests at context 512. The existing `--cpu-exact-rows` flag is the only difference; SDK prefill and all other runtime settings are fixed.
+
+| Mode | TTFT (ms) | Prefill proxy (tok/s) | Decode (tok/s) |
+| :--- | ---: | ---: | ---: |
+| SDK control | 998.55 | 128.19 | 10.366 |
+| Public row preparation | **897.13** | **142.68** | 10.361 |
+| Published RKLLM | 599.06 | 213.67 | 11.12 |
+
+TTFT improves 7.47% and 11.25% in the two pairs; decode changes −0.26% and +0.07%, passing the predeclared gates. All 128 full-vocabulary vectors (32 per process) and 36 generated sequences, including warmups, match exactly. Both candidate serving and teacher prefill prove 210 rewritten calls; controls and decode prove zero. Bold compares the two oNPU modes; RKLLM remains faster in both phases. API, independent quality and model-maximum qualification remain open. Original sessions are restored with two fresh replies. [Complete public ABBA evidence](docs/benchmark-gemma4-public-rows-abba-20261104.json).
+
+## Gemma4 normalization row preparation — November 4, 2026
+
+The SDK-plus-row candidate measures **899.16 ms TTFT / 142.36 prefill-proxy tok/s / 10.37 decode tok/s** across six 128-input/64-output requests at context 512. All 32×262144 logits and generated sequences match exactly. Both serving prefill and the full-logit teacher prove 210 rewritten calls, with no decode rewrites. The earlier SDK cohort measured 997.53 ms; this 9.86% difference is a separate-cohort screen, with fresh paired qualification still pending. It remains below RKLLM's 213.67 prefill / 11.12 decode tok/s.
+
+The seven reviewed source hashes and fixtures are now ported to the existing opt-in `--cpu-exact-rows` path. All seven public binaries match the measured prototype byte-for-byte. CPU checks pass: 59 tests, 2 skips and 45 subtests; mypy checks 295 source files and lint passes. The full-model timings retain their prototype source epoch; fresh public-path model/API timings, independent quality and model-maximum context remain open. Original sessions are restored with two fresh replies. [CPU evidence](docs/benchmark-gemma4-norm-rows-cpu-20261104.json) · [Model, port and validation evidence](docs/benchmark-gemma4-norm-rows-model-20261104.json).
+
+## Gemma4 explicit-scale GQA CPU screen — rejected, November 4, 2026
+
+Reusing K/V loads across eight query heads at Gemma4's score scale1.0 passes24bit-exact cases, including partial rows and poisoned future cache entries. Isolated128-row CPU timing is slower:2.027→2.182ms at head width256 and3.752→4.096ms at512. Reject before a model trial; no attention default changes. [Exactness and paired component timings](docs/benchmark-gemma4-gqa-scale1-20261104.json).
+
+## Gemma4 SDK prefill selection — November 4, 2026
+
+Selecting the existing qualified SDK path for55prefill projections reduces median TTFT from1075.97to997.53ms (**7.29%lower**) in a fresh candidate/control pair under one lease. Prefill proxy is118.96→128.32tok/s; decode is10.325→10.374tok/s. Each mode has six measured128/64/context512requests after three warmups. All32×262144logits and generated sequences are exact; SDKcalls are55in candidate prefill,0in control anddecode.
+
+This is one pair,not a completeABBA/confidence qualification. It remains belowRKLLM213.67prefill/11.12decode; ordinaryAPI/independentquality/modelmaximum remainopen and selecteddatedrows stayunchanged. Original sessions are restored with two fresh replies. [Raw pair,source and numerical evidence](docs/benchmark-gemma4-sdk-runtime-20261104.json) · [Updated native profile](docs/benchmark-gemma4-runtime-profile-20261104.json).
+
+## Gemma4 combined runtime recipe — November 4, 2026
+
+The current backend recipe completes six measured128/64/context512requests at **1140.22ms TTFT /112.26prefill-proxy tok/s /10.38decode tok/s**. All32×262144logits and generated sequences match the established control exactly. Native execution proves111prefill/87decode output borrows, static-prefill variables[], and scalar decode with no Tensor input roots. The recipe enables existing guarded transfer/CPU-token/static-prefill/scalar-loop options.
+
+The earlier current-source control measured1163.01ms/7.97decode; cohorts and observed CPU frequencies differ, so the apparent30%decode increase is not a controlled causal estimate. The candidate remains below published RKLLM213.67prefill/11.12decode and does not replace the dated selected146.53/9.58row or combine its prefill with another cohort's decode. Paired measurement,ordinary API,independent quality and model maximum remain open. Original sessions are restored with two fresh replies. [Full numerical,placement,clock and timing evidence](docs/benchmark-gemma4-runtime-recipe-20261104.json).
+
+## Gemma4 GPU INT8 output-head screen — rejected, November 4, 2026
+
+A signed INT8/INT32 GPU GEMV at245760×1536 passes four full-output integer checks (random,zero,alternatingextremes,all127). Resident-buffer median is19.35ms; including CPUinput/output is31.56ms. This exceeds the separate NPUhead primitive's roughly13ms, so reject this GPUplacement implementation. These are synthetic component cohorts, not a matched engine/model comparison. Both serving sessions remain ready with options/selection preserved; no NPU lease was needed. [GPU evidence](docs/benchmark-gemma4-gpu-int8-head-20261104.json).
+
+## Gemma4 narrow output-head chain primitive — November 4, 2026
+
+At the separately qualified8128-columns-per-core width, ten original INT8 tiles can run as one three-core PC chain. Eight changed-input integer/canary checks and thirteen mixed cached-FP16 checks pass. Median total primitive time is14.479ms for ten ordinary Python runtime calls versus12.147ms for one chain (16.11%lower). This control includes Python overhead, unlike native model replay; a C-to-C submission comparison is required before estimating model benefit. No full-model/quality/API win or production change. Original sessions are restored with two fresh replies. [Primitive evidence and limits](docs/benchmark-gemma4-head-narrow-chain-primitive-20261104.json). The follow-up C-to-C comparison passes all checks and measures13.125→12.056ms (8.14%lower,1.07msabsolute), below the predeclared10%primitive threshold for integration. Keep the chain private; this does not close the model gap. A prior C-wrapper compilation failure is retained separately. [Native comparison](docs/benchmark-gemma4-head-native-chain-20261104.json).
+
+## Gemma4 control INT8→FP16 diagnostic — November 4, 2026
+
+A control-only test saves the first failing transition: FP16 is exact before INT8; the original M1/N24576/K1536 INT8 tile is integer-exact, but the next cached M1/N192/K512 FP16 output differs in all192words (maximum absolute error0.0078125). Full actual/reference arrays are saved. Its symptom resembles the documented per-core8192 mixed-precision hazard atK1024; this extends the observation toK1536, without establishing a cause or an INT8-only Gemma4 model failure. No chain or timing executes; raw report remains failed. Original sessions are restored with two fresh replies. [Saved arrays and interpretation](docs/benchmark-gemma4-int8-fp16-transition-20261104.json). A separate smaller-width qualification (totalN24384,8128/core,K1536) passes ten integer tiles and all eleven saved FP16 transitions. This is a primitive compatibility result, not a timing or model win. [Narrow transition](docs/benchmark-gemma4-narrow-transition-20261104.json).
+
+## Gemma4 output-head chain primitive — stopped, November 4, 2026
+
+CPU preflight verifies30original INT8 bodies and bounded PC links. Hardware stops after the ten-call unmodified control: its INT32 output/canary passes, but the following cached-FP16 health check fails. The chained candidate never executes and no timing result exists. Preserve the failed/incomplete report and stop further chain work pending control-transition diagnosis; no runtime/default or selected row changes. Original sessions are restored with two fresh replies. [Failure scope](docs/benchmark-gemma4-head-chain-primitive-20261104.json).
+
+## Gemma4 raw GELU fusion — rejected, November 4, 2026
+
+Broader fusion passes32exact CPU packet/scale cases and cuts the linked ordinary-RAM CPU chain by46.78%at width6144 and65.46%at12288. In the complete model, however, candidate median TTFT is1184.82ms versus1163.01ms for the preceding control (1.88%slower); decode is7.992 versus7.973tok/s. All32×262144logits and generated sequences match exactly, with35raw GELU calls proved in both phases. The first control was reused across leases; the unstarted reverse pair is skipped for futility. Reject production promotion and retain all measured losses. Original sessions are restored with two fresh replies. [CPU evidence](docs/benchmark-gemma4-raw-gelu-cpu-20261104.json) · [Model evidence](docs/benchmark-gemma4-raw-gelu-model-20261104.json).
+
+## Gemma4 GELU full-model screen — rejected, November 4, 2026
+
+The first fresh-process control/candidate pair completes twelve measured128/64/context512 requests. Median TTFT falls only1.11% (1163.01→1150.11ms), below the predeclared3%minimum in each pair; decode is7.973/7.995tok/s. All32×262144full-vocabulary vectors and every generated sequence are bit-exact. Candidate prefill proves35pooled GELU calls; decode kernels are unchanged. Stop the unstarted reverse pair for futility and reject standalone promotion. Original sessions are restored with two fresh replies. This is no RKLLM win and leaves selected rows unchanged. [Model and numerical evidence](docs/benchmark-gemma4-gelu-model-20261104.json).
+
+## Gemma4 current native profile — November 4, 2026
+
+A current-source diagnostic completes three warmups and two measured 128/64 requests at context512, exporting the generated CPU kernels. Unlike the old selected cohort, CPU pooling and prefill workers are active. Native prefill costs per measured request include GELU 210.96 ms, CPU attention 132.94 ms, quantization 118.47 ms and the 12288×1536 NPU projection family 187.49 ms. These are instrumented diagnostic costs; selected performance rows remain unchanged. Persistent-worker reuse alone saves 2–5% in CPU components. Combining it with the existing guarded exact exp2 shortcut passes 40 bit-exact cases and reduces full128-row ordinary-RAM GELU from 1.112→0.663 ms (depth6144) and 2.183→1.331 ms (depth12288), about39–40%. This is a private component candidate; full-model numerical/performance and serving qualification remain pending. [CPU candidate](docs/benchmark-gemma4-gelu-cpu-20261104.json). Both original sessions are restored and two fresh replies verified. [Profile and source inventory](docs/benchmark-gemma4-current-profile-20261104.json).
+
+## Latest selected model timings — November 4, 2026
+
+Pairs are **RKLLM / oNPU**; bold marks the better measured median. These are dated measured candidates at 128 uncached input tokens, 64 actual output tokens and context 512. Selected median rates lead both references on **18/21 models**. They do not establish matched RKLLM quality or current-source performance for every row. Gemma3n uses the new cached-ready API3 cohort (9/10 prefill and 10/10 decode requests lead); other measured source epochs are retained. Gemma4 and DeepSeekOCR use the current November 5 API cohorts; all ten requests per model lead both published rates. DeepSeekOCR passes the separately reported text-likelihood screens while its legacy logit-distance gate remains failed. Memory is omitted where a comparable measurement is unavailable.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
+| Qwen2 | 0.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 145.90 / **141.62** | 41.58 / **48.78** | — / — |
+| MiniCPM4 | 0.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 135.29 / **130.07** | 45.34 / **57.56** | — / — |
+| Qwen3 | 0.6B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 199.09 / **184.83** | 32.91 / **40.48** | — / — |
+| TinyLLAMA | 1.1B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 243.93 / **235.18** | 24.43 / **27.04** | — / — |
+| Qwen2.5 | 1.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 378.31 / **355.97** | 16.69 / **17.42** | — / — |
+| RWKV7 | 1.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 634.34 / **563.90** | 13.82 / **15.12** | — / — |
+| InternLM2 | 1.8B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 380.14 / **339.19** | 15.45 / **16.16** | — / — |
+| Gemma2 | 2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 598.41 / **543.21** | 10.37 / **10.68** | — / — |
+| Gemma3n | 2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 1124.51 / **1051.50** | 9.91 / **10.64** | — / — |
+| TeleChat2 | 3B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 618.48 / **536.70** | 10.18 / **10.45** | — / — |
+| Phi3 | 3.8B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 1017.28 / **748.45** | 7.45 / **7.68** | — / — |
+| MiniCPM3 | 4B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **1408.49** / 3503.60 | **5.94** / 5.42 | — / — |
+| ChatGLM3 | 6B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **1352.94** / 2298.50 | **4.98** / 4.32 | — / — |
+| Qwen3-VL | 2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 383.62 / **361.86** | 14.98 / **16.08** | — / — |
+| DeepSeekOCR | 3B(A570M) | W8A8 / INT8 dense and expert projections + FP32 helpers | 128 | 64 | 701.21 / **617.63** | 31.60 / **37.24** | — / — |
+| Qwen3.5 | 0.8B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 587.74 / **427.96** | 27.05 / **30.94** | — / — |
+| Qwen3.5 | 2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 776.95 / **544.88** | 13.59 / **14.39** | — / — |
+| Qwen3.5 | 4B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 2068.88 / **1263.09** | 6.22 / **6.48** | — / — |
+| Gemma4 | E2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 599.06 / **479.08** | 11.12 / **11.37** | — / — |
+| LFM2.5-VL | 450M | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **102.74** / 105.85 | 62.16 / **69.68** | — / — |
+| Spark-X2.5 | 1.7B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 386.23 / **351.24** | 15.61 / **15.81** | — / — |
+
+Prefill proxy is `128000 / median TTFT(ms)`; VLM rows below measure the text decoder.
+
+| Model | Size | Prefill proxy(tok/s), RKLLM / oNPU |
+| :--- | :---: | ---: |
+| Qwen2 | 0.5B | 877.31 / **903.82** |
+| MiniCPM4 | 0.5B | 946.12 / **984.11** |
+| Qwen3 | 0.6B | 642.93 / **692.53** |
+| TinyLLAMA | 1.1B | 524.74 / **544.27** |
+| Qwen2.5 | 1.5B | 338.35 / **359.58** |
+| RWKV7 | 1.5B | 201.78 / **226.99** |
+| InternLM2 | 1.8B | 336.72 / **377.37** |
+| Gemma2 | 2B | 213.90 / **235.64** |
+| Gemma3n | 2B | 113.83 / **121.73** |
+| TeleChat2 | 3B | 206.96 / **238.50** |
+| Phi3 | 3.8B | 125.83 / **171.02** |
+| MiniCPM3 | 4B | **90.88** / 36.53 |
+| ChatGLM3 | 6B | **94.61** / 55.69 |
+| Qwen3-VL | 2B | 333.66 / **353.73** |
+| DeepSeekOCR | 3B(A570M) | 182.54 / **207.24** |
+| Qwen3.5 | 0.8B | 217.78 / **299.09** |
+| Qwen3.5 | 2B | 164.75 / **234.91** |
+| Qwen3.5 | 4B | 61.87 / **101.34** |
+| Gemma4 | E2B | 213.67 / **267.18** |
+| LFM2.5-VL | 450M | **1245.86** / 1209.23 |
+| Spark-X2.5 | 1.7B | 331.41 / **364.43** |
+
+Remaining selected timing gaps: LFM2.5-VL prefill, MiniCPM3 and ChatGLM3. Spark-X2.6 variants and LFM3 remain additional pending work. Independent quality and model-maximum contexts remain open; MiniCPM3 has a failed independent quality screen. [Per-model source cohorts and qualification](docs/benchmark-model-status.json) · [Remaining-gap evidence](docs/benchmark-remaining-gap-index-20261105.json).
+
+## Hugging Face download ranking — November 5, 2026
+
+The selected rows above, reordered by Hugging Face downloads in descending order. `Downloads` is the public API's trailing-30-day count; `All-time` is cumulative. Checkpoints are the catalog candidates in `docs/benchmark-catalog.json`; downloaded variants may differ from the measured checkpoint. This ranking is informational and does not replace the measured ordering above. Pairs remain **RKLLM / oNPU**; bold marks the better measured median.
+
+| # | Model | Size | Hugging Face checkpoint | Downloads (30d) | All-time | TTFT (ms) | Decode (tok/s) | Prefill (tok/s) |
+|--:|:---|:---:|:---|---:|---:|---:|---:|---:|
+| 1 | Qwen3 | 0.6B | `Qwen/Qwen3-0.6B` | 22,322,522 | 259,221,832 | 199.09 / **184.83** | 32.91 / **40.48** | 642.93 / **692.53** |
+| 2 | Qwen3.5 | 4B | `Qwen/Qwen3.5-4B` | 5,899,832 | 56,643,633 | 2068.88 / **1263.09** | 6.22 / **6.48** | 61.87 / **101.34** |
+| 3 | Qwen2.5 | 1.5B | `Qwen/Qwen2.5-1.5B-Instruct` | 4,681,341 | 226,953,532 | 378.31 / **355.97** | 16.69 / **17.42** | 338.35 / **359.58** |
+| 4 | Qwen3.5 | 0.8B | `Qwen/Qwen3.5-0.8B` | 3,670,721 | 23,386,919 | 587.74 / **427.96** | 27.05 / **30.94** | 217.78 / **299.09** |
+| 5 | Qwen3.5 | 2B | `Qwen/Qwen3.5-2B` | 3,388,358 | 21,582,850 | 776.95 / **544.88** | 13.59 / **14.39** | 164.75 / **234.91** |
+| 6 | Gemma4 | E2B | `google/gemma-4-E2B-it` | 3,238,301 | 23,520,622 | 599.06 / **479.08** | 11.12 / **11.37** | 213.67 / **267.18** |
+| 7 | DeepSeekOCR | 3B(A570M) | `deepseek-ai/DeepSeek-OCR` | 2,013,148 | 38,411,253 | 701.21 / **617.63** | 31.60 / **37.24** | 182.54 / **207.24** |
+| 8 | Qwen3-VL | 2B | `Qwen/Qwen3-VL-2B-Instruct` | 1,281,218 | 219,730,055 | 383.62 / **361.86** | 14.98 / **16.08** | 333.66 / **353.73** |
+| 9 | TinyLLAMA | 1.1B | `TinyLlama/TinyLlama-1.1B-Chat-v1.0` | 946,492 | 51,282,461 | 243.93 / **235.18** | 24.43 / **27.04** | 524.74 / **544.27** |
+| 10 | Phi3 | 3.8B | `microsoft/Phi-3-mini-4k-instruct` | 324,402 | 31,891,587 | 1017.28 / **748.45** | 7.45 / **7.68** | 125.83 / **171.02** |
+| 11 | Qwen2 | 0.5B | `Qwen/Qwen2-0.5B-Instruct` | 246,749 | 9,043,698 | 145.90 / **141.62** | 41.58 / **48.78** | 877.31 / **903.82** |
+| 12 | Gemma2 | 2B | `google/gemma-2-2b-it` | 135,085 | 12,192,679 | 598.41 / **543.21** | 10.37 / **10.68** | 213.90 / **235.64** |
+| 13 | LFM2.5-VL | 450M | `LiquidAI/LFM2.5-VL-450M` | 49,133 | 1,106,006 | **102.74** / 105.85 | 62.16 / **69.68** | **1245.86** / 1209.23 |
+| 14 | ChatGLM3 | 6B | `THUDM/chatglm3-6b` | 37,820 | 6,339,351 | **1352.94** / 2298.50 | **4.98** / 4.32 | **94.61** / 55.69 |
+| 15 | Gemma3n | 2B | `google/gemma-3n-E2B-it` | 36,481 | 3,986,814 | 1124.51 / **1051.50** | 9.91 / **10.64** | 113.83 / **121.73** |
+| 16 | MiniCPM3 | 4B | `openbmb/MiniCPM3-4B` | 10,669 | 598,730 | **1408.49** / 3503.60 | **5.94** / 5.42 | **90.88** / 36.53 |
+| 17 | MiniCPM4 | 0.5B | `openbmb/MiniCPM4-0.5B` | 8,353 | 338,857 | 135.29 / **130.07** | 45.34 / **57.56** | 946.12 / **984.11** |
+| 18 | InternLM2 | 1.8B | `internlm/internlm2-chat-1_8b` | 6,350 | 355,932 | 380.14 / **339.19** | 15.45 / **16.16** | 336.72 / **377.37** |
+| 19 | Spark-X2.5 | 1.7B | `XHToken/Spark-X2.5-1.7B` | 2,447 | 13,350 | 386.23 / **351.24** | 15.61 / **15.81** | 331.41 / **364.43** |
+| 20 | TeleChat2 | 3B | `Tele-AI/TeleChat2-3B` | 823 | 248,254 | 618.48 / **536.70** | 10.18 / **10.45** | 206.96 / **238.50** |
+| 21 | RWKV7 | 1.5B | `RWKV/RWKV7-Goose-World3-1.5B-HF` | 279 | 7,011 | 634.34 / **563.90** | 13.82 / **15.12** | 201.78 / **226.99** |
+
+Counts were queried from `https://huggingface.co/api/models/<repo>?expand[]=downloads&expand[]=downloadsAllTime` on 2026-11-05.
+
+## LFM2.5-VL 450M current baseline and rejected decode-wait pair — November 3, 2026
+
+A fresh stock API baseline completes 10 requests and 18 checks at context 512: median **1071.78 prefill-proxy / 69.95 decode tok/s**. It does not replace the selected dated 1209.23 / 69.68 row.
+
+| Paired mode | Prefill proxy (tok/s) | Decode (tok/s) | Status |
+| :--- | ---: | ---: | :--- |
+| Control | 1096.65 | 69.689 | 10 requests completed |
+| Decode-wait candidate | 1099.85 | 69.720 | Timing candidate rejected |
+| Published RKLLM | 1245.86 | 62.16 | Reference |
+
+All eight warmups, 20 measured requests and two 64×65536 output checks completed; both modes are bit-exact and their argmax tokens match the API text. The saved report nevertheless ends invalid with HTTP 500 on a later one-token cached check: its diagnostic guard expected a decode wait event although no decode loop ran. Independent block analysis shows about 0.3% TTFT change and near-zero decode difference, with the five-block bootstrap interval spanning −10.57% to +14.08%; reject and preserve the raw failure. This is not a numerical failure or a model win.
+
+The separate CPU interleaved-quantization prototype passes 48 exact packet/scale cases; hot timing changes 0.59734→0.58919 ms and the pre-call cache-sweep timing 1.24190→1.23300 ms. These small ordinary-CPU-RAM component results are rejected before hardware/model timing; they are not DMA-mapped and do not establish a model benefit. A prior synthetic width-3072 GPU FFN helper result does not establish behavior of the current width-4608 CPU packer. The follow-up native phase profile is now recorded below; selected LFM rows remain unchanged. [Baseline, rejected pair, exact arrays, CPU screen and restoration](docs/benchmark-lfm450-current-investigation-20261103.json).
+
+## LFM2.5-VL current phase profile — November 3, 2026
+
+A fresh instrumented context-512 diagnostic (3 warmups, 3 measured 128/64 requests) has median 103.666 ms TTFT, 1234.73 prefill-proxy tok/s and 69.491 decode tok/s. Native C prefill spans 99.071–115.853 ms across requests; Python-inclusive native-call overhead is about 0.305–0.465 ms. The dominant measured native prefill families are the 9216×1024 SDK gate (16.38–20.27 ms), CPU SwiGLU packing (15.20–17.11 ms), and 1024×2048 projection (12.62–15.06 ms). Timers are inclusive and overlap, so do not add them. This is diagnostic evidence, not an unprofiled candidate or a replacement for the selected dated row.
+
+A private CPU flat-pointwise prototype passes 16 exact checks across four generated C sources, including finite, zero, nonfinite and overlap-fallback cases. Isolated ordinary-RAM component timings after restoration are F16 conversion 0.03175→0.02900 ms, add2 0.07173→0.03978 ms, add4 0.10196→0.05287 ms, and copy 0.02778→0.02147 ms. Inventory counts imply about 1.34 ms of component savings, not a model-level result; these buffers are not DMA-mapped and no public code changed. [Profile, source pins and CPU evidence](docs/benchmark-lfm450-current-phase-profile-20261103.json).
+
+## LFM2.5-VL flat CPU pointwise model screen — rejected, November 3, 2026
+
+In a same-resident 20-block ABBA screen (40 requests per mode), parallel pointwise loops changed median TTFT from 114.398 to 110.423 ms (3.475% lower) and decode from 69.533 to 69.326 tok/s (0.297% lower). The 100,000-resample block bootstrap 95% CI for mean relative TTFT saving is −3.023% to +7.621%, so the predeclared positive-CI gate fails and the candidate is not promoted. Both prefill medians remain below published RKLLM 1245.86 tok/s; both decode medians exceed 62.16 tok/s.
+
+All 93 checks pass, including full 64×65536 logit arrays bit-exact between modes, 64 distinct vectors per mode, decoded argmax agreement, cache/448-token boundary, and cancellation/recovery. Every candidate request used the parallel selector for all 39 source calls with no fallback; control used all serial calls. No NPU command, arithmetic, decode wait or coherency behavior changed. Keep this private and disabled; the selected dated row and fresh stock baseline remain unchanged. [Raw paired results, analysis, exact arrays and restoration](docs/benchmark-lfm450-flat-pointwise-screen-20261103.json).
+
+## LFM2.5-VL GPU packing primitive — rejected, November 4, 2026
+
+The M128/hidden4608 pack kernel is bit-exact on six changed inputs, five downstream INT32 cases and 13 cached-FP16 health checks per run. With corrected DMA-BUF `HOST_NO_ACCESS` handling, CPU takes 1.429 ms and GPU 2.363 ms total; an LWS sweep at 32/64/128/256 remains slower, with the best GPU case 2.262 ms versus 1.471 ms CPU. Ownership synchronization and output readback are included in total timing. The earlier no-`HOST_NO_ACCESS` import run is retained separately. Allocations were cacheable in all cases; no cacheability change explains the results.
+
+This is a packing primitive only. Generated GPU sources were reconstructed from the pinned template and verified against runtime hashes; generated CPU C files with earlier dynamic pool addresses were overwritten, so the report does not claim every C artifact was retained. Reject model integration; no public port, default or selected-row change. [Exactness, timings, source hashes and artifact caveat](docs/benchmark-lfm450-gpu-pack-primitive-20261104.json).
+
+## Latest public backend result: Gemma3n — November 3, 2026
+
+The public-only context-512 backend recipe completed ten measured requests after three warmups. All 32×262144 full-vocabulary vectors and all 13 generated 64-token sequences (including warmups) match the reference SHA. Every measured request beats the published rates in both phases. Pairs below are RKLLM/oNPU. This is a backend-model published-reference comparison; the separate API v3 cohort below fixes the v2 cached-continuation cold path, but UI/deployment qualification and independent RKLLM-quality qualification remain open.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT (ms) | Tokens/s | memory (MB) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| Gemma3n | 2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 1124.51 / **1056.73** | 9.91 / **10.56** | — / — |
+
+Prefill proxy (128000 / median TTFT): 113.83 / **121.13** tok/s, RKLLM/oNPU. The candidate uses the original embedding (packed Q8 off), exact row transforms, static row block 8, 20 dense tanh-GELU packs and 20 aliases per phase, one sparse lookup in decode, and 208 decode event-wait scopes. NPU-resident packed weights after prepare are 2,441,674,752 bytes; peak process RSS is 6,114,250,752 bytes. These measure different memory scopes and do not establish a memory winner. The owner is terminal/restored with two fresh original replies; GPU residency, original options/settings/selection and stock host settings are preserved. The checkpoint-specific backend profile key is registered; the separate API v3 functional cohort is reported below, but no UI/deployment qualification or selected-row promotion is made. [Full model report](docs/benchmark-gemma3n-production-model-20261103.json) · [CPU port validation and ELF equivalence](docs/benchmark-gemma3n-production-port-20261103.json).
+
+## Gemma3n production API v2 history — cached cold-path failure
+
+This v2 source epoch completed two production API workers: 20 measured uncached requests and 38 functional checks. Its slow first cached continuation is preserved as a failure and is superseded by the v3 cached-ready test below; do not pool source epochs. The outputs match across workers; the 448-token prompt plus 64-token reply boundary, streaming, cancellation and recovery checks pass. All 20 requests exceed the published prefill and decode rates.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT (ms) | Tokens/s | memory (MB) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| Gemma3n | 2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 1124.51 / **1030.14** | 9.91 / **10.62** | — / — |
+
+Prefill proxy (128000 / pooled median TTFT): 113.83 / **124.26** tok/s, RKLLM/oNPU. Worker A measures 123.93 / 10.632 prefill/decode tok/s; Worker B measures 125.00 / 10.619. However, the first cached one-token continuation takes 15.35 s and 16.16 s despite reusing 127 of 128 prompt tokens; uncached one-token controls take about 1.05 s. The current investigation points to an unwarmed `greedy_rollout` Tensor-input path; warm it and require a positive cached native trace before serving promotion. API profile registration exists, but no UI/default promotion is made. Independent quality and model-maximum context remain unqualified. Both API owners restored original sessions with two fresh replies; v1 metadata and RAM-admission failures remain recorded. [API reports, failures, memory correction and source hashes](docs/benchmark-gemma3n-api-results-20261103.json) · [Integration and preflight details](docs/benchmark-gemma3n-api-integration-20261103.json).
+
+## Gemma3n production API v3 — cached prefix ready, deployment qualification pending
+
+API v3 runs one fresh context-512 text worker with temperature 0. Its ten measured uncached requests all produce 64 tokens and match the prior API worker responses; 19 functional checks pass, including the 448+64 boundary, streaming, cancellation/recovery, and exact cached native execution. V3 is a new source epoch and its timings are not pooled with v2.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT (ms) | Tokens/s | memory (MB) |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| Gemma3n | 2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 1124.51 / **1051.50** | 9.91 / **10.64** | — / — |
+
+Prefill proxy (128000 / median TTFT): 113.83 / **121.73** tok/s, RKLLM/oNPU. Nine of ten prefill requests and all ten decode requests exceed the published rates; the first measured prefill request is below reference. The formerly cold cached one-token continuation now takes 151 ms with 127/128 prompt tokens cached and exact native-prefix readiness (four warm calls, three native runs); the uncached one-token prompt takes 1076 ms. V2’s 15–16 second cached-followup result remains in its distinct source epoch and is not combined with v3.
+
+This is functional context-512 API evidence, not independent RKLLM quality, model-maximum, visual, or main-8091 deployment qualification. The v3 owner is restoring; no default, UI qualification, or selected main-table row is promoted. [V3 API report, source hashes and restored-v1/v2 history](docs/benchmark-gemma3n-api-cached-ready-20261103.json).
+
+## Gemma3n decode event-wait comparison — November 3, 2026
+
+In one same-resident process, enabling `ONPU_DECODE_HOST_WFE` yields median decode of 10.252 tok/s versus 9.409 control (+8.954%); TTFT improves 1.389%. All five ABBA block gains are positive, with a 95% block-bootstrap interval of +5.285% to +9.950%. Both lookup-selector paths match the 32×262144 teacher and all 23 generated 64-token sequences. This is a single-process result, not API qualification or a general RKLLM win.
+
+| Mode | Requests | Prefill proxy (tok/s) | Decode (tok/s) | Median TTFT (ms) | Wait scopes |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Control | 10 | 114.651 | 9.409 | 1116.43 | 0 |
+| Event-wait candidate | 10 | 116.266 | 10.252 | 1100.92 | 160 |
+| Published RKLLM | — | 113.83 | 9.91 | 1124.51 | — |
+
+The candidate selector took its selected fast path on every measured request; wait policy restored after each request. Three-worker mean CPU time changes 20.978→19.576 s, but event-wait can still consume CPU time, so this does not identify power, scheduler, or throttling cause. Raw NPU clock was 1000000000 Hz before and 800000000 Hz after the first measured request, then 800000000 Hz before/after the remaining 19; stock adaptive governors remained in place. The owner is terminal/restored with two fresh replies; original sessions, settings and selection were preserved. No UI/API qualification or selected-row change. [Full evidence and raw clocks](docs/benchmark-gemma3n-event-wait-20261103.json).
+
+
+## Gemma3n production CPU ports — CPU validation complete
+
+The optional public exact-row, sparse-lookup and dense tanh-GELU/upload paths are implemented behind default-off controls. CPU validation reports **186 passed, 8 skipped, 45 subtests**, with mypy (295 files) and Ruff passing. All 12 public ELF outputs match their qualified private counterparts exactly. These CPU checks validate behavior and generated binaries; full-model evidence is reported separately above, and API qualification remains pending.
+
+
+
+
+## Gemma3n same-resident sparse-lookup comparison — November 3, 2026
+
+A single process alternated the original sparse embedding lookup and the exact-layout CPU generated-C lookup while keeping model weights resident. Both modes match the original 32×262144 teacher SHA and all 23 generated 64-token sequences (three warmups plus 20 measured requests). The five-block ABBA analysis passes its within-process gates: median decode gain 3.657%, TTFT regression −3.278%, and 95% block-bootstrap interval +0.623% to +9.274%. One of five blocks loses 2.380%, and this does not establish process-level repeatability.
+
+| Mode | Requests | Prefill proxy (tok/s) | Decode (tok/s) | Median TTFT (ms) |
+| :--- | ---: | ---: | ---: | ---: |
+| Original lookup | 10 | 104.23 | 8.729 | 1228.05 |
+| Exact-layout lookup | 10 | 107.76 | 9.048 | 1187.79 |
+| Published RKLLM | — | 113.83 | 9.91 | 1124.51 |
+
+Both candidate medians remain below the published rates. Selector counters prove 63 selected-path hits and zero alternate-path hits on every measured request. The NPU clock was 1000000000 Hz before and after all 20 measured requests. The post-measurement CPU/NPU temperatures were 81.307/74.846 °C; this snapshot does not prove thermal throttling. The owner is terminal/restored with two fresh original replies; original sessions, settings, selection and stock host settings are preserved. No API or default promotion. [Reports, block analysis, source hashes, clock readings, and CPU evidence](docs/benchmark-gemma3n-sparse-lookup-20261103.json).
+
+The component CPU check remains separate: 49 exact real-GGUF/layout/extreme-scale cases and 1.355→0.118 ms, measured during NPU serving restoration. It is not isolated timing evidence or a model claim. Packed embedding remains off and the high-level embedding/downstream graph stays unchanged. The completed `ONPU_DECODE_HOST_WFE` comparison is summarized above; it remains single-process evidence without UI/API qualification.
+
+
+## Gemma3n prefill-only fusion — rejected after one pair, November 3, 2026
+
+Control A and candidate A each completed three measured requests. All 64 full-vocabulary vectors and 12 generated sequences match the original teacher. Candidate TTFT improves 3.63% (1128.82→1087.87 ms), while decode changes −0.2811% (9.808→9.781 tok/s), missing the required 3% decode gain. The futility stop skipped candidate B and control B; this is not ABBA or a promoted result.
+
+| Process | Prefill proxy (tok/s) | Decode (tok/s) | Median TTFT (ms) |
+| :--- | ---: | ---: | ---: |
+| Control A | 113.39 | 9.808 | 1128.82 |
+| Candidate A | 117.66 | 9.781 | 1087.87 |
+
+Native counts show the intended phase split: prefill retains 20 dense tanh packs, 10 standalone GELUs, and 20 producer aliases; decode uses 0/30/0. The private policy remains rejected. The owner is terminal/restored with two fresh original replies, preserving original GPU/NPU sessions, settings and selection. [Reports, hashes, gates, and CPU evidence](docs/benchmark-gemma3n-prefill-only-fusion-20261103.json).
+
+The CPU sparse-lookup component passes 49 exact real-GGUF/layout/extreme-scale checks. Its generated C output is 1 MiB and retains the mostly-zero row layout; packed embedding remains off. Its 1.355→0.118 ms component timing overlapped NPU serving restoration and is not isolated timing evidence. The completed same-resident alternating-mode comparison passes its within-process gates but does not establish process-level repeatability or a published-reference win; the owner is restoring. [Full same-resident comparison and scope](docs/benchmark-gemma3n-sparse-lookup-20261103.json).
+
+
+## Gemma3n exact row-partition model cohort — November 3, 2026
+
+The four-process control/candidate/candidate/control cohort passes exact numerical checks: all 128 full-vocabulary vectors and 24 generated sequences match the reference. The original-embedding teacher SHA is `17795cab…0a16`. Candidate A improves TTFT 16.29% but regresses decode 3.99%, failing the 2% limit; candidate B improves TTFT 12.62% and decode 0.67%. The cohort therefore fails the unchanged paired gate.
+
+| Process | Prefill proxy (tok/s) | Decode (tok/s) | Median TTFT (ms) |
+| :--- | ---: | ---: | ---: |
+| Control A | 104.78 | 10.213 | 1221.62 |
+| Candidate A | 125.16 | 9.805 | 1022.65 |
+| Candidate B | 116.78 | 9.829 | 1096.10 |
+| Control B | 102.04 | 9.764 | 1254.45 |
+| Pooled controls, six requests | 102.90 | **10.050** | 1243.96 |
+| Pooled candidates, six requests | **120.86** | 9.817 | 1059.09 |
+| Published RKLLM | 113.83 | 9.91 | 1124.51 |
+
+All six candidate requests exceed the published prefill proxy; two of six exceed the published decode rate. The candidate’s pooled prefill median leads the reference while decode does not. This is not a full-model acceptance, current API qualification, independent quality qualification, or maximum-context claim. The owner is terminal/restored with two fresh original replies; GPU residency, original options/settings/selection and stock host settings are preserved. Selected model rows and app defaults remain unchanged. [Four reports, paired gates, source hashes, and restoration state](docs/benchmark-gemma3n-exact-rows-20261103.json).
+
+
+## Completed experiment: Gemma3n whole-payload upload — November 3, 2026
+
+The opt-in transfer path passes16changed-input NPU cases and19cachedFP16 mixed-state checks exactly. Corrected metadata verifies the exact output0 buffer key, rather than merely a call index. Native replay confirms20direct tanh producer aliases in each candidate model phase, versus0in the control; input aliases change392→412prefill and362→382decode. All64full-vocabulary regression vectors and12generated sequences from the completed pair are exact.
+
+| Backend process | Prefill proxy (tok/s) | Decode (tok/s) | Median TTFT (ms) |
+| :--- | ---: | ---: | ---: |
+| Dense-fusion control | 103.77 | 10.097 | 1233.49 |
+| Whole-payload candidate | 106.65 | 9.898 | 1200.15 |
+| Published RKLLM | 113.83 | 9.91 | 1124.51 |
+
+TTFT improves2.70%, below the declared3%minimum in each process pair. The second pair is skipped for futility, so this is not complete ABBA and the candidate is not promoted. Its rates still miss RKLLM prefill and narrowly miss decode; rounding must not turn that into a win. The original counter-error report remains failed; corrected operator/model evidence is separate. The owner is terminal/restored with two fresh original replies, preserving GPU residency and stock settings. A subsequent CPU-only explicit-scale GQA probe preserves six output cases but is7.61%slower and is rejected. [All checks, trials, private policy and final restoration](docs/benchmark-gemma3n-tanh-upload-20261103.json).
+
+The dated selected Qwen rows retain their original measurements and qualification limits. No preferred model row or app default is replaced by these experimental timings.
+
+## Gemma3n optimized diagnostic profile and CPU row partition — November 3, 2026
+
+A completed full-model diagnostic profile retains the original embedding and exactly matches the reference 32×262144 teacher SHA. It is explicitly ineligible for timing comparisons. Native prefill costs are highest in static GEMM (110.43 ms), attention (107.06 ms), quantization (91.53 ms), tanh-GELU packing (81.87 ms), pointwise `E_32_512_4_4` (64.97 ms), and reduction `r_128_512_4` (61.98 ms). The profile median is 1167.18 ms first token / 10.21 decode tok/s; these are diagnostic measurements, not candidate results.
+
+CPU outer-row partition probes pass 40 exact cases across ten generated sources and four exact cases for the additional E source. Representative isolated timings include reduction 0.234→0.074 ms and pointwise E 0.101→0.034 ms. These component results motivate a guarded source-specific prototype; they make no model-level speed claim. The v3 prototype received a comment-marker edit after its exactness check, so its current source hash is not represented as the checked source. A separate frozen v4 reruns all 44 exact cases on the marker-bearing source and passes startup plus successful/rejecting report fixtures. Its unprofiled paired model comparison is now running; no result is selected. The rejected whole-payload candidate remains below the 3% per-pair TTFT gate. Selected rows and app defaults are unchanged. [Profile and CPU evidence](docs/benchmark-gemma3n-optimized-profile-20261103.json).
+
+## Latest selected Qwen results — November 3, 2026
+
+All seven selected Qwen cohorts lead the published RKLLM median rates in both phases. This table combines the six November 2 cohorts with the newer November 3 Qwen3.5 4B production API cohort. The older seven-model table below preserves its original source epoch; its 4B row is superseded here. This update independently recalculates saved measurements and adds no new timings.
+
+Pairs are **RKLLM / oNPU**; bold marks the better measured value. Each request uses 128 uncached input tokens, 64 actual output tokens and context 512. `Tokens/s` means decode. oNPU uses INT8 projections with floating-point helpers, stock adaptive governors and no sudo tuning; RKLLM publishes maximum CPU/NPU frequencies. This is a published-reference comparison, not matched local quality qualification.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Qwen2 | 0.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 145.90 / **141.62** | 41.58 / **48.78** | — / — |
+| Qwen3 | 0.6B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 199.09 / **184.83** | 32.91 / **40.48** | — / — |
+| Qwen2.5 | 1.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 378.31 / **355.97** | 16.69 / **17.42** | — / — |
+| Qwen3-VL (text only) | 2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 383.62 / **361.86** | 14.98 / **16.08** | — / — |
+| Qwen3.5 | 0.8B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 587.74 / **427.96** | 27.05 / **30.94** | — / — |
+| Qwen3.5 | 2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 776.95 / **544.88** | 13.59 / **14.39** | — / — |
+| Qwen3.5 | 4B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 2068.88 / **1263.09** | 6.22 / **6.48** | — / — |
+
+| Model | Prefill proxy (tok/s), RKLLM / oNPU | Requests leading, prefill / decode |
+| :--- | ---: | :---: |
+| Qwen2 0.5B | 877.31 / **903.82** | 6/10 / 10/10 |
+| Qwen3 0.6B | 642.93 / **692.53** | 10/10 / 10/10 |
+| Qwen2.5 1.5B | 338.35 / **359.58** | 9/10 / 9/10 |
+| Qwen3-VL 2B (text only) | 333.66 / **353.73** | 10/10 / 10/10 |
+| Qwen3.5 0.8B | 217.78 / **299.09** | 10/10 / 10/10 |
+| Qwen3.5 2B | 164.75 / **234.91** | 10/10 / 10/10 |
+| Qwen3.5 4B | 61.87 / **101.34** | 20/20 / 20/20 |
+
+Prefill proxy is 128,000 divided by median TTFT in milliseconds. The selected cohorts contain 80 measured requests and 144 serving checks. Qwen2 prefill remains a narrow, variable lead; Qwen2.5 has one request below each reference rate. Current source files have changed since these cohorts, so these dated results do not certify current-checkout speed. Independent output quality, model-maximum contexts and Qwen3-VL images remain unqualified. [Recalculated medians, raw-report hashes and current-source differences](docs/benchmark-qwen-latest-audit-20261103.json).
+
+## Gemma3n dense GELU producer reuse — November 3, 2026
+
+The existing producer now has a tested private adapter for20nonsparse blocks in prefill/decode, leaving10sparse blocks unchanged. The reused control and two candidate processes preserve96full-vocabulary vectors and all18generated sequences exactly. CPU packet/scales pass16cases; the linked CPU fragment improves43.43%. Full-model acceptance still fails: first-pair TTFT improves4.37%, but decode regresses2.40%, exceeding the declared2%limit. The final reverse control is skipped for futility; this is not complete ABBA, and the control precedes an intervening original-model restoration.
+
+| Backend process | Prefill proxy (tok/s) | Decode (tok/s) | Median TTFT (ms) |
+| :--- | ---: | ---: | ---: |
+| Reused control | 99.10 | 10.369 | 1291.60 |
+| Dense-fusion candidate A | 103.63 | 10.121 | 1235.15 |
+| Dense-fusion candidate B | 102.42 | 9.883 | 1249.77 |
+| Published RKLLM | 113.83 | 9.91 | 1124.51 |
+
+No FFN or app default is promoted. The first attempt's control report remains unchanged: its inference/numerical work succeeded, while a missing metadata counter failed validation. The corrected writer's independent source/label audit reuses that control without repeating inference. Both owners are restored with two fresh replies, preserving original settings/selection, GPU residency and stock settings. Next investigate the lost100prefill/40decode input aliases without weakening any safety guard. [All trials, gates, metadata failure, aliases and restoration](docs/benchmark-gemma3n-dense-gelu-20261103.json).
+
+## Gemma3n original-embedding correction and optional static8 — November 3, 2026
+
+Restoring the original embedding recovers the exact reference vectors in the prepared-model ablation. Both the four-row and eight-row static GEMM modes pass32full-vocabulary vectors; the packed-embedding mode fails. The tested eight-row CPU implementation is now an optional backend capability (`ONPU_STATIC_GEMM_ROWS=8`, set before process startup); the four-row default source/ELF is unchanged. The128-row2048×2048 component improves16.376→13.188ms. Production eight-row source/ELF matches the prototype;17CPU tests/1skip, mypy294 andlint pass. This is not an API speed claim.
+
+The corrected complete-recipe cohort retains the original embedding and uses the production kernel. All128vectors and24generated sequences are exact, but the consistency gate fails: paired TTFT savings6.14% and1.34% versus a required3% in each pair. Decode changes−1.15% and+0.95% are within the regression limit.
+
+| Backend cohort | Prefill proxy (tok/s) | Decode (tok/s) | Median TTFT (ms) |
+| :--- | ---: | ---: | ---: |
+| Control, six measured requests | 92.15 | 9.742 | 1389.09 |
+| Corrected recipe, six measured requests | 98.20 | 9.814 | 1303.53 |
+| Published RKLLM | 113.83 | 9.91 | 1124.51 |
+
+No app default or preferred row is promoted. Original sessions/settings/selection and two fresh replies are restored. A separate dense-GELU candidate reuses the existing projection/activation/quantization packer on20nonsparse blocks;16CPU packet/scale cases pass, and a linked CPU chain improves12.573→7.113ms. That full-model test is complete: numerical checks pass, but decode fails the performance gate described above; the10sparse blocks retain their original path. [Corrected trials and gates](docs/benchmark-gemma3n-original-embedding-20261103.json) · [Static8 numerical/source evidence](docs/benchmark-gemma3n-row8-20261103.json).
+
+## Gemma3n combined fast recipe — provisional, November 3, 2026
+
+The complete recipe's four timing portions show TTFT savings of 7.98% and 10.83% in the two process pairs, with decode gains of 4.13% and 4.98%. The treatment combines existing guarded borrowing/invalidation, static first-chunk prefill, packed main embedding, scalar decode, asynchronous helper wake, and the eight-row static GEMM prototype; the effect is not attributed to one flag.
+
+| Backend timing cohort | Prefill proxy (tok/s) | Decode (tok/s) | Median TTFT (ms) |
+| :--- | ---: | ---: | ---: |
+| Legacy control, six measured requests | 91.38 | 10.093 | 1400.78 |
+| Combined candidate, six measured requests | 100.56 | 10.553 | 1272.87 |
+| Published RKLLM | 113.83 | 9.91 | 1124.51 |
+
+These timings are rejected for production promotion. Both candidate timing processes remain incomplete/exit1 after the teacher's static-prefix JIT shape error. The corrected numerical-only version exports the vectors, but all32 differ and only28/32 top1 choices match; maximum absolute logit difference is4.95. It fails the unchanged exact-preservation gate. All24 original generated sequences match the historical IDs, which does not override this failure. No production/API default or preferred row is promoted. Completed ablations retain the same mismatch with static specialization disabled; restoring the original embedding recovers the reference. The original numerical threshold remains unchanged. Both owners restored originals and two fresh replies; the failed qualification remains recorded. [Raw timings, failures, full-vector differences and restoration](docs/benchmark-gemma3n-fast-recipe-20261103.json).
+
+## Gemma3n GELU dispatch screen — November 3, 2026
+
+The private GELU worker-pool candidate passes exact full-model regression but misses its predeclared performance gate. Control/candidate backend rates are **89.52 / 90.54 prefill proxy tok/s** and **9.909 / 9.887 decode tok/s**; median TTFT is **1429.79 / 1413.77 ms**. Prefill latency saves 1.12%, below the required 3% in each process pair. The queued second pair was stopped for futility; it was not measured and this is not a complete ABBA cohort. Both completed processes retain three warmups, three unprofiled 128-input/64-output/context512 trials, all 32 full-vocabulary vectors and exact historical token sequences. No production port or RKLLM win is claimed.
+
+CPU follow-ups also reject a combined shared-helper chain (20 exact comparisons, 4.21% slower) and attention output layout (seven exact cases, 0.315% faster). A separate eight-row static GEMM candidate preserves eight output/tail cases and reduces the 128-row 2048×2048 component from 16.376 to 13.188 ms; this is CPU-only evidence, not a model result. Original sessions/settings/selection and two fresh replies are restored; GPU and stock settings are preserved. [All trials, stopped work, CPU screens and final restoration](docs/benchmark-gemma3n-gelu-dispatch-20261103.json).
+
+## Gemma3n host helpers — November 3, 2026
+
+The completed host-helper screen preserves all four 32×262144 full-vocabulary arrays and historical generated sequences exactly. The unprofiled combined candidate enables pooled softcap, one-row vector GELU, and existing token/attention/guard helpers. It is a single control/candidate process comparison, so it does not establish repeatability or attribute the combined gain to one helper.
+
+| Backend cohort | Prefill proxy (tok/s) | Decode (tok/s) |
+| :--- | ---: | ---: |
+| Current pooled-static control | 84.36 | 9.317 |
+| Host-helper candidate | 88.84 | 9.696 |
+| Published RKLLM | 113.83 | 9.91 |
+
+Both candidate rates remain below the reference. Separate diagnostic profiles show lower static-GEMM and other CPU costs with pooled dispatch, but CPU frequency snapshots differ; those profiles cannot isolate the cause of the whole-model gain. Twenty CPU bit-exact cases and the softcap production/prototype ELF comparison pass. The original sessions/settings/selection are restored with two fresh replies, preserving GPU residency and stock settings. No preferred API result is replaced. The next dispatch-only GELU experiment is a separate source cohort. [All completed reports, exactness, clocks and restoration](docs/benchmark-gemma3n-host-kernels-20261103.json).
+
+## Gemma3n static-GEMM dispatch — November 3, 2026
+
+The private dispatch-only comparison passes its predeclared paired gates. Decode improves **39.84% and 41.56%** in the two process pairs; prefill changes are −0.60% and +1.54% latency, within the 3% regression limit. All 128 full-vocabulary regression vectors across four processes and all 24 generated sequences are exact. Both candidate graphs prove six pooled static kernels per phase; controls prove zero pooled callbacks.
+
+| Backend cohort | Prefill proxy (tok/s) | Decode (tok/s) | Status |
+|---|---:|---:|---|
+| Current control, 2 processes / 6 measurements | 82.57 | 6.804 | Below reference |
+| Pooled static dispatch, 2 processes / 6 measurements | 82.34 | 9.612 | Improved decode; below reference |
+| Published RKLLM | 113.83 | 9.91 | Target |
+
+This is an observed dispatch-policy improvement under stock adaptive governors, not proof that static compute alone causes the whole gain. Before/after CPU-frequency snapshots differ while NPU/DDR stay fixed; the older diagnostic assigns only 10.99 ms per step to static GEMM. A separate paired native profile is required to locate cross-kernel effects. Prefill remains below target. **No RKLLM win or ordinary API qualification is claimed, and selected dated table metrics stay unchanged.**
+
+The optional existing-pool backend port preserves the original C compute body and default/unpooled path. Production ELF bytes match the measured private kernels at one and 128 rows. Six CPU output/tail cases and three scope-policy cases pass; existing five static model tests and the new inside/outside-pool regression pass; mypy294/lint pass. The first new test run missed a Device import; it was fixed without changing its numerical assertions. Original sessions/settings/selection and two fresh replies are restored;GPU and stock settings preserved. No sudo,commit or push. [All trials,epochs,gates,limits and restoration](docs/benchmark-gemma3n-static-pool-20261103.json).
+
+
+## Gemma3n current-source baseline and decode profile — November 3, 2026
+
+The current unchanged legacy recipe measures **86.50 prefill-proxy / 6.785 decode tok/s**, below the published 113.83 / 9.91. This is a fresh unprofiled 128-input/64-output/context512 baseline with three warmups and three measured requests. Its six generated sequences match the older saved result; baseline/diagnostic 32-row full-vocabulary teacher artifacts match exactly. The older selected 117.27 / 8.57 cohort retains its October 26 source epoch and is not relabeled as current. No RKLLM win or API/quality qualification is claimed.
+
+A separate full-decode native profile attributes 93.10 ms per step to NPU calls including submit/wait, 43.39 ms to CPU work and 2.35 ms to copies/cache maintenance. Six CPU static GEMMs use 10.99 ms, CPU attention 6.36 ms, final softcap 5.84 ms and mixed generic activation/copy fragments named E_1024_4 use 7.64 ms. These are diagnostics, not timing candidates. Shape labels alone do not identify individual sub-operators; generated C is retained.
+
+A private dispatch-only static-GEMM prototype preserves six full output/tail cases bit-for-bit. In a pinned CPU pool scope, a 2048×2048 one-row kernel changes from 1.080 to 0.274 ms. Its busy/parked selection policy passes three cases. The completed whole-model control/candidate/candidate/control test improves decode39.84% and41.56%, keeps prefill within its regression bound, and preserves full logits/IDs exactly; it does not establish RKLLM/API qualification. The separate eight-case CPU vector-GELU decode probe was subsequently included in the host-helper screen above. Existing K≤2048 CBUF probes found no consistent gain and are not repeated.
+
+The baseline/profile and separate dispatch A/B owners are restored with two fresh replies each; GPU and stock settings were preserved. This baseline predates the later optional CPU ports. No sudo tuning, commit or push. [Baseline, actual generated sources, phase costs and CPU probes](docs/benchmark-gemma3n-current-profile-20261103.json).
+
+
+## TeleChat2 3B — quality-screen-passing production API, November 3, 2026
+
+The fixed-sign block128 Hadamard recipe now passes the unchanged limited original-reference quality screen and both published speed targets through ordinary app workers. Static weights are transformed during preparation; matching activation transforms are fused into CPU quantization and FFN packing. Original INT8 matrix shapes, K4096/K2048 down groups and coherency/lifetime guards are retained. No NPU register or board-setting change is used.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| TeleChat2 | 3B | W8A8 / INT8 projections + FP32 helpers + H128 | 128 | 64 | 618.48 / **536.70** | 10.18 / **10.45** | 2788.39 / — |
+
+Numbers are RKLLM/oNPU. Prefill proxy is 206.96 / **238.50 tok/s**. Two fresh ordinary workers retain all 20 requests and 38 serving checks; **20/20 requests lead both published rates**. Process medians are 236.89/10.438 and 239.05/10.456 prefill/decode tok/s. Rates use worker telemetry from completed HTTP requests. Local governors remain stock/adaptive, with the original GPU resident; RKLLM publishes maximum-frequency results. This is a published-reference comparison, not matched local RKLLM attribution.
+
+The same 1,024 held-out targets pass: mean ΔNLL **0.002922** (+0.29% perplexity), bootstrap upper **0.012010**, worst case **0.042436**, against limits 0.02 / 0.04 / 0.20. Reference is the preserved original-F16 CPU adapter and the existing limited validation screen. Broad output-quality equivalence, image tasks and model-maximum context remain unqualified. Fixed signs were not selected on held-out targets.
+
+Streaming, cancellation/recovery, cached-versus-uncached one-token answers and 448+64=context512 all pass. Keep the limitations: the first cached follow-up compiles a new shape (1896.45 / 1909.91 ms across workers), while its text exactly matches the uncached answer. Boundary TTFT is 2443.82 / 2471.74 ms and decode 9.931 / 9.967 tok/s; those 448-input results are functional checks, not comparisons with the 128-input reference.
+
+The new recipe is restricted to the exact F16 checkpoint/context512, with a hashed calibration package (97 groups / 169 projections), 5 GiB prepared working-set admission and a separate 2 GiB system reserve. Readiness proves rotated native prefill/decode, all 24 FFN producers/down biases, no weight preparation in requests and no fallback. Source epochs distinguish the private quality prototype and production API; CPU packet/weight oracles and compiled ELF equivalence connect them.
+
+Backend CPU regressions: 101 passed / 5 skipped; app: 490 passed / 3 skipped and 30 subtests; mypy checks 294 files and both repository linters pass. The hardware primitive retains 18 numerical checks and 19 cached FP16 health checks. Original sessions, settings and selection are restored with two fresh replies; the original GPU/controller are preserved. Fresh app processes load the new profile. No sudo tuning, commit or push. Fifteen of 21 main models now have dated median leads in both phases; the six remaining gaps and broader qualification stay open. [All trials, quality, sources, limits and restoration](docs/benchmark-telechat-hadamard-20261103.json) · [Production source map](docs/benchmark-telechat-hadamard-source-20261103.json).
+
+
+## TeleChat2 grouped down projections — November 3, 2026
+
+The next private recipe keeps G2 attention/gate/head quantization fixed and splits each down projection into four independently quantized K1536 groups. The fused producer emits one complete grouped packet; partial outputs are dequantized before FP32 summation, then bias is added once. The existing grouped PC runtime is reused.
+
+| Candidate | Backend prefill proxy (tok/s) | Backend decode (tok/s) | PPL increase vs original reference | Decision |
+|---|---:|---:|---:|---|
+| G2 attention/gate/head + G4 down | 228.52 | 10.339 | +4.43% | Reject: quality fails |
+
+Although this single backend process exceeds published 206.96 / 10.18 rates, mean ΔNLL **0.04332** and bootstrap upper **0.06642** fail the unchanged 0.02 / 0.04 limits. Worst-case ΔNLL is 0.12174, within 0.20. All 1,024 targets and the exact repeat complete. Quality is worse on this fixed screen than G2's +3.33%; reject further group refinement without a new mechanism. **No production default or selected benchmark number changes.**
+
+New CPU gates pass 10 down payload/scale/complete-packet cases, six complete FFN-method oracles and four down weight/tail/reprepare cases; the prior 45 packet/sum, 10 gate/up and eight QKV cases also pass. Hardware passes six shapes, 18 changed-input numerical checks and 19 cached FP16 health checks. Both phases prove 24 grouped down calls and packet producers, with native execution and no fallback. Original services/settings/selection and two fresh replies are restored; GPU/stock settings preserved. No sudo, commit or push.
+
+A separate CPU-only screen of signed block-Hadamard rotations, motivated by [QuaRot](https://arxiv.org/html/2404.00456v2), reduces synthetic outlier-case projection error to 0.207× baseline geometrically across 12/12 cases. The maximum unquantized relative identity error is 1.69e-07. Four ordinary Gaussian cases have mixed results, including regressions. This is not real-model quality, end-to-end speed or a complete QuaRot implementation. The next step is a fused CPU transform/quantization prototype and overhead/error gates before another model run; fixed signs must not be selected against held-out targets. [Raw results, sources, gates and restoration](docs/benchmark-telechat-grouped-down-20261103.json).
+
+
+## TeleChat2 two-group INT8 screen — November 3, 2026
+
+A private two-group frontend independently quantizes each K1536 slice of K3072 projections, dequantizes each partial with its own activation/weight scales and sums in FP32. FFN activation packing and QKV preparation consume grouped raw results directly. The existing down projections retain their K4096/K2048 groups. This is an arithmetic change, not a production port.
+
+| Candidate | Backend prefill proxy (tok/s) | Backend decode (tok/s) | PPL increase vs original reference | Decision |
+|---|---:|---:|---:|---|
+| G2 / K1536 attention, gate/up and head | 237.49 | 10.299 | +3.33% | Reject: quality gates fail |
+
+Both rates exceed the published 206.96 / 10.18 targets in this single backend process, but mean ΔNLL **0.03273** and bootstrap upper **0.05064** fail the unchanged 0.02 / 0.04 limits. Worst-case ΔNLL is 0.08938, within its 0.20 limit. All 1,024 fixed targets and the exact repeat complete; this modestly improves the previous full-calibration 3.51% PPL increase to 3.33%, without qualifying the recipe. **Selected TeleChat metrics remain unchanged.**
+
+Preflights pass 45 CPU packet/scale/sum cases, 10 fused FFN cases, eight QKV query/cache cases and four weight/tail/reprepare cases. Six actual frontend shapes pass 18 changed-input numerical checks and 19 cached FP16 health checks. The full model proves 83 grouped matrix calls, 24 grouped FFN producers and 24 grouped QKV preparations per prefill graph, with native execution and no fallback; decode uses grouped matrices and FFN.
+
+The first model attempt failed before timing because prepared QKV still assumed one raw group; it remains failed in its original source epoch. The corrected adapter has independent CPU comparisons. Both owners restored the original sessions/settings/selection and two fresh replies, preserving the GPU and stock settings. No sudo, commit or push. Next: independently group the remaining down projections, retaining these quality gates before API promotion. [All trials, quality, failures, sources and restoration](docs/benchmark-telechat-grouped-int8-20261103.json).
+
+
+## Qwen3.5 4B — production head preparation, November 3, 2026
+
+The production backend now partitions two reviewed convolution/SiLU/normalization programs across four existing CPU workers, preserving each output's arithmetic. The paired prototype backend TTFT gains are **20.42% and 19.93%**; decode changes +0.28% and −0.09%. All 128 full-vocabulary regression vectors across four processes and all 24 generated sequences are exact. CPU component medians fall from about 8.1 to 2.05 ms. Preparing coefficients alone was rejected because its component savings were small.
+
+Two fresh ordinary API workers measure **101.34 prefill-proxy tok/s** and **6.48 decode tok/s**, with median TTFT **1263.09 ms**, across 20 requests and 36 checks. Each request has 128 uncached input tokens, 64 actual output tokens and context 512. Rates use the worker timing telemetry returned by completed HTTP requests. Local governors remain adaptive, without sudo tuning, and the original GPU model stays resident. This supersedes the selected 4B November 2 result. The other six dated Qwen rows retain their measured source epochs.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Qwen3.5 | 4B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 2068.88 / **1263.09** | 6.22 / **6.48** | 4575.78 / — |
+
+Numbers are RKLLM/oNPU. Prefill proxy is 61.87 / **101.34 tok/s**. Per-request leads are 20/20 for prefill and 20/20 for decode. These compare against the published reference, which uses maximum CPU/NPU frequencies; independent output-quality equivalence remains unqualified. The unchanged arithmetic passes regression checks against the existing oNPU recipe.
+
+Streaming, the cached-follow-up policy, cancellation/recovery and the 448+64 boundary pass. Model-maximum context remains open. The earlier Qwen3-VL result covers text only. All seven latest dated Qwen median rows lead both published rates, with those qualification limits.
+
+All 78 CPU tests pass, mypy checks 293 files, and repository lint passes. Production ELF bytes match the measured prototype. Original services, settings and selection are restored with two fresh replies; the GPU and host settings are preserved. No commit or push.
+
+[All trials, gates, source epochs and restoration](docs/benchmark-qwen-inner-heads-20261103.json) · [Production source map](docs/benchmark-qwen-inner-heads-source-20261103.json).
+
+
+## TeleChat2 reference calibration quality — November 3, 2026
+
+The completed unquantized CPU calibration observes169projections in97groups from the same eight separate128-token synthetic prompts, alpha0.5, with zero NPU submissions. Its best candidate reduces the original-F16-reference perplexity increase from7.05% to3.51%, but it still fails the unchanged mean-NLL and confidence-bound gates. No recipe is promoted; selected comparison rows remain unchanged.
+
+These are rejected backend candidates, not qualified HTTP/API wins. Each completes16×64natural targets, repeat-logit checks and matching source-before/source-after hashes. All three preserve the existing1024targets and gates; the new case-bootstrap seed/count/method are explicitly declared because the historical comparator did not save them.
+
+| CPU reference calibration variant | Prefill proxy(tok/s) | Decode(tok/s) | PPL increase vs original | Quality screen |
+|---|---:|---:|---:|---|
+| Full97groups | 278.56 | 10.502 | +3.51% | Reject |
+| Exclude8-rowheadscale | 274.15 | 10.613 | +3.61% | Reject |
+| Defaultskip-down73groups | 266.65 | 10.597 | +5.22% | Reject |
+
+Omitting the under-observed head scale does not improve quality; the standard skip-down policy is worse with this calibration source. The eight-target auxiliary unquantized Tinygrad CPU check repeats exactly and matches all adapter top-token choices, but its NLLs differ; that sample does not replace the full independent quality screen.
+
+The installed RKNN runtime rejects FP16-activation/INT8-weight matmul(type5), so that path is not adopted. Existing grouped INT8 PC chains pass24integer/canary checks and25cachedFP16health checks. Splitting K3072 into4×K768 keeps weight bytes unchanged: isolated decode matmuls slow2–4%; prefill matmuls slow42–105%. Host quantization/dequantization and model quality were not measured by that primitive. Smaller-group quantization remains a new accuracy/throughput hypothesis requiring complete model qualification.
+
+Both hardware batches restore original services with two fresh replies each, preserving the original GPU and stock host settings. No commit or push. [Raw calibration, all quality losses, comparator contract, CPU attribution and grouped-command timings](docs/benchmark-telechat-reference-quality-20261103.json).
+
+## SDK output qualification and TeleChat calibration — November 3, 2026
+
+No selected model timing changes in this batch: the main table still has 14/21 dated median leads in both phases. LFM remains1209.23prefill/69.68decode tok/s versus1245.86/62.16; independent quality and model maximum remain open.
+
+At M128/N3072/K1024, SDK INT8→INT32 and FP16→FP16 controls each match all393216outputs. INT8→FP32 with normal weights aborts at `set_io_mem_B`; prepacked native INT8 weights fix this binding path and all393216FP32outputs match. Three observational GDB captures each preserve one ordered108-word task. Working INT8→FP32 uses DPU format`0xa0000000`, scale`0x4000`, shift`14`; this does not establish a direct FP16 output recipe.
+
+The three-core A16/C4 INT32/FP32 primitive comparison passes6changed-input/guard checks and7cachedFP16health checks. Device medians are0.8699/0.8677ms—effectively tied, with4bytes/value on both paths. Two direct INT8→FP16 prototypes time out and remain rejected. The installed SDK rejects INT8×INT4→FP16 type15 at create (`-5`). No output-format flag is deployed and no model win is claimed from these tests.
+
+TeleChat’s faster calibrated candidate remains quality-rejected. A new CPU-only calibration mode now reads checkpoint embedding rows directly and uses bounded FP32 BLAS projections, avoiding the slow vocabulary-wide reference reduction. Tests cover signed-zero/invalid-index behavior, mapped weights, chunk tails, projection dtype/bias rounding and hook/allocator cleanup. Sixteen tests plus12subtests, mypy293files and repository lint pass. The fixed-alpha0.5, same-eight-prompt reference calibration is running under a1.25GiBcap with2GiBglobal reserve; it is not a quality result. The failed slow/OOM/signed-zero setup attempts are retained.
+
+Original GPU/NPU services are restored with two fresh replies; no board tuning, commit or push. [Raw controls, register captures, failures, numerical checks and live calibration](docs/benchmark-sdk-output-qualification-20261103.json).
+
+## LFM450 cold-input investigation — November 3, 2026
+
+The selected production result remains **1209.23 prefill / 69.68 decode tok/s**, versus RKLLM **1245.86 / 62.16**. This screen qualifies no new default. Across the full main table, 14/21 dated model medians lead in both phases; independent quality and model maximum remain open.
+
+The completed native diagnostic explains why the prior raw short-convolution fusion is unhelpful: control/fused CPU totals are 44.06/43.96 ms, copy/cache totals 7.87/10.53 ms and NPU-call totals 57.32/59.68 ms. Eight requests prove native execution and retain per-call timers plus physical buffer ranges. A later one-output diagnostic assertion failed after those requests; the raw failed status is retained and saved counters were independently verified. These instrumented timings do not enter the speed table.
+
+A controlled cold-input component test invalidates the mapped raw input before each call and times after invalidation. Original pipeline / old fusion / four-row fusion: **0.7286 / 0.7596 / 0.7249 ms**. The row-tiled kernel preserves 120 output/cache byte comparisons but provides no useful gain over the original pipeline. The prior hot-input component gain is insufficient evidence for serving performance.
+
+A separate unprofiled prefill-only event-wait test reuses exactly one native graph and buffers. Control/candidate TTFT is **107.77** / 108.64 ms, prefill proxy **1187.71** / 1178.24 tok/s, decode **69.93** / 69.70 tok/s. Only one of four blocks improves; all 64 full-vocabulary vectors and 29 serving checks pass. Reject this change too. The installed SDK type9 output probe creates a context but aborts before its completed-run record; narrower NPU output remains unqualified, not disproven in hardware.
+
+Original services, settings and selection are restored with two fresh replies and the GPU preserved. No host tuning, commit or push. [Profiles, cold-cache trial data, exact checks, SDK failure and restoration](docs/benchmark-lfm450-cold-profile-20261103.json).
+
+## Qwen margin follow-up — November 3, 2026
+
+All seven dated Qwen API medians still lead the published RKLLM rates in prefill and decode; raw report hashes, medians and 70 requests/126 checks were independently reverified. These retain their November 2 source epoch. Qwen2 prefill and Qwen3.5 4B decode remain narrow leads, and independent output quality and model-maximum context are unqualified.
+
+Two new Qwen2 candidates were rejected. SDK input-alias recognition removed no further copies (103 input aliases and 73 output aliases in both captures). The corrected paired HTTP control/candidate TTFT is **130.15** / 140.54 ms, prefill proxy **983.49** / 910.79 tok/s, decode **48.82** / 48.68 tok/s; all four candidate blocks lose, while all 29 serving checks and historical replies pass. This private comparison does not replace the production table. A smaller GQA attention PV tile preserves all 56 numerical cases but loses the linked CPU comparison, **0.5583** / 0.5863 ms. Neither candidate is enabled.
+
+The current Qwen3.5 4B native profile proves one prefill and 63 decode steps per measured request, with no fallback. Decode spends **89.91%** of native time in NPU matmul calls including submit/wait, **9.70%** in CPU kernels and **0.39%** in copies/cache synchronization. Per decode step these groups average **138.66 / 14.95 / 0.61 ms**. These are diagnostic timings, excluded from the speed table. Target weight DMA, task/submission behavior and the dominant matrix shapes before another CPU microkernel attempt.
+
+The invalid first alias comparison and failed initial profiler hook remain recorded. Replay CPU tests (47 + 45 subtests), 56 CPU numerical cases, mypy (293 files) and repository lint pass. Original services, settings and selection were restored with two fresh replies and the GPU preserved; no sudo tuning, commit or push. [Raw cohorts, source epochs, failures, profile and restoration](docs/benchmark-qwen-margin-screen-20261103.json).
+
+<!-- lfm450-raw-shortconv-screen-20261103 -->
+## LFM2.5-VL 450M: raw short-convolution fusion not promoted, November 3
+
+A private raw-gate CPU fusion preserves120output/cache byte comparisons and all32full-vocabulary/1024natural-target model hashes. It uses the existing projection matmul/weights/scales and falls back forpartial/decode inputs. Linked actualCPUfragment medians are0.753→0.134ms onheap input and0.708→0.176ms onliveNPU-mapped input. These exclude projection NPUmatmul and do not establish a model speedup.
+
+ActualAPI withfourfullwarmups perarm and16balanced requests loses:TTFT100.37→108.63ms (8.2%higher). All29servingchecks andnative-run/10-versus0fusedcall proofs pass. No default is changed. A read-only diagnostic falsifies the initial projection-download hypothesis: the raw shortconvinputs are borrowed; ten512KiB FFNdownloads instead lose borrowing when scratch is later reused byCPUquantizers under the existingCOPY-onlypolicy. That policy remains unchanged. ActualCOPYtime attribution is the next step, not an assumption that the copycount explains the whole loss.
+
+The original signed-zero CPUfailure, first-entry ABI preflight issue and traced-cache realization failure are retained. The fixed model and both control/candidate traces remain separate epochs. Originalmodels/options/settings/selection andtwofreshreplies restore withGPUprocesspreserved andstocksettings unchanged. Production remains the dated1209.23prefill/69.68decode cohort. [EveryCPU/model/API result,failedsetup,ISAanalysis andborrowdiagnostic](docs/benchmark-lfm450-raw-shortconv-screen-20261103.json).
+<!-- end lfm450-raw-shortconv-screen-20261103 -->
+
+
+<!-- lfm450-sdk-tail-screen-20261103 -->
+## LFM2.5-VL 450M: SDK-tail consistency gate remains open, November 3
+
+The production K512 emitter matches every ordered word of the retained352/320-core SDK captures. It passes14full INT32/guard checks and15interleaved FP16health checks. Device medians are0.3733ms ordinary and0.2547ms SDK (31.8%faster), excluding CPU packing/dequantization. The optional packet changes only the K512 segment toA16; both K2048segments and every quantization scale remain unchanged. Four full-model processes preserve32full-vocabulary vectors and all1024natural target hashes.
+
+The actualAPI uses independent captures, fourfull warmups perarm and16balanced requests at200msidle. Both native paths execute before measurement; every timedrequest advances its native counter and proves16ordinary orSDKtail calls. Median TTFT improves110.20→105.31ms (4.44%), but only2/4blocks improve, missing the predeclared3/4gate. All29servingchecks pass; no app default is promoted. Selected production remains the separate1209.23prefill/69.68decode cohort above.
+
+Original services/options/settings/selection and two fresh replies are restored, preserving the originalGPU andstocksettings. CPU70tests/11subtests, mypy293andlintpass; onehardware-onlyskip. IndependentRKLLMquality,modelmaximum,images andconcurrentgeneration remain open. [All primitive/model/API samples,sourceepochs andrestoration](docs/benchmark-lfm450-sdk-tail-screen-20261103.json).
+
+A separate CPU follow-up rejects grouped two-output down-dequantization:20byte comparisons pass, but linked C timing is unchanged with ordinary layout and32.9%slower withSDK layout. No runtime/app source is promoted. [Numerical results,actual kernel-chain timing and source](docs/benchmark-lfm450-grouped-dequant-rejected-20261103.json).
+<!-- end lfm450-sdk-tail-screen-20261103 -->
+
+
+<!-- lfm450-upload-policy-20261103 -->
+## LFM2.5-VL 450M: input aliases with driver synchronization, November 3
+
+The exact checkpoint/context-512 profile keeps accepted input aliases while retaining driver synchronization for large allocations. Small-buffer native cleaning stays enabled, including83decode sites. Existing backend defaults and original producer whitelist are preserved; the new optional switch controls the large-arena exception separately.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RKLLM / oNPU | Tokens/s, RKLLM / oNPU | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | ---: | ---: | :---: |
+| LFM2.5-VL (text decoder) | 450M | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **102.74** / 105.85 | 62.16 / **69.68** | — / — |
+
+Prefill proxy, RKLLM / oNPU: **1245.86** / 1209.23tok/s. Two fresh production workers pass20measurements/36checks. Process medians are1250.66/69.86and1123.53/69.62prefill/decode. Only the first narrowly leads reference prefill; pooled prefill remains below target. Stockadaptive governors,200msidle and originalGPUresidency; no sudo orboardtuning.
+
+The paired alias-only API comparison reduces TTFT122.70→112.48ms (8.33%),3/4positiveblocks, with slightly higherdecode. Every measuredrequest advances its selected native counter and proves25/67aliases with zero large-arena native-clean sites. This is a separate cohort; its control's first timedrequest was its first native execution after ordinary warmups.
+
+The full native-clean recipe is rejected:102.26→119.53ms TTFT despite exact logits. Metadata shows67uploads inside a5.44MBallocation, with whole-allocation size as the common native guard miss. Driver calls already receive the bounded offset/size; whole-arena kernel flushing is not established. The selected policy avoids that slower native path.
+
+Actual-port saved32full-vocabulary vectors and all1024natural-target hashes match exactly. A post-numerical assertion expected42direct provenance records; actual26is correct. Its failed exit remains; an independent receipt verifies savedNPZ bytes, natural hashes and0/67/83execution counts without rerunning inference. Both owned batches restore originals/options/settings/selection and two fresh replies, preservingGPUprocess. Backend83CPUtests/56subtests, app486tests/30subtests, mypy293andlintpass; threehardware-only/backend and threeapp skips.
+
+Independent RKLLMquality, model maximum, images and concurrent generation remain open. [Every result, rejected path, metadata failure, independent qualification and restoration](docs/benchmark-lfm450-upload-policy-20261103.json).
+<!-- end lfm450-upload-policy-20261103 -->
+
+
+<!-- lfm450-ksplit-20261103 -->
+## LFM2.5-VL 450M: K-split production API, November 3
+
+The exact checkpoint/context-512 profile now uses the guarded128-row K-split down projection and qualified batched CPU producer. Both halves keep the original4096-channel scale; INT32 partials are added before FP32 conversion/dequantization. The original weights remain for decode/partial fallback. Extra prepared weights total64MiB.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RKLLM / oNPU | Tokens/s, RKLLM / oNPU | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | ---: | ---: | :---: |
+| LFM2.5-VL (text decoder) | 450M | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **102.74** / 111.76 | 62.16 / **69.96** | — / — |
+
+Prefill proxy, RKLLM / oNPU: **1245.86** / 1145.34tok/s. Two fresh production workers pass20measurements/36functionalchecks. Separate balanced actualAPI control/candidate TTFT is111.48/99.60ms (10.65%lower), with3/4positiveblocks and less than1%decode regression. Every measured arm proves its intended32NPU calls. The two earlier independent overlay workers measure1127.39/69.93and1064.77/69.58prefill/decode; all are retained rather than replaced by the paired result.
+
+Four private backend processes give control127.45/128.84ms and candidate103.33/104.52ms. Both candidates and the actual generic backend port preserve32full-vocabulary vectors and all1024natural target vector hashes. The primitive improves0.806→0.590ms with14full INT32/guard checks and29interleaved FP16health checks; that timer excludes packing/reduction/dequantization. The model candidate also changes its CPU producer, so the complete-request gain is not attributed solely to NPU tiling.
+
+The first paired diagnostic failed on an uncaptured control warmup; it remains failed and contributes no timing. The corrected cohort requires native proof on every measured request. Owner restores originals/options/settings/selection and two fresh replies, preserving the GPU and stock settings. No sudo orboardtuning. Independent RKLLM quality, model maximum, image processing and concurrent generation remain open; the all-model goal is not complete. [All trials, source epochs, failed setup and restoration](docs/benchmark-lfm450-ksplit-20261103.json).
+<!-- end lfm450-ksplit-20261103 -->
+
+
+<!-- lfm450-static-default-20261102 -->
+## LFM2.5-VL 450M: static first chunks, November 2
+
+The exact-checkpoint context-512 profile enables static greedy first chunks for ordinary attention/short-convolution blocks. Serial recurrent scans and other blocks retain the dynamic route. Partial/cached requests, sampling, decode and completed-state ownership retain their contracts. Both the private prototype and actual port preserve32full-vocabulary vectors and all1024natural-target vector hashes exactly.
+
+A balanced same-worker API comparison reduces median TTFT **126.62→114.58ms (9.51%)**, with3/4blocks positive and essentially unchanged decode. All27servingchecks pass. Independent overlay workers measure999.60/69.92and1057.99/68.87prefill/decode; those slower absolute results remain recorded. Current production-default measurements below are a separate cohort.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RKLLM / oNPU | Tokens/s, RKLLM / oNPU | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | ---: | ---: | :---: |
+| LFM2.5-VL (text decoder) | 450M | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **102.74** / 110.85 | 62.16 / **69.86** | — / — |
+
+Prefill proxy, RKLLM / oNPU: **1245.86** / 1154.69 tok/s. Two fresh production-default workers pass20measurements/36functionalchecks, with200msidle and original GPU residency. The idle diagnostic measures82.26mswithoutidle versus130.29msafter200msidle with identical prompt IDs; the warm raw-backend number does not replace API throughput. No sudo or board tuning.
+
+Both owners restore original sessions, options, settings, selection and two fresh replies. Model maximum, independent RKLLM quality, image processing and concurrent generation remain open. The all-model goal is not complete. [Every worker, paired trial, numerical/source gate and restoration](docs/benchmark-lfm450-static-default-20261102.json).
+<!-- end lfm450-static-default-20261102 -->
+
+
+<!-- spark-shared-default-api-20261102 -->
+## Spark-X2.5: qualified shared-worker default, November 2
+
+The production context-512 profile now uses shared CPU workers for the checked head-gated erf graph. Two fresh default workers pass 20 measured uncached 128-input/64-output requests and 42 serving checks. Each parent starts with shared workers disabled; the selected child profile enables them. Historical API responses match, and all saved backend regression logits are bit-exact. Original sessions, settings and selection were restored with two fresh replies, preserving the original GPU process and stock settings.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RKLLM / oNPU | Tokens/s, RKLLM / oNPU | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | ---: | ---: | :---: |
+| Spark-X2.5 | 1.7B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 386.23 / **351.24** | 15.61 / **15.81** | — / — |
+
+Prefill proxy: RKLLM 331.41 / oNPU **364.43 tok/s**. Both default process medians lead both published rates. The narrow decode lead is a median comparison, not a guarantee for every request. Two earlier overlay workers also lead; their source epoch is retained separately. Four backend processes give control prefill medians of 306.26/311.71 and shared-worker medians of 399.41/403.79 tok/s, with all 32 full-vocabulary regression vectors exact in every process. API and backend measurement boundaries remain distinct.
+
+The first cached follow-up still includes a new capture and is slow; three repeats per worker are recorded separately. Context boundaries, streaming and cancellation/recovery pass. Independent original/RKLLM quality, model maximum and concurrent generation remain open. The GPU was resident but idle during measurement. Packing aliases and streaming remain experimental and are not enabled by this profile.
+
+Validation: 465 app tests, three skips and 30 subtests; 27 shared-pool CPU tests; replay/provenance checks; mypy on 293 files; Ruff. [Workers, trials, checks, source epochs and restoration](docs/benchmark-spark-shared-default-api-20261102.json). The earlier [factorial experiments](docs/benchmark-spark-native-pack-factorial-20261102.json) retain all unstable and rejected results.
+<!-- end spark-shared-default-api-20261102 -->
+
+
+<!-- spark-stream-ffn-investigation-20261102 -->
+## Spark-X2.5: streaming verified numerically, November 2
+
+Both connected experiments pass nine changed-input, tail, zero and extreme cases. Gate outputs, packed bytes, scales, INT32 results and final FP32 results match exactly. Selected-column integer oracles, 29 mixed FP16 health checks, output guards and cancellation/recovery also pass. The timers include final FP32 dequantization, but input quantization and upload happen beforehand. These are quantized-input FFN core timings, not complete inference or API throughput.
+
+| Core experiment | Serial 128 rows (ms) | Serial halves (ms) | Overlapped halves (ms) | Net time reduction |
+|---|---:|---:|---:|---:|
+| Driver cache synchronization | 21.19 | 20.04 | 17.94 | 15.30%; 10/12 positive blocks |
+| Native cache helpers | 19.00 | 19.71 | 17.60 | 7.38%; 11/12 positive blocks; below the 10% gate |
+
+These experiments ran in different source and clock cohorts. Their absolute difference cannot be attributed solely to cache policy. Separate comparisons with existing native replay measured 17.87 vs 17.99 ms (v1), and 20.09 vs 18.08 ms (v2). The prototype omits input work, so neither establishes a complete FFN win. In v2, native cache helpers were configured on both sides, but eligibility differed: the existing capture recorded six native invalidation sites and zero native cleaning sites. The reason for those cleaning-guard misses is still unknown.
+
+Replay also lacks complete-write recognition for SDK quantization and erf packing. A **default-off** capture-time experiment, `ONPU_REPLAY_EXTRA_PACK_ALIAS=1`, adds their eligibility while retaining extent, future-reader, lifetime, overlap and cache checks. CPU tests initialize outputs with opposing poison patterns and verify every packet and scale bit, including partial, padded and nonfinite cases. This experiment is not hardware-qualified or enabled by the app. Validation: six focused CPU tests and two subtests; 15 additional decode/generation CPU tests; mypy on 293 files; full-repository Ruff.
+
+The existing shared quantizer is exact in six CPU cases and reduces component time from 0.367 to 0.338 ms (8.02%). No model gain is claimed. Next, compare complete FP32-input native FFN captures with the packing-alias flag off/on, using the same physical weights, and record actual aliases and cache-guard metadata.
+
+All four hardware cases exited successfully. Original sessions, settings and selection were restored with two fresh replies and the original GPU process preserved. **Selected API remains 279.19 prefill / 15.80 decode tok/s**, versus RKLLM 331.41 / 15.61. Prefill parity, cached latency, independent quality and maximum context remain open. [Trials, numerical checks, sources and restoration](docs/benchmark-spark-stream-ffn-20261102.json).
+<!-- end spark-stream-ffn-investigation-20261102 -->
+
+
+<!-- spark-half-sdk-production-20261102 -->
+## Spark-X2.5 — qualified 64-row NPU command port, November 2
+
+The production backend now accepts explicit SDK shapesM64/N12288/K2048 andM64/N1024/K2048, using the actual captured one-task-per-core commands. This is a command-path port for the proposed two-half FFN pipeline; streaming and full-model gains are not yet qualified. Existing model arithmetic and selected API results are retained in their measured source epochs.
+
+| M / N / K | Ordinary matrix-call median(ms) | SDK matrix-call median(ms) | Time reduction |
+|---|---:|---:|---:|
+| 64 / 12288 / 2048 | 1.659 | **1.175** | 29.1% |
+| 64 / 1024 / 2048 | 0.582 | **0.465** | 20.2% |
+
+Each of the literal and production cohorts passes28fullINT32 checks and29alternatingFP16health checks with guarded outputs; the production run has no prototype override. Four SDK one-core captures pass their independent integer oracles, and324ordered command words match the selected three per-core widths. CPU A16/C4 split/merge prerequisites pass six active-row boundaries, including64/65and127/128. These primitive numbers exclude packing and output dequantization and are not LLM throughput.
+
+Validation:11CPU tests,1hardware-onlyskip,3subtests, mypy293files andfullrepositoryRuff. All six hardware cases exited0. Original services/settings/selection and two fresh replies were restored, preserving the original40kGPU process and stock board settings. Actual API remains279.19prefill/15.80decode versus RKLLM331.41/15.61; prefill parity, cached latency, quality and model maximum remain open. [Capture, production results, sources and restoration](docs/benchmark-spark-half-sdk-20261102.json).
+<!-- end spark-half-sdk-production-20261102 -->
+
+
+<!-- spark-closed-screens-20261102 -->
+## Spark-X2.5 — closed component screens, November 2
+
+No new full-model timing is claimed. GPU HOST-import erf packing passes all8exact packet/scale cases but is slower:10.55ms CPU versus17.47ms GPU, including completion. Dynamic4/16-row scheduling is16.77%/5.37% slower. The interpolated FP32factor table is31.45% slower despite low2.15e−7normalized activation error. The tanh approximation saves only5.41%, below its declared20%CPU gate; neither approximation proceeds to modelquality testing. Keeping WFE workers active changes four-callback time by only−0.04%. Prefetch16 saves4.37% in the component, insufficient to close the full-request gap. All trials are retained and no variant is promoted.
+
+The diagnostic CPU split does not establish parking as a bottleneck: median elapsed3.84ms versus maximum worker-thread CPU2.67ms includes host/scheduling differences, and the paired hot-dispatch result is negligible. The next larger hypothesis is CPU/NPU overlap on separate64-row halves. Its CPU prerequisites already pass six boundary cases (1/17/64/65/127/128active): exact input A16 partitioning, output C4 packed bytes and scales. This is not an overlap, coherency or speed qualification. Selected API remains279.19prefill/15.80decode; prefill parity and cached-first-request latency remain open. [All component trials and prerequisites](docs/benchmark-spark-closed-screens-20261102.json).
+<!-- end spark-closed-screens-20261102 -->
+
+
+<!-- spark-sdk-api-20261102 -->
+## Spark-X2.5 — first functional candidate API, November 2, 2026
+
+The isolated SDK/head-gate/scalar-decoder profile passes10uncached128-input/64-output requests and18serving checks atcontext512. All repeated responses match,225projections executeonNPU and28erf-GELU/head-gate/attention blocks are verified. The original40kGPU remains resident. Stock adaptive settings and the2GiBreserve are preserved; minimum available RAM is3.96GiB. Both owners restored original sessions/settings/selection with two fresh replies. The first guard-only failure is retained.
+
+Pairs are **RKLLM / oNPU candidate**, tok/s: prefill **331.41** /279.19, decode15.61 / **15.80**. API TTFT is458.47ms versus386.23ms. This is one process and a narrow decode median lead; prefill parity remains open. The candidate is an isolated overlay, **not the production default**. The main table now selects this actual API result; the old222.69/14.65backend result remains history and is not a matched causal baseline.
+
+Cached follow-up is functionally correct but its first request takes2623.52ms with127input tokens reused and1output token. Only this first cached request was measured; steady cached latency and the role of compilation are unknown. Streaming, cancellation/recovery and448+64contextboundary checks pass. Independent quality, model maximum and concurrent generation remain unqualified. Next separate first-capture latency from repeated cached cost and inspect the one-token prefill path before considering warmed scalar first-token replay.
+
+Validation:462app tests,3skips,30subtests;34focused options tests; mypy293files; fullbackend andchangedapp Ruff. The app adds erf-GELU/head-gate capabilities and checks both SDKtiles12288+1024; no backend arithmetic/kernel/default was changed. [All trials, checks, source epoch, failures and restoration](docs/benchmark-spark-sdk-api-20261102.json).
+<!-- end spark-sdk-api-20261102 -->
+
+
+<!-- spark-fast-exp-screen-20261102 -->
+## Spark-X2.5 — corrected GELU screen and API candidate, November 2
+
+**The earlier positive GELU component screen used generic exp2, while the full-model recipe uses fast exp2. Its gain does not establish an improvement to that recipe.** New CPU pairs set both actual fast-exp2 flags before backend imports. All eight adversarial packet/scale cases stay bit-exact in each cohort, but wave-only, scratch-only and combined scratch/batched-exp candidates regress10.52%,1.82% and6.63% respectively. All are rejected; no kernel is ported.
+
+The existing SDK/head-gate/scalar-decoder recipe was subsequently tested through an isolated Spark API profile; the completed candidate report above records279.19/15.80tok/s. It previously passed full-model exactness and measured275.67prefill/15.72decode, versus published331.41/15.61. It remains below the prefill target. The app now has checked erf-GELU/head-gate capability plumbing; production profile selection is unchanged pending actual serving qualification. [Corrected CPU evidence](docs/benchmark-spark-fast-exp-screen-20261102.json).
+<!-- end spark-fast-exp-screen-20261102 -->
+
+
+<!-- spark-cpu-tiling-20261102 -->
+## Spark-X2.5 CPU tiling screen, November 2, 2026
+
+These are CPU-only component results, not new full-model throughput. All attention variants are bit-exact in six cases covering active rows1/17/65/127/128, cached starts0/3/128 and poisoned future/inactive rows. Twelve balanced timing rounds use the actual8-query-head/2-KV-head/dim256 geometry. The two-row case revalidates the earlier paired-query result; it is not a newly discovered optimization.
+
+| CPU attention layout | Control median(ms) | Candidate median(ms) | Component time reduction |
+|---|---:|---:|---:|
+| Eight query rows, channel tile2 | 1.979 | 1.870 | 5.48% |
+| Two rows × four grouped heads, channel tile2 | 1.892 | 1.748 | 7.61% |
+| Four rows × four grouped heads, channel tile2 | 1.949 | 2.030 | −4.18%; rejected |
+
+The separate exact erf-GELU row-wave screen measures4.472→4.104ms with generic exp2. A subsequent actual-fast-exp2 pair regresses10.52%, so the earlier gain and any projected full-model saving from it are superseded. Attention remains a component-only result, and the roughly78ms full-prefill gap remains open. No prototype is promoted and selected model timings stay unchanged. No NPU batch or service reconfiguration was needed. [Raw cases, all timings and source artifacts](docs/benchmark-spark-cpu-tiling-20261102.json).
+<!-- end spark-cpu-tiling-20261102 -->
+
+
+<!-- spark-partial-qkv-rejected-20261102 -->
+## Spark-X2.5 — exact QKV fusion rejected; current profile, November 2, 2026
+
+The private QKV prototype is **not promoted**. After correcting its initial geometry assertion, ordinary/SDK CPU oracles pass for actual64/256 rotary widths, the trained block's logits/cache are exact, and the full model executes28 prepared-QKV kernels with both32×131,072 vectors bit-exact. However, sixteen balanced complete requests measure control/candidate prefill **282.48/272.56tok/s (−3.52%)**, with three of four blocks slower; decode15.80/15.82 is effectively unchanged. Numerical correctness did not produce a useful speedup.
+
+One separate diagnostic profile of the current WFE1/SDK1/GQA1/head-gate/static/scalar32 recipe identifies CPU erf-GELU packing94.08ms, CPU grouped attention62.07ms, and the largest SDK gate/up matmul58.85ms in prefill. These instrumented times are not throughput measurements. The generic-exp2 CPU row-wave screen passes exactness, but the subsequent actual-fast-exp2 pair is slower and rejects the prototype. All four owner attempts, including the initial failed assertion, are retained. Original services/settings/selection are restored with two fresh replies. [All trials, exactness, current profile and source artifacts](docs/benchmark-spark-partial-qkv-rejected-20261102.json).
+<!-- end spark-partial-qkv-rejected-20261102 -->
+
+
+<!-- spark-event-wait-paired-20261102 -->
+## Spark-X2.5 — event-wait model pair, November 2, 2026
+
+The existing newer backend recipe passes a single-resident wait-policy test: control/candidate decode **14.52/15.72tok/s (+8.26%)**, TTFT468.84/464.35ms (−0.96%) and prefill273.09/275.67tok/s. All four block decode gains are positive (4.36%,7.46%,9.66%,8.44%); all sixteen generated sequences and both32-vector full-vocabulary sets are exact. Mode0/1 is observed and restored0, with setup inside request latency. No arithmetic, OS or register recipe changes.
+
+Decode's model median narrowly exceeds the published15.61 target; prefill remains below331.41. This is not an API qualification or promotion. The original services/settings/selection were restored with two fresh replies. A private partial-RoPE QKV prototype now has eight CPU oracle cases exact across ordinary/SDK layouts, including dynamic positions/tails and full cache bytes; its one-trained-block NPU check is running. No production kernel/default changed. [All wait trials, scopes, sources and exactness](docs/benchmark-spark-event-wait-paired-20261102.json).
+<!-- end spark-event-wait-paired-20261102 -->
+
+
+<!-- rwkv-event-wait-default-api-20261102 -->
+## RWKV7 — qualified event-wait default API, November 2, 2026
+
+The exact RWKV7-1.5B/context512 recipe now enables existing user-space event waiting. Two fresh default workers pass20 measured uncached128-input/64-output requests and36 serving checks, with historical replies unchanged. Each parent starts with WFE0; the checked profile overrides its actual child to WFE1, with placement confirmed. Original services/settings/selection are restored with two fresh replies; original server8091 and GPU PID are preserved. Fresh app processes use the new profile.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RKLLM /oNPU | Tokens/s, RKLLM /oNPU | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | ---: | ---: | :---: |
+| RWKV7 | 1.5B | W8A8 /INT8 projections+FP32 helpers | 128 | 64 | 634.34 / **563.90** | 13.82 / **15.12** | 1486.19 / — |
+
+Prefill proxy: RKLLM201.78 /oNPU **226.99tok/s**. Both default process medians lead in both phases. Two preceding environment-qualified workers also lead (229.90/15.19 and226.65/15.11); their earlier source epoch is retained separately. The only runtime-source difference is the tested profile default, not a kernel/math change.
+
+The single-resident paired model comparison isolates the C wait policy: decode+12.55%, all four blocks positive, TTFT−0.63%, and all192 full-vocabulary vectors under both modes exact. API results confirm serving in separate clock/thermal cohorts; they do not attribute the entire cross-cohort API delta to WFE. Stock adaptive governors and the2GiB reserve are preserved; no sudo/voltage/IRQ/governor change. Validation:460 app tests,3skips,30subtests; mypy293 files; backend and changed-app Ruff. Independent original/RKLLM quality, model maximum and concurrent generation remain open. The prior latest stock195.43/13.40 and rejected narrow-CBUF results remain historical. [Every worker, trial, check and source epoch](docs/benchmark-rwkv-event-wait-api-20261102.json).
+<!-- end rwkv-event-wait-default-api-20261102 -->
+
+
+<!-- rwkv-event-wait-paired-20261102 -->
+## RWKV7 — paired event-wait model result, November 2, 2026
+
+The single-resident event-wait candidate passes its predeclared model gate: decode **13.31→14.98 tok/s (+12.55%)**, TTFT618.14→614.25ms (−0.63%), and prefill proxy207.07→208.38tok/s. All four block decode gains are positive (11.09%,12.10%,34.32%,21.42%). All192 full-vocabulary vectors under both modes and every generated sequence are bit-exact. The C wait mode is observed as0/1 through inference and restored afterward.
+
+Both arms hold ordinary AttentionPool ownership across each request and leave the shared decode bridge inactive; this boundary differs from the actual API. These are unprofiled paired model measurements, not an API promotion. Original services/settings/selection were restored with two fresh replies. Two fresh API workers are now qualifying the same existing WFE setting; production defaults remain unchanged and selected latest stock API stays195.43/13.40tok/s. Broader quality/model maximum remain open. [Every request, CPU time, clocks, thermals, exactness and source cohort](docs/benchmark-rwkv-event-wait-paired-20261102.json).
+<!-- end rwkv-event-wait-paired-20261102 -->
+
+
+<!-- rwkv-narrow-cbuf-20261102 -->
+## RWKV7 — latest stock API and narrow-CBUF comparison, November 2, 2026
+
+The narrow-CBUF option is **not promoted**. Four fresh API workers in control/candidate/candidate/control order pass all72 serving checks and40 measured128-input/64-output/context512 requests. Both backend variants preserve192 full-vocabulary vectors exactly and prove48 matching native NPU plans per greedy/teacher capture, with actual bank values0x48/0xb1. Their outputs do not establish comparable RKLLM quality.
+
+| Recipe | TTFT(ms) | Prefill proxy(tok/s) | Decode(tok/s) |
+| :--- | ---: | ---: | ---: |
+| RKLLM W8A8 reference | **634.34** | **201.78** | **13.82** |
+| Latest stock oNPU API | 654.97 | 195.43 | 13.40 |
+| Unpromoted narrow-CBUF API | 684.63 | 186.96 | 13.47 |
+
+Pooled decode changes+0.47%; TTFT changes+4.53%. Both published-rate targets are missed. Prefill geometry is unchanged, so its slowdown is not attributed to CBUF. Temperatures reach85.9°C; recorded CPU maximum-frequency caps fall as low as408/600MHz in some requests. These are observed operating conditions, not privileged tuning changes or a proven sole cause. The earlier203.58/13.62 cohort remains historical; the selected latest stock row is now195.43/13.40. Production code/defaults are unchanged. Original services/settings/selection are restored with two fresh replies;321 source hashes match. [All trials, environments, command-bank proofs, clocks and checks](docs/benchmark-rwkv-narrow-cbuf-20261102.json).
+<!-- end rwkv-narrow-cbuf-20261102 -->
+
+
+<!-- minicpm3-baseline-quality-20261102 -->
+## MiniCPM3 — unchanged-recipe quality control, November 2, 2026
+
+The unchanged absorbed-MLA INT8 recipe matches **all 32 saved full-vocabulary regression vectors bit-for-bit**, then fails the independent same-Q8-checkpoint CPU reference screen on 16 disjoint WikiText-2 windows /1,024 targets. Mean NLL delta is **+0.071466**, pooled perplexity ratio **1.074082** (7.41% higher), case-bootstrap95 upper +0.103619, and worst case +0.258780. The declared limits are log(1.02), log(1.02) and0.1; all three fail.
+
+The expanded candidate's measured mean gap is smaller (PPL ratio1.053664), but its paired case-bootstrap95 interval against baseline is [-0.053666, 0.014573] NLL and includes zero. Both fail the CPU-reference target; the whole quality gap cannot be attributed to expansion. Investigate the shared quantized projection path before another arithmetic-changing speed promotion.
+
+Every NLL and the bootstrap were independently recomputed from finite saved logits. Original services/settings/selection are restored with two fresh replies;321 runtime sources and selected API **36.53 prefill /5.42 decode tok/s** are unchanged. This is a limited implementation reference, not original FP16 HF/RKLLM quality certification. [Raw vectors, gates, source pins and control comparison](docs/benchmark-minicpm3-baseline-quality-20261102.json).
+<!-- end minicpm3-baseline-quality-20261102 -->
+
+
+<!-- minicpm3-wfe-active-api-20261102 -->
+## MiniCPM3 — qualified active decode-pool API recipe, November 2, 2026
+
+Two fresh API workers enable the prepared CPU MLA decode pool under the WFE1 context-512 recipe. Across 20 measured uncached 128-input/64-output requests, median TTFT is **3503.60 ms**, prefill proxy **36.53 tok/s**, and decode **5.42 tok/s**. The prior active-pool-off API cohort was 3581.48 ms / 35.74 / 5.03; the new cohort changes decode by +7.77% and TTFT by -2.17%.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RKLLM / API | Tokens/s, RKLLM / API | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| MiniCPM3 | 4B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **1408.49** / 3503.60 | **5.94** / 5.42 | 4384.02 / — |
+
+Prefill proxy: RKLLM **90.88** / API 36.53 tok/s. Both workers beat the prior 5.027 tok/s decode median, pooled decode gain is at least 3%, pooled TTFT regression is at most 3%, and the owner preserved the 2 GiB reserve and restored original services/settings with two fresh replies. All 40 serving checks and four native paths per worker pass; each native path records 124 projection-pool calls with a nonzero endpoint. Both API rates remain below RKLLM.
+
+The separate paired model run compares active pool on/off with WFE1 in both arms: decode gain 4.44%, all four blocks positive, exact 32 full-vocabulary logit vectors and 22-ID outputs, and exactly 7,812 added dispatches. That is the causal pool evidence; the API comparison is a separate-cohort serving confirmation and does not attribute the entire API delta to the pool. The earlier busy-wait pool rejection remains retained. Validation: 460 app tests (3 skipped), 34 initial plus 23 expanded backend tests, mypy 293 files and backend/scoped-app Ruff. Independent quality, model maximum and broad repeatability remain open. The exact MiniCPM3 source recipe enables active decode dispatch; the backend option remains off for other callers.
+
+[Two API reports, trials, checks and source map](docs/benchmark-minicpm3-wfe-active-api-20261102.json) · [Paired active-pool model evidence](docs/benchmark-minicpm3-wfe-active-decode-20261102.json) · [Retained busy-wait rejection](docs/benchmark-minicpm3-active-decode-20261102.json).
+
+<!-- end minicpm3-wfe-active-api-20261102 -->
+
+<!-- minicpm3-expanded-attention-model-20261102 -->
+## MiniCPM3 — expanded-attention model investigation, November 2, 2026
+
+The staged candidate measured **74.23 prefill-proxy / 5.64 decode tok/s**, with TTFT 1724.27 ms (three measured requests after three warmups, 128 input / 64 output / context 512). Its raw report remains `complete=false`: timing finished, then the teacher-input JIT check failed because its input view differed from capture. The separate corrected numerical run completed; its 32-target local screen **fails**. Scores and thresholds are retained in the report. This screen reuses a repeated-prefix local fixture; independent held-out quality remains open.
+
+Prefill expands K/V on the NPU, then uses narrower CPU QK/PV kernels; decode retains the compressed latent cache and existing pooled projections. This changes arithmetic and is not an arithmetic-preserving optimization. Candidate timing and the selected API use different cohorts and boundaries, so their difference is not a causal speedup claim. RKLLM targets remain 90.88 prefill / 5.94 decode tok/s; both candidate medians remain below them. The candidate is rejected by the local quality screen and is not promoted.
+
+All sixteen attempts, including metadata, allocation-cycle and memory-reserve failures, remain recorded. Original services/settings/selection were restored with two fresh replies. The selected API remains **36.53 / 5.42 tok/s** and its 321-file source epoch is unchanged. [Results, all attempts and source artifacts](docs/benchmark-minicpm3-expanded-attention-model-20261102.json).
+<!-- end minicpm3-expanded-attention-model-20261102 -->
+
+<!-- minicpm3-residual-followup-active-20261102 -->
+### MiniCPM3 — precision, compact buffers and independent quality follow-up
+
+Independent 1,024-target NLL screen fails: mean NLL delta 0.052274, pooled PPL ratio 1.053664, case-bootstrap95 upper 0.078826, worst case 0.191540. Local32 RMS/TV still fail (0.15286/0.06811), despite local PPL ratio0.99070 passing. No serving recipe is promoted. Selected API remains **36.53 prefill /5.42 decode tok/s**, below RKLLM90.88/5.94.
+
+The compact first-prefill CPU QK+softmax+PV chain measures6.135→4.972ms (about19% lower component time), with four guarded cases exactly preserving all active scores/probabilities/outputs. Actual NPU block arrays are byte-for-byte identical to the wider two-component variant. The complete first-block diagnostic preserves ordinary symbolic output exactly and has expanded-static RMS1.39e-7; all cache bytes match. Dynamic-head scheduling passes twelve numerical groups; its speed is unqualified.
+
+The independent same-Q8-checkpoint llama.cpp CPU reference covers16 disjoint WikiText-2 test windows/1,024 targets (NLL2.3654802,PPL10.6491513); all raw logits, target IDs, NLL recomputations and artifact hashes verify. This is an implementation reference, not original FP16 HF/RKLLM quality certification. All owner cases, including failed diagnostic captures, are retained. The wide-FFN CBUF primitive passes exact INT32 results, output guards and twelve FP16 health checks, but primitive time improves only about2%, below the declared25% target. It is not promoted; no full-model speed gain is claimed. Original services/settings/selection are restored with two fresh replies;321 production sources and selected benchmark rows are unchanged. [Results, thresholds, every case and sources](docs/benchmark-minicpm3-precision-layout-quality-20261102.json).
+<!-- end minicpm3-residual-followup-active-20261102 -->
+
+
+<!-- minicpm3-expanded-kv-evidence-20261102 -->
+## MiniCPM3 — expanded-K/V prefill investigation, November 2, 2026
+
+The FP16xFP16→FP32 M128/K256/N5120 SDK primitive passes normal, native and changed-seed layouts, exact output checks and INT8 health before/after. Native run+sync is 1.20+0.06 ms on one core; CPU packing is excluded. Passive capture records one submit/one selected active task (the submit declares three task slots) and exact output, with the ordered decoded register writes retained in the linked raw capture artifact.
+
+The trained-operator screen uses block-0 K_B/V_B tables (full K/V table SHA 04b83ab561111a7e14038bc7ba0f25802d665fcca7fc2287821980c4eda7e853) with six changed synthetic latent inputs. The FP16-input F64 oracle maximum absolute error is 2.98e-07; original-FP32 comparison RMS spans 0.000000–0.000214. Complete operator medians are 23.14 ms CPU-absorbed versus 4.46 ms NPU-expanded. Immutable weight preparation is excluded from those numbers. CPU uses ordinary TinyJit; NPU uses native C replay, so these are different formulations and dispatch boundaries.
+
+These are primitive and component results, not model logits, quality or speed evidence: trained weights cover block 0 only, inputs are synthetic, and no production default changed. The next full-model gate is prefill-only expanded K/V with compressed latent-cache M1 decode retained, predeclared distribution/NLL checks for the arithmetic-changing path, an independent held-out quality screen and original-GPU/2 GiB-reserve restoration.
+
+[Three owner-validated reports, source pins and unmodified register capture](docs/benchmark-minicpm3-expanded-kv-20261102.json) · [Source artifact map](docs/benchmark-minicpm3-expanded-kv-source-20261102.json).
+
+<!-- end minicpm3-expanded-kv-evidence-20261102 -->
+
+
+<!-- minicpm3-llama-cpu-ref-20261102 -->
+## MiniCPM3 — llama.cpp CPU reference, November 2, 2026
+
+The installed binary successfully runs the exact Q8_0 checkpoint with four threads on CPUs4–7, zero GPU layers, depth0, three repetitions and repacking disabled. These are standalone synthetic throughput tests, with different timing boundaries and allocation from the oNPU API; they are not API TTFT or output-quality comparisons.
+
+| Engine / workload | Throughput (tok/s), mean ± sample standard deviation |
+| :--- | ---: |
+| llama.cpp CPU, pp128 | 10.32 ± 0.14 |
+| llama.cpp CPU, tg64 | 2.11 ± 0.59 |
+
+The binary reports **b92761a**, while checkout HEAD is **0893ec9**. Matching b92761a git objects and the actual CPU-library disassembly are retained: the Q8 dot contains SDOT, and the F16 dot contains FMLA and half-to-float conversion. These are different operand/reduction contracts from oNPU's prepared FP16 tables; no direct port or hot-kernel timing is claimed. The matching MiniCPM3 graph expands latent K/V before generic attention, providing a concrete phase-specific prefill strategy to evaluate. Repacking was disabled for memory headroom, so this is not a best-configuration llama.cpp claim. Minimum available RAM remained 6.69 GiB, with the original GPU resident; original services were restored with fresh replies.
+
+[Raw output, exact binary/source identities, ISA and limitations](docs/benchmark-minicpm3-llama-cpu-ref-20261102.json).
+
+<!-- end minicpm3-llama-cpu-ref-20261102 -->
+
+
+<!-- minicpm3-wfe-api-20261102 -->
+## Historical MiniCPM3 — WFE-only API recipe before projection pooling, November 2, 2026
+
+The exact context-512 recipe now enables host-pool event wait (observed mode 1 across 62 shared-pool blocks); decode-specific wait remains off. Two fresh HTTP workers pass 20 measured requests, 40 serving checks and four native execution-path proofs per worker. Pooled median TTFT is **3581.48 ms**, prefill proxy **35.74 tok/s**, and decode **5.03 tok/s**. The previous API cohort measured 3719.64 ms / 34.41 / 4.44; pooled decode change is +13.23% and TTFT change is -3.71%.
+
+| Model | Scope | TTFT(ms), prior API / WFE API | Prefill proxy (tok/s), prior API / WFE API | Decode (tok/s), prior API / WFE API |
+| :--- | :--- | ---: | ---: | ---: |
+| MiniCPM3/4B | 128 uncached input / 64 output / context 512 | 3719.64 / 3581.48 | 34.41 / 35.74 | 4.44 / 5.03 |
+
+Both API processes exceed the previous 4.439 decode median; pooled decode gain is at least 3%, and pooled TTFT regression is at most 3%. Those reports matched their recorded 321-file source epoch before/after the runs, preserve the original GPU, and pass the 2 GiB reserve. The owner restored original services/settings and recorded two fresh replies. A separate paired model-level WFE comparison has exact full logits and all 22 generated sequences; because the API runs are separate cohorts, their rate delta is not attributed entirely to WFE. Both API rates remain below RKLLM (90.88 prefill / 5.94 decode); independent quality and model maximum remain open. The validation record retains 454 app tests (3 skipped), 29 backend worker/lifecycle tests, mypy over 293 files and backend/scoped-app Ruff.
+
+[Two API reports, trials, serving checks and source epoch](docs/benchmark-minicpm3-wfe-api-20261102.json) · [321 runtime source hashes](docs/benchmark-minicpm3-wfe-api-20261102-source.json) · [Paired model-level WFE proof](docs/benchmark-minicpm3-wfe-20261102.json).
+
+<!-- end minicpm3-wfe-api-20261102 -->
+
+<!-- qwen-selected-api-summary-20261102 -->
+## Qwen family — measured API results, November 2, 2026
+
+Seven fresh API cohorts were run from one pinned 321-file source epoch. Subsequent runtime changes are tracked separately; these Qwen timings retain their measured source epoch. The [independent audit](docs/benchmark-qwen-evidence-audit-20261102.json) lists the nine runtime files that now differ and verifies all report hashes and medians; it adds no new timing. Each uses 128 uncached input tokens, 64 actual output tokens and context 512, with stock adaptive governors, no sudo tuning and the original GPU model resident. Qwen3-VL covers text only. The Qwen3 case uses the v1 staged recipe; the other six use v2. The Qwen2 v1 attempt failed its pre-timing placement assertion and is retained separately; it contributes no timing.
+
+Pairs below are **RKLLM / oNPU**. Bold identifies the faster median in each pair; `Tokens/s` means decode. The process runs provide one fresh process per model; they do not establish broad process repeatability. Independent original/RKLLM quality, model-maximum context and the all-model goal remain open.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Qwen2 | 0.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 145.90 / **141.62** | 41.58 / **48.78** | — / — |
+| Qwen3 | 0.6B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 199.09 / **184.83** | 32.91 / **40.48** | — / — |
+| Qwen2.5 | 1.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 378.31 / **355.97** | 16.69 / **17.42** | — / — |
+| Qwen3-VL (text only) | 2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 383.62 / **361.86** | 14.98 / **16.08** | — / — |
+| Qwen3.5 | 0.8B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 587.74 / **427.96** | 27.05 / **30.94** | — / — |
+| Qwen3.5 | 2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 776.95 / **544.88** | 13.59 / **14.39** | — / — |
+| Qwen3.5 | 4B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 2068.88 / **1689.74** | 6.22 / **6.29** | — / — |
+
+Memory is omitted from this summary; individual raw studies retain their own memory data and accounting limits.
+
+| Model | Prefill proxy (tok/s), RKLLM / oNPU | Selected evidence |
+| :--- | ---: | :--- |
+| Qwen2 0.5B | 877.31 / **903.82** | [Current-source run record](docs/benchmark-qwen-current-api-20261102.json) |
+| Qwen3 0.6B | 642.93 / **692.53** | [Current-source run record](docs/benchmark-qwen-current-api-20261102.json) |
+| Qwen2.5 1.5B | 338.35 / **359.58** | [Current-source run record](docs/benchmark-qwen-current-api-20261102.json) |
+| Qwen3-VL (text only) 2B | 333.66 / **353.73** | [Current-source run record](docs/benchmark-qwen-current-api-20261102.json) |
+| Qwen3.5 0.8B | 217.78 / **299.09** | [Current-source run record](docs/benchmark-qwen-current-api-20261102.json) |
+| Qwen3.5 2B | 164.75 / **234.91** | [Current-source run record](docs/benchmark-qwen-current-api-20261102.json) |
+| Qwen3.5 4B | 61.87 / **75.75** | [Current-source run record](docs/benchmark-qwen-current-api-20261102.json) |
+
+Median prefill and decode both exceed the recorded RKLLM rates for 7/7 models. The narrowest leads are Qwen2 prefill (+3.02%, 6/10 requests leading) and Qwen3.5 4B decode (+1.18%, 7/10 leading); Qwen2.5 leads 9/10 requests in each phase. Per-request wins and ranges are recorded in the result JSON; the full set does not establish an every-request lead. All seven reports retain 10 measured requests and 18 serving checks, and their source-before/source-after hashes match the same 321-file measured epoch. The original owner restored its saved services/settings and recorded two fresh replies. Quality, maximum-context qualification and the all-model goal remain open.
+[Seven API reports, per-trial ranges, owner restoration and source manifest](docs/benchmark-qwen-current-api-20261102.json) · [Pinned 321-file source map](docs/benchmark-qwen-current-api-20261102-source.json)
+<!-- end qwen-selected-api-summary-20261102 -->
+
+<!-- minicpm3-worker-profile-20261102 -->
+## Historical MiniCPM3 — worker attribution and wait-policy comparison before API qualification, November 2, 2026
+
+The corrected trace is valid, all four 64-token outputs match, and original models/settings are restored with fresh replies. It contains 446 scheduler/sensor samples (actual median gap 36.38 ms, maximum 61.23 ms) plus exact per-group counters. Instrumentation runs only in the staged process; production runtime files are unchanged.
+
+Equal ten-head query partitions take about **319/320 ms CPU time on CPUs4/5 versus 617/617 ms on CPUs6/7** across 62 layers. Wall time is close to CPU time, so the difference is mostly executing work rather than a long runqueue delay. Value projection differs less: about 200/200 versus 244/244 ms. Request-boundary clocks alone had hidden that per-stage difference.
+
+During decode, each worker on CPUs5–7 is on-CPU for roughly **12.93 seconds across a 13.1-second sample span**, while the main thread uses about 4.36 seconds. This includes busy-waiting. CPU frequency limits fall during the trace; NPU samples stay at 800 MHz. Those observations support a waiting-policy test, not a causal claim that a clock change alone fixes inference. The sampler itself uses roughly 26–30% of one little core; these are diagnostic data, not selected throughput.
+
+The existing event-wait comparison is complete: control/candidate decode is **4.062 / 4.875 tok/s (20.02% higher)**, with median block gain 17.13%. Prefill TTFT regresses 1.85%, within the predeclared 3% limit. All declared gates pass, full logits and 22 generated sequences are exact, and the 2 GiB reserve is preserved. This is a model-level paired result, not an API promotion. Production runtime and selected API remain **34.41/4.44 tok/s**, below RKLLM 90.88/5.94. Original services are restored with two fresh replies after the shared Qwen batch. [Completed policy test and remaining API work](docs/benchmark-minicpm3-wfe-20261102.json).
+
+<!-- end minicpm3-worker-profile-20261102 -->
+
+
+<!-- minicpm3-active-decode-20261102 -->
+## MiniCPM3 — optional active decode projection workers, November 2, 2026
+
+The active CPU projection prototype is **rejected**. Its 61.85% component gain did not carry into complete inference. Across all sixteen balanced measured requests, control/candidate decode is **4.045 / 4.038 tok/s (-0.16%)**. Block effects are +9.94%, −0.25%, −5.69% and −2.77%: only one is positive, and the median is -1.51%. It fails every declared decode gate. Shared-prefill TTFT changes only 0.43%.
+
+All 32×73,448 logits and every generated ID are exact. Per-request source proofs confirm zero callback addresses for serial decode and 124 active callback addresses for the candidate; the teacher path also proves all 124 active projections. This was a real tested branch, not an unused flag.
+
+The optional production code and its test are removed, with a concise reproduction patch retained. All **321 qualified API runtime files are restored byte-for-byte**. Retirement checks pass 19 CPU tests (one skipped), mypy over 293 files and lint. Original services/settings/selection are restored with two fresh replies. Selected API remains **34.41 prefill / 4.44 decode tok/s**, below RKLLM 90.88/5.94.
+
+Next is worker compute/wait and CPU-stage attribution under the actual model workload before another microkernel. Source review confirms parked dispatch already transiently pins the caller to CPU4 and the wake helper targets CPU0; those are not unimplemented fixes. [All trials, gates, exactness, retired patch and restoration](docs/benchmark-minicpm3-active-decode-20261102.json).
+
+<!-- end minicpm3-active-decode-20261102 -->
+
+
+<!-- minicpm3-two-api-20261102 -->
+## Historical MiniCPM3 — initial context-512 API recipe, November 2, 2026
+
+Both fresh HTTP workers pass all forty serving checks. Across twenty measured uncached 128-input/64-output requests, median TTFT is **3719.64 ms**, prefill proxy **34.41 tok/s**, and decode **4.44 tok/s**. MiniCPM3 still misses RKLLM in both phases; this is not an RKLLM-quality-qualified win.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RK / API | Tokens/s, RK / API | memory(MB), RK / API |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| MiniCPM3 | 4B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **1408.49** / 3719.64 | **5.94** / 4.44 | 4384.02 / — |
+
+Prefill proxy is **90.88** / 34.41 tok/s. Each worker uses three warmups, ten measurements and 200 ms idle, stock governors and the original GPU resident. Worker medians are 34.46/4.47 and 34.07/4.39 tok/s. All twenty greedy responses are identical. Native readiness verifies all four greedy/sampled paths; cached requests, streaming, cancellation/recovery, sampling, the 448+64 boundary and overflow rejection pass.
+
+The CPU table change saves 155 MiB, with all 124 packed tables and 32 full-vocabulary vectors exact. The narrowly gated 4.75 GiB working-set estimate keeps the 2 GiB reserve; minimum observed available RAM across the parent/probe samples is 2.27 GiB. Original sessions/options/settings/selection are restored after both batches, with two fresh replies each. Existing server 8091 was preserved; fresh app processes use the qualified source recipe. Independent quality, model maximum and concurrent GPU/NPU generation remain unqualified.
+
+The second-worker port precheck failure is retained; the valid first worker was reused rather than rerun. Both workers use the same runtime hashes and fixtures. This API cohort replaces the historical 32.45/4.85 backend selection; its slower decode figure has a different API/cohort boundary and is not relabeled as a causal regression. [All twenty trials, forty checks, source epochs and restoration](docs/benchmark-minicpm3-two-api-20261102.json) · [Executed sources](docs/benchmark-minicpm3-two-api-source-20261102.json).
+
+<!-- end minicpm3-two-api-20261102 -->
+
+
+<!-- minicpm3-first-api-20261102 -->
+## MiniCPM3 — first complete HTTP worker, November 2, 2026
+
+One fresh API worker passes all **20 serving checks** and ten measured 128-input/64-output/context-512 requests. Median TTFT is **3,714.34 ms**, prefill proxy **34.46 tok/s**, and decode **4.47 tok/s**. Both phases remain below RKLLM 90.88/5.94. The ten greedy responses are identical; original/RKLLM quality and model maximum remain unqualified.
+
+All four greedy/sampled native paths are verified before ready. Cached follow-up reuses 127 tokens; uncached requests, streaming, cancellation/recovery, sampling, the 448+64 boundary and overflow rejection pass. Minimum available RAM is **2.28 GiB** with the original GPU resident and no board tuning. Original sessions/settings/selection are restored with two fresh replies.
+
+The second worker stopped before loading because its plain socket bind rejected TCP TIME_WAIT on the just-closed API port. The valid first worker is retained. A second-worker-only retry now uses SO_REUSEADDR; CPU preflight reproduces the failure, fixes reuse and still rejects a real listener. Same runtime sources, fixtures and request protocol are preserved. Independent-worker replication is pending, so the selected timing row is not yet replaced.
+
+The next decode candidate now has component evidence: with 62 independent query/value weight tables, active projection workers reduce combined direct-C time from **19.87 to 7.58 ms (61.85%)**. Parked workers take 8.11 ms. All output bytes match across ordinary/zero/nonfinite/large inputs, including 1,984 cross-variant layer comparisons. This probe ran only after the prior hardware owner restored services, before the retry began. No production kernel has changed; complete-model and API measurements must establish any gain. [All API results, failed second startup, retry and CPU probe](docs/benchmark-minicpm3-first-api-20261102.json).
+
+<!-- end minicpm3-first-api-20261102 -->
+
+
+<!-- minicpm3-pack-once-20261102 -->
+## MiniCPM3 — redundant MLA table storage removed, November 2, 2026
+
+The new explicit `cpu_mla_pack_once` backend option packs directly from validated lazy CPU MLA weights. It keeps ordinary contiguous preparation as the default and rejects unsupported combinations. The CLI exposes the option, and the exact API recipe requires backend support and its actual placement marker.
+
+On the complete trained checkpoint, all **124 packed FP16 tables match byte-for-byte**. Logical CPU table allocation falls from **310 MiB to 155 MiB**, saving **155 MiB**. This is CPU preparation evidence; whole-board peak memory and inference still need qualification. Backend CPU checks pass 48 tests (two skipped), app checks pass 453 (three skipped), mypy checks 293 files and backend/scoped-app lint passes. A CPU-only guard now correctly permits the PYTHON host interpreter as well as CPU/NPY; accelerator rejection and all numerical checks remain intact.
+
+Full-model validation now passes: all 32×73,448 logits and every generated ID are exact. With the original GPU resident, minimum available RAM is **2.33 GiB**, and the measured working-set increase is **4.71 GiB**. The narrowly gated estimate is therefore 4.75 GiB, with the **2 GiB reserve unchanged**; 90 admission/profile/runtime checks pass. Fresh API v3 workers are queued in the same owner lease. This qualifies memory and numerics, not API throughput or RKLLM parity. [All table hashes, source epoch, checks and live job paths](docs/benchmark-minicpm3-pack-once-20261102.json).
+
+<!-- end minicpm3-pack-once-20261102 -->
+
+
+<!-- minicpm3-api-integration-20261102 -->
+## MiniCPM3 — API integration and exact SDK capture, November 2, 2026
+
+The exact context-512 MLA recipe is now implemented for API qualification: mapped/shared weights, CPU MLA attention and projections, fused softmax, raw SwiGLU, safe 24,384-column head tiles, fixed 128-row prefill and scalar decode. Readiness requires the expected warmed greedy and sampled native captures; admission preserves 2 GiB before and after unloading. CPU checks pass 452 app tests (three skipped), 84 final profile tests, mypy over 293 backend files, backend lint and scoped app lint. Whole-app lint still reports 32 pre-existing findings in historical probe copies and older tests; those measured artifacts are unchanged.
+
+The supported single-core SDK capture is now valid: all 12,800 integer outputs are exact, and two tasks cover 8,128+4,672 columns. The source-pinned ordered register dump is retained. Tinygrad currently uses three output tiles of 4,288/4,288/4,224; descriptor differences alone are not speed evidence, and no registers have been changed.
+
+The first API harness attempt failed before model loading because the systemd unit did not inherit ONPU_CASE. Both failures are retained, with original services restored and fresh replies. The fresh v2 wrapper passes actual systemd child-environment checks, but admission refused its first model load under the 5 GiB working-set estimate plus 2 GiB reserve. The second worker stayed unopened; both original services are restored with fresh replies. A CPU-only test on the real first block finds byte-exact packed tables while reducing logical allocations from 5 MiB to 2.5 MiB. That projects to 155 MiB across 62 blocks; full-model memory and numerics must verify the change before revising admission. **No API timing or new RKLLM win is qualified yet.** [Implementation checks, capture, failed attempt and live qualification paths](docs/benchmark-minicpm3-api-integration-20261102.json).
+
+<!-- end minicpm3-api-integration-20261102 -->
+
+
+<!-- minicpm3-raw-swiglu-paired-20261102 -->
+## MiniCPM3 — resident comparison qualifies raw SwiGLU prefill, November 2, 2026
+
+The resident comparison clears its predeclared gate. With both captures in one process, raw SwiGLU reduces median TTFT from **4,256.70 to 3,842.12 ms (9.74%)**. All four balanced blocks favor raw prefill by 8.07–15.38%. This supersedes the earlier separate-process result as evidence for the optimization's prefill benefit; both histories remain preserved.
+
+| Metric | Control | Raw SwiGLU candidate |
+| :--- | ---: | ---: |
+| TTFT (ms) | 4,256.70 | **3,842.12** |
+| Prefill proxy (tok/s) | 30.08 | **33.32** |
+| Decode (tok/s) | 4.203 | 4.442 |
+
+Decode passes the nonregression gate, but the pooled +5.70% difference is not a robust causal decode-speed claim: block effects are −0.20%, −0.05%, +7.38% and +0.45%. This is one continuous resident process with three warmups per arm, eight measured requests per arm in four ABBA/BAAB blocks, 200 ms between requests, 128 input/64 output/context 512, stock O2 and original GPU residency. It does not establish independent-process repeatability or API performance.
+
+All 22×64 generated IDs match. Each measured request proves the intended native branch: zero raw packs per phase for control, 62 for candidate, timers disabled and no GPU calls. Prior source-pinned 32 full-vocabulary vectors for both arithmetic paths are reused. The 2 GiB reserve remains intact; minimum available RAM is 2.15 GiB. Original services/options/settings/selection are restored with two fresh replies.
+
+The following exact-shape SDK capture failed before NPU submission: RKNN 2.3.2 rejects core mask 7 for M=1/N=12,800/K=2,560. No command or speed evidence is claimed from it. Keep this failed case separate from the valid model comparison; a supported single-core capture is the next bounded observation.
+
+Next is an exact MiniCPM3 API recipe and serving qualification before default promotion. The selected historical backend row stays **32.45/4.85 tok/s** pending that work; this cohort's candidate figures above remain separately labeled. Both phases still miss RKLLM 90.88/5.94. [All measurements, gates, native proofs, failed SDK capture and restoration](docs/benchmark-minicpm3-raw-swiglu-paired-20261102.json) · [Executed sources](docs/benchmark-minicpm3-raw-swiglu-paired-source-20261102.json).
+
+<!-- end minicpm3-raw-swiglu-paired-20261102 -->
+
+
+<!-- minicpm3-raw-swiglu-profile-20261102 -->
+## MiniCPM3 — raw SwiGLU phase attribution, November 2, 2026
+
+The compiled raw pack uses the persistent pool in all 62 prefill layers, with no per-call thread creation. It costs **89.23 ms** in native prefill. The new diagnostic totals 3,439.71 ms (CPU 2,786.22, NPU 576.36, copies 77.13), compared with 3,980.95 ms in the separate retained control profile. Sigmoid and intermediate packing costs disappear, but CPU projections rise from 697.25 to 881.68 ms and the query-layout kernel from 270.13 to 327.87 ms. These separate instrumented processes show changing stage costs, not a causal speed result.
+
+Decode remains NPU dominated: 9,200.96 of 12,691.87 ms across 63 steps. Wide FFN NPU work alone costs 4,197.16 ms; raw CPU packing costs 226.30 ms. The standalone CPU packing comparison used ordinary TinyJit dispatch, while complete inference uses native C replay. Those timing boundaries differ; the 81.6%/69.7% component gains cannot be treated as model-stage savings.
+
+All four 64-token outputs match. Actual raw-pack and fused-softmax counts are 62 in prefill and 3,906 in decode. Sources match the control epoch, stock settings and the 2 GiB reserve are preserved, and original services/settings/selection are restored with two fresh replies. This is a diagnostic O0 dispatcher with O2 arithmetic helpers, not a new selected throughput cohort. MiniCPM3 stays **32.45 prefill / 4.85 decode tok/s**, below RKLLM 90.88/5.94.
+
+Next is a staged resident-model comparison with independent captures: three warmups per arm, four balanced ABBA/BAAB blocks (eight measured requests per arm), and 200 ms between requests. Require at least 5% lower median TTFT, positive prefill in at least three blocks and at most 1% decode regression before further qualification. The unchanged memory reserve may refuse dual captures; no fallback that weakens the reserve is authorized. CPU preflight verifies independent captures and positive/negative validation; earlier type/host-backend preflight failures remain recorded. [Profile, source dispatch and next-stage receipts](docs/benchmark-minicpm3-raw-swiglu-profile-20261102.json).
+
+<!-- end minicpm3-raw-swiglu-profile-20261102 -->
+
+
+<!-- minicpm3-raw-swiglu-rejected-20261102 -->
+## MiniCPM3 — raw SwiGLU not promoted, November 2, 2026
+
+The existing fused raw SwiGLU path is exact on the trained model, but this batch does not establish a useful complete-request gain. All three unprofiled requests per arm give control/candidate TTFT **3,960.36 / 3,852.89 ms** (2.71% lower), prefill proxy **32.32 / 33.22 tok/s**, and decode **4.929 / 4.899 tok/s** (0.60% lower). Separate processes and the observed request spread do not establish a reliable small prefill improvement. No default or selected timing is changed; MiniCPM3 remains **32.45 prefill / 4.85 decode tok/s**, below RKLLM 90.88/5.94.
+
+All 32×73,448 logits and every generated token remain byte-exact. The candidate executes 62 raw pack kernels in each phase. Prefill captured calls fall from 7,092 to 5,852, and decode from 4,056 to 3,870; NPU submission counts are unchanged. Removing calls alone does not prove a speedup.
+
+CPU packing components had improved by 81.6% in prefill and 69.7% in decode. The CPU wrapper incorrectly rejected host-only NPY buffers after completing its timings; that failed report is preserved, with separate verification of the completed measurements and NumPy host allocator. The first launch also lacked PYTHONPATH; retain its log. All 49 CPU tests pass (three NPU tests skipped), mypy checks 293 files and Ruff passes. The new CPU regression test covers the actual hidden-6,400, 12,288+512 up tiles and 4,096+2,304 down splits, including inactive rows and nonfinite values.
+
+Both arms use stock O2, three warmups, three measured 128-input/64-output/context-512 requests and original GPU residency. Minimum available RAM is 2.16/2.23 GiB. Original services/options/settings/selection are restored with two fresh replies. Next is candidate phase attribution and actual pack-worker verification, to explain why the isolated gain did not carry to the model before choosing another change. [All trials, exactness, CPU failures, checks and restoration](docs/benchmark-minicpm3-raw-swiglu-rejected-20261102.json) · [Executed sources](docs/benchmark-minicpm3-raw-swiglu-source-20261102.json).
+
+<!-- end minicpm3-raw-swiglu-rejected-20261102 -->
+
+
+<!-- minicpm3-projection-tiles-rejected-20261102 -->
+## MiniCPM3 — projection tile screens rejected, November 2, 2026
+
+Wider CPU projection tiles preserve every tested output byte but miss the predeclared 20% aggregate-prefill component gate. With fixed production shapes, the best column-only tile reduces the median paired query/value total by 16.45% (7.308→6.106 ms). Sharing weights across eight rows reaches 18.95% (7.728→6.263 ms); decode gains are below 1%. None is ported. Selected complete-model speed remains **32.45 prefill / 4.85 decode tok/s**.
+
+The two fixed-shape screens pass 704 and 1,408 full-buffer comparisons, including tails, poisoned inactive input, NaN/Inf, signed zero and large finite inputs. An earlier 704-comparison screen left dimensions dynamic; its timings are retained but excluded from the production decision. All source/ELF artifacts and trials are preserved. No NPU/GPU device was opened by these screens, and the original services/options/settings remain ready and restored.
+
+Next is the existing fused SwiGLU path: first qualify exact packed payloads/scales for hidden 6,400 and down splits 4,096+2,304, then complete-model numerics and unprofiled performance if that passes. It targets the separately profiled sigmoid/copy/quantization work; no improvement is claimed yet. [All screens, rejection gates and sources](docs/benchmark-minicpm3-projection-tiles-rejected-20261102.json).
+
+<!-- end minicpm3-projection-tiles-rejected-20261102 -->
+
+
+<!-- minicpm3-post-softmax-profile-20261102 -->
+## MiniCPM3 — current fused-softmax profile, November 2, 2026
+
+A fresh instrumented request now profiles the retained fused-softmax path. Native prefill is 3,980.95 ms: CPU 3,218.90 ms (80.9%), NPU 628.50 ms and copies 133.55 ms. Largest CPU costs are prepared projections 697.25 ms, QK 526.69 ms, PV 450.15 ms, sigmoid gate 344.98 ms and fused softmax 180.44 ms. This replaces the older pre-softmax diagnostic as the basis for choosing kernels; it adds no selected speed result.
+
+Across 63 decode steps, native execution is 12,522.24 ms: NPU 9,035.03 ms (72.2%), CPU 3,429.34 ms and copies 57.87 ms. The wide FFN NPU matmul alone costs 4,184.55 ms; CPU projections cost 1,344.57 ms. Prefill and decode therefore need different optimization targets.
+
+All four 64-token generations match the saved regression IDs. Fused softmax runs 62 times in prefill and 3,906 times in decode. Runtime source hashes are unchanged. The diagnostic dispatcher uses the established O0 compilation workaround; arithmetic helpers remain O2. Minimum available RAM is 2.30 GiB, and original services/options/settings/selection are restored with two fresh replies. Selected MiniCPM3 remains **32.45 prefill / 4.85 decode tok/s**, below RKLLM 90.88/5.94; API, independent quality and model maximum remain open.
+
+Next is a CPU-only projection-column screen against the actual captured 40-head layouts. Even a 20% projection gain predicts only about 3.5% native-prefill saving; full-model measurement remains required before promotion. [Profile, source/compile receipts and restoration](docs/benchmark-minicpm3-post-softmax-profile-20261102.json) · [Executed sources](docs/benchmark-minicpm3-post-softmax-source-20261102.json).
+
+<!-- end minicpm3-post-softmax-profile-20261102 -->
+
+
+
+
+## MiniCPM3 PV head reuse — rejected, November 2, 2026
+
+The exact four-head/two-row PV kernel passes the full-model logit and token checks, but does not demonstrate a useful end-to-end gain. Across all three unprofiled requests per arm, control versus candidate TTFT is 3763.44 versus 3757.49 ms: only 0.16% lower. Decode is 4.922 versus 4.978 tok/s, a 1.13% lead within limited process/run evidence. Actual head-reuse counts are verified at 62 calls in each phase; it was not an unused path.
+
+The CPU component screen had reduced PV time by 27.9% in prefill and 45.7% in decode, with all 288 variant comparisons exact. That result did not carry into a material complete-request improvement. The experimental flag and C kernel are removed, and the verified fused-softmax runtime is restored byte-for-byte. CPU tests, mypy and Ruff pass after removal. Selected MiniCPM3 remains **32.45 prefill / 4.85 decode tok/s**; RKLLM parity, API, independent quality and model maximum remain open.
+
+Original sessions/settings/selection are restored with two fresh replies, with no board tuning. Next is a post-softmax phase profile before another kernel change. [All trials, exactness, retirement and restoration](docs/benchmark-minicpm3-pv-head-rejected-20261102.json) · [Measured and restored source epochs](docs/benchmark-minicpm3-pv-head-rejected-source-20261102.json).
+
+
+## MiniCPM3 4B — exact fused softmax backend, November 2, 2026
+
+The opt-in fused softmax reduces measured TTFT by **29.9%** and raises decode by **5.1%** against the current pooled-prefill/serial-projection-decode control. Candidate medians are **32.45 prefill-proxy / 4.85 decode tok/s**, TTFT 3944.68 ms. MiniCPM3 still trails RKLLM in both phases.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RK / backend | Tokens/s, RK / backend | memory(MB), RK / backend |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| MiniCPM3 | 4B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **1408.49** / 3944.68 | **5.94** / 4.85 | 4384.02 / — |
+
+Prefill proxy is **90.88** / 32.45 tok/s. The current control measures 5629.94 ms / 22.74 prefill / 4.62 decode. Each arm is one process with three full warmups and three measured uncached 128-input/64-output requests at context 512, stock Clang O2 and adaptive governors, with original GPU residency. All samples are retained; separate processes do not establish a causal paired API gain.
+
+Both arms retain all 32×73,448 saved logit values and every generated ID byte-exact. The new kernel runs in all 62 layers during prefill and decode. Zero-tail lineage reuses QK scores, normalized probabilities and latent context without extra padding copies. The CPU checks pass 35 tests; mypy checks 293 files and lint passes. The unchanged 2 GiB reserve remains enforced; minimum available RAM is 2.05 GiB. Both original sessions/settings/selection are restored with two fresh replies.
+
+`ONPU_MLA_FUSED_SOFTMAX=1` remains opt-in. No app default, independent original/RKLLM quality or model-maximum qualification is claimed. This updates the preferred backend candidate from the older 15.72/4.61 row; API qualification and the full RKLLM-parity goal remain open. [All trials, full-vector checks and restoration](docs/benchmark-minicpm3-softmax-model-20261102.json) · [Measured source epoch](docs/benchmark-minicpm3-softmax-model-source-20261102.json).
+
+
+## Historical MiniCPM3 diagnostic before softmax integration — November 2, 2026
+
+The current diagnostic attributes **82.4%** of native prefill time to CPU work: 4,584.71 ms CPU, 801.71 ms NPU and 174.30 ms copies. Largest costs are MLA PV 817 ms, prepared projections 683 ms, sigmoid 559 ms, QK 558 ms and softmax/layout kernels. The projection-pool option now keeps single-row decode serial; the trace verifies 124 pooled projection calls in prefill and zero pooled projection calls in decode. All four 64-token outputs match the saved reference.
+
+This is an instrumented diagnostic, not a new speed row. O2 and O1 replay compilation both triggered the unchanged 2 GiB reserve guard; both failed runs remain recorded. A diagnostic-only O0 dispatcher completed with 2.31 GiB minimum available RAM. Arithmetic kernels stayed at O2; stock board settings and original GPU residency were preserved. At that stage, the selected MiniCPM3 row was 15.72 prefill / 4.61 decode tok/s. The later exact backend qualification above replaces that selection; RKLLM parity remains unmet.
+
+The next candidate fuses generic softmax max/exp/sum/divide while preserving each head's sequential reduction order. Both CPU screens pass **144 exact full-buffer cases** against the captured generic C kernels, including exceptional values and dynamic row/position boundaries. With the actual endpoints, direct-C prefill medians are 10.113 ms original, 6.858 ms serial and **3.781 ms pooled**. Decode is 0.290 ms original, 0.061 ms serial and **0.017 ms with the active pool**. The first screen parked decode workers and measured 0.089 ms pooled; that slower result remains recorded. Kernel and reference objects are identical across screens. These were component gains only at that stage. The full-model numerical and backend checks are now recorded above; API qualification remains pending.
+
+All original sessions, settings and selection are restored with two fresh replies. The later MLA-only source change has its own epoch; earlier Qwen2 API figures retain their measured sources. [Raw profiles, all failures, CPU cases and restoration](docs/benchmark-minicpm3-profile-softmax-20261102.json) · [Executed sources and matching CPU objects](docs/benchmark-minicpm3-profile-softmax-source-20261102.json).
+
+
+## Qwen2 0.5B — K-split production API, November 1, 2026
+
+Both fresh HTTP worker medians beat the published prefill and decode rates. Across all 20 requests, median TTFT is **134.57 ms**, prefill proxy **951.20 tok/s**, and decode **48.89 tok/s**. This supersedes the earlier selected Qwen2 874.01/48.64 cohort. The two worker medians are 988.37/48.93 and 922.97/48.82 tok/s. All 36 serving checks pass.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RK / API | Tokens/s, RK / API | memory(MB), RK / API |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Qwen2 | 0.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 145.90 / **134.57** | 41.58 / **48.89** | 669.56 / — |
+
+Prefill proxy is 877.31 / **951.20 tok/s**. 16/20 prefill requests and 20/20 decode requests lead reference; every-request guarantees and broader repeatability remain open. These are greedy, uncached, context-512 requests after three warmups per process, with 200 ms idle, stock adaptive governors and the original GPU resident. RKLLM reports maximum CPU/NPU-frequency conditions.
+
+The guarded recipe retains each original 4,096-channel quantization scale, runs two 2,048-channel down products, and adds INT32 partials before FP32 dequantization. Its current batched CPU packer removes the old prototype's overhead. All 32×151,936 local logit values and generated IDs remain byte-exact. The separate 40-request same-worker comparison improves TTFT by 4.20% (144.81→138.73 ms); the later API cohort is distinct. Partial/dynamic chunks and decode retain the original path. The worker verifies a warmed native capture containing all 48 split tasks before ready.
+
+Tests pass: 26 backend CPU, 37 app CPU, mypy over 292 files, and lint. The additional packed weights use 84 MiB; minimum available RAM with the original GPU resident is 5.20 GiB. Both original sessions, settings and selection are restored with two fresh replies. The existing 8091 parent was preserved; a fresh app process uses the new defaults. Independent original/RKLLM quality and model-maximum context remain unqualified. The six other Qwen rows retain their dated median leads.
+
+[All trials, numerical/serving checks and restoration](docs/benchmark-qwen2-ksplit-production-20261101.json) · [Executed source epochs](docs/benchmark-qwen2-ksplit-source-20261101.json).
+
+
+## Historical Qwen2 request-level investigation before the port — November 1, 2026
+
+Before the production port above, an unprofiled HTTP control completed 24 uncached 128-input/64-output requests at context 512 in one process. Twelve requests with no added idle measure **885.50 prefill-proxy / 48.85 decode tok/s**; twelve with 200 ms idle measure **905.67 / 48.86**, against RKLLM 877.31 / 41.58. These are descriptive control medians, with individual TTFT ranging from 128 to 181 ms. No new optimization or consistent process-level win is claimed, and the then-selected production cohort stayed unchanged. The later qualification above supersedes that selection. Prefill is the median of per-request input-tokens/TTFT rates.
+
+A separate 24-request instrumented trace puts most latency inside native execution, with about 4–6 ms outside it. The fastest six requests have 130.67 ms median TTFT versus 170.68 ms for the slowest six. Gate/up matmul rises from 20.10 to 32.24 ms and down matmul from 19.33 to 26.88 ms. Reported DDR first reaches the sampled high-frequency threshold around 49.55 versus 120.31 ms in those groups. This is an association; clock settings were unchanged. Startup clock sampling covers the first 350 ms and first text in every request; native counters cover full prefill and decode.
+
+The CPU-only candidate at that stage addressed a concrete omission in the old K-split prototype: its private activation packer predates production's batched exponential guards and bounded conversion. The revised packer passes 13 CPU tests and all eight exact packet cases, retaining the original 4,096-channel scale. Direct-C medians are 0.786 ms old K-split, **0.593 ms new K-split**, and 0.686 ms current production packing. This passes the component gate only. Full-model numerical, unprofiled request and serving qualification were still required at that stage; the completed qualification is recorded above.
+
+Both original services, options and settings are restored with two fresh replies. The initial missing-assets startup failure is retained; app startup is now checked before any original model is unloaded. [All raw runs, clock/counter analysis, source epochs and CPU screen](docs/benchmark-qwen2-idle-native-20261101.json) · [Executed source manifest](docs/benchmark-qwen2-idle-native-source-20261101.json).
+
+
+## Historical Qwen2 normalization follow-up — November 1, 2026
+
+The exact normalization packet prototype is **rejected**. Sixteen-byte conversion and stores improved its CPU component by about 22–25%, but all 40 balanced real-worker requests gave 144.582 ms control versus 144.594 ms candidate TTFT, with 48.834 versus 48.827 decode tok/s. The early 20-request lead did not survive the full comparison. All 32×151,936 local regression logits and generated outputs match. The failed paired gate prevented fresh HTTP cases from launching, so no new API timing is claimed.
+
+The prototype was removed and the prior normalization source restored byte-for-byte. Selected Qwen2 API remains 874.01 prefill / 48.64 decode tok/s versus RKLLM 877.31 / 41.58: **prefill remains open**. The six other Qwen rows retain their dated measured median leads. Broad quality, consistency and model-maximum contexts remain unqualified. Original services, options and settings are restored with two fresh replies; no sudo or board tuning was used.
+
+[All trials, failures, numerical checks and restoration](docs/benchmark-qwen2-norm-pack16-rejected-20261101.json) · [Executed prototype source manifest](docs/benchmark-qwen2-norm-pack16-source-20261101.json).
+
+
+## Historical RWKV7 — vector decay and row pooling, November 1, 2026
+
+The CPU path now vectorizes the exact two-exponential decay expression and parallelizes twelve further independent copy/reduction programs. Per-element and per-row arithmetic order is retained; overlap uses the original serial implementation. CPU screens pass 24 vector and 72 row-program numerical cases plus overlap checks. Wider scan panels and request-level pool scope failed their performance gates and were rejected.
+
+Two fresh production HTTP workers, 20 measured requests and 36 serving checks, use 128 uncached inputs / 64 actual outputs / context 512 with 200 ms idle and stock adaptive governors. Original GPU residency is preserved. The earlier API cohort was 174.94 prefill / 13.47 decode tok/s; retain its separate source epoch and all trials.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RK / API | Tokens/s, RK / API | memory(MB), RK / API |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| RWKV7 | 1.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 634.34 / **628.76** | **13.82** / 13.62 | 1486.19 / — |
+
+Prefill proxy is 201.78 / **203.58** tok/s. Requests leading reference: 12/20 prefill, 1/20 decode. The pooled prefill median leads; worker medians are 206.39 and 201.49 tok/s, so the second narrowly misses 201.78. Both decode medians remain below 13.82. Local 192 full-vocabulary vectors remain byte-exact; this is not independent original/RKLLM quality certification. Streaming, cancellation/recovery and the 448+64 boundary pass. Model maximum and broader quality/repeatability remain open. Both original services/settings are restored with fresh replies; no sudo or board tuning is used. A fresh worker uses the updated backend; other table rows retain their dated sources.
+
+[All runs, source epochs and restoration](docs/benchmark-rwkv7-vector-row-20261101.json) · [Executed sources](docs/benchmark-rwkv7-vector-row-source-20261101.json).
+
+A subsequent small-projection CPU SDOT route was rejected: all 192 regression vectors matched and 190 parallel CPU GEMVs replaced 190 NPU jobs, but backend decode was 14.83 versus 15.19 tok/s control. The unsuccessful route was removed; the API numbers above retain their exact source epoch. [Rejection and reproduction evidence](docs/benchmark-rwkv7-small-decode-rejected-20261101.json).
+
+## Historical Qwen production qualification before K-split — November 1, 2026
+
+The Qwen2 recipe batches four exact exponential guards and uses bounded nearest-even INT8 conversion. A same-worker ABBA screen improved prefill proxy from 835.00 to 885.65 tok/s; the separate-process backend loss is retained. The Qwen3.5 4B head uses 24,384-column tiles: the previous 8,192-column/core state corrupted a subsequent FP16 health operation before the proposed CBUF change ran. The replacement head and actual remainder pass 28 integer/canary checks and 29 cached FP16 checks.
+
+These are fresh unprofiled production HTTP measurements, 128 uncached inputs / 64 actual outputs / context 512, three warmups and ten requests per process, 200 ms idle, stock adaptive governors and original GPU residency. They are published-reference comparisons; RKLLM reports maximum CPU/NPU frequencies.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RK / API | Tokens/s, RK / API | memory(MB), RK / API |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Qwen2 | 0.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **145.90** / 146.45 | 41.58 / **48.64** | 669.56 / — |
+| Qwen3.5 | 4B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 2068.88 / **1588.10** | 6.22 / **6.45** | 4575.78 / — |
+
+| Model | Prefill proxy(tok/s), RK / API | Requests leading both rates |
+| :--- | ---: | ---: |
+| Qwen2 0.5B | **877.31** / 874.01 | 10/20 |
+| Qwen3.5 4B | 61.87 / **80.60** | 10/10 |
+
+All local 32 full-vocabulary regression vectors and historical API response checks pass. Streaming, cached follow-ups, cancellation/recovery and the 448+64 boundary pass. Qwen2's current pooled prefill remains below the target; it is not a win. Independent original/RKLLM quality, model maximum and consistent wins beyond these process cohorts remain unqualified. Original services/settings are restored with two fresh replies; the existing 8091 parent was preserved, so fresh app processes use the new defaults. Qwen2 API hashes predate the later 4B-only admission change; its numerical backend is unchanged. Every cohort retains its actual source hashes.
+
+[Production results and restoration](docs/benchmark-qwen-batched-pack-production-20261101.json) · [Executed sources](docs/benchmark-qwen-batched-pack-source-20261101.json) · [All rejected/paired investigations](docs/benchmark-qwen2-grouped-pack-20261101.json).
+
+## Gemma2 2B — current HTTP API qualification, November 1, 2026
+
+Both independent HTTP worker medians lead the published rates. All 20 measured requests pooled give **235.64 prefill-proxy / 10.68 decode tok/s**, TTFT **543.21 ms**. All 20 prefill requests and 17 decode requests lead reference; each worker passes 18 serving checks. This is 128 uncached input / 64 actual output / context 512, greedy decoding, three warmups and ten measurements per process, fixed 200 ms idle, stock adaptive governors, and original GPU residency.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RK / API | Tokens/s, RK / API | memory(MB), RK / API |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Gemma2 | 2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 598.41 / **543.21** | 10.37 / **10.68** | 2779.22 / — |
+
+Prefill proxy is 213.90 / **235.64 tok/s**. Worker medians are 235.64/10.71 and 236.47/10.46 tok/s. These are scoped measured leads, not every-request guarantees or matched local RKLLM-quality certification.
+
+The unchanged arithmetic passes an independent same-checkpoint llama.cpp CPU screen: 1,024 natural targets, NLL delta −0.05808, case-bootstrap 95% interval [−0.11445,−0.01523], maximum case +0.07476. Broad quality and model-maximum context remain unqualified. Separate CPU-only build 0893ec9 tests pass an 8-token smoke and synthetic **pp128 27.26 / tg64 4.27 tok/s**; these internal CPU boundaries differ from API TTFT.
+
+The exact Gemma2 profile enables event waits only during scalar decode, keeping prefill waiting unchanged. A hot resident ABBA diagnostic preserves identical output tokens and verifies the C wait-policy transitions; decode improves 8.410→9.820 tok/s under thermal limits. That diagnostic is separate from these fresh unprofiled HTTP measurements. During heavy continuous work, CPU6/7 were limited as low as 816 MHz and the NPU reported an 800 MHz maximum, with temperatures around 85–86°C and fan PWM 255. No governor, IRQ, voltage or driver setting was changed.
+
+Two earlier HTTP attempts were refused before inference. The exact checkpoint/size/parameter/context/recipe now receives a measured 4.5 GiB admission estimate, with the global 2 GiB reserve intact; minimum available RAM in the successful APIs is 3.81 GiB. Tests pass: 33 profile/budget, 99 runtime/library/admission, six CPU wait/lifecycle, plus lint. Source R301/A15 is pinned separately from older rows. Both original sessions/settings are restored with fresh replies; existing server 8091 was preserved, so a fresh app startup uses the new defaults.
+
+[All quality, CPU, policy, API and retained failure evidence](docs/benchmark-gemma2-quality-wait-20261101.json) · [Executed source manifest](docs/benchmark-gemma2-event-wait-source-20261101.json).
+
+TeleChat2's skip-down and full 97-group calibrated candidates fail the unchanged original-quality limits (+0.03866 and +0.06811 mean NLL). Neither private prototype is promoted. [Evidence](docs/benchmark-telechat2-current-20261101.json).
+
+## Qwen3.5 0.8B and 2B — direct CPU decode, November 1, 2026
+
+The guarded single-row recurrent kernel is now enabled in the exact Qwen3.5 0.8B/2B context-512 source recipes, alongside the existing 4B recipe. Both actual HTTP workers pass all 18 serving checks: three warmups, ten measured uncached 128-input/64-output requests, fixed 200 ms idle, streaming, cancellation/recovery and the 448+64 boundary. **All 20 measured requests beat both published rates.** Original GPU residency and stock adaptive governors are preserved; no sudo or board tuning is used.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RK / API | Tokens/s, RK / API | memory(MB), RK / API |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Qwen3.5 | 0.8B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 587.74 / **438.16** | 27.05 / **30.26** | 1039.66 / — |
+| Qwen3.5 | 2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 776.95 / **520.35** | 13.59 / **14.31** | 2121.91 / — |
+
+Prefill proxy is **292.13 tok/s** versus 217.78 for 0.8B, and **245.99 tok/s** versus 164.75 for 2B. These are new API cohorts, not a causal prefill improvement: only decode changes. The separate within-process backend ABBA tests improve decode by 4.85% and 1.63%, respectively, over 12 complete generations per model. All 32×248,320 saved full-logit values and all generated IDs remain byte-exact. CPU tests pass (35 backend, 30 app); mypy checks 290 files, and lint passes.
+
+These two API rows use R301/A15 source hashes. Older Qwen rows retain their dated sources. Existing server 8091 was preserved; start a fresh app process to use the new source defaults. Original sessions/settings are restored, with fresh replies from both original models. Independent original/RKLLM quality, independent-process repeatability and model-maximum contexts remain unqualified; these scoped performance leads do not complete those goals.
+
+[API, paired backend and numerical evidence](docs/benchmark-qwen35-small-direct-20261101.json) · [Executed source manifest](docs/benchmark-qwen35-small-direct-source-20261101.json).
+
+Qwen2 prefill consistency remains open: its retained five-process API aggregate is 893.32/48.83 tok/s, but only three process medians beat prefill. The new four-row GQA and GPU packers lose; a faster isolated K2048 down task also loses complete-model TTFT (112.87 versus 106.15 ms). None is promoted. [All retained trials and rejected hypotheses](docs/benchmark-qwen2-current-layout-investigation-20261101.json).
+
+## Phi3 calibrated API — November 1, 2026
+
+The exact Q8_0 checkpoint/context-512 recipe uses 97 calibration groups across 193 projections. All ten uncached 128-input/64-output API requests lead both published targets: median **171.02 prefill-proxy / 7.682 decode tok/s**, TTFT **748.45 ms**. The worker passes 18 checks covering streaming, cached follow-up, the 448+64 boundary, and cancellation/recovery. The original GPU remains resident. This is the current source on isolated API8092; existing server 8091 was preserved. Start a fresh app process to use the new source recipe.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Phi3 | 3.8B | w8a8 / calibrated INT8† | 128 | 64 | 1017.28 / **748.45** | 7.45 / **7.68** | 3758.34 / — |
+
+Fixed-alpha 0.5 scales were collected from eight separate synthetic 128-token prompts, with FFN down unscaled. The unchanged 1,024-target original-Q8_0 CPU screen passes: NLL delta +0.01611190, PPL +1.624%, case-bootstrap 95% interval [-0.00214830,+0.03788581], maximum case +0.13232. This is a limited original-checkpoint screen, not a matched RKLLM-quality comparison or maximum-context qualification. The separate backend result is 192.10/7.788 tok/s and must not replace the API measurement.
+
+The packaged runtime asset preserves all 297,984 measured float32 values. Checkpoint, asset hash, coverage, and exact context/modes are guarded; unsupported requests retain FP16 instead of uncalibrated INT8. A measured 6 GiB admission budget applies only to this exact recipe; global RAM guards remain. Minimum available RAM during the successful API run was 2.65 GiB. Original sessions/settings are restored with two fresh replies.
+
+[All trials, quality and retained failures](docs/benchmark-phi3-scaled-20261101.json) · [Source epochs and runtime asset](docs/benchmark-phi3-scaled-source-20261101.json).
+
+## Historical Phi3 unscaled backend candidate — November 1, 2026
+
+The modern generic recipe measures **198.18 prefill-proxy / 7.807 decode tok/s**, with all 32×32,064 local logit values and 64 generated IDs unchanged. This is an unprofiled backend measurement at 128 input / 64 actual output / context 512, not an API result. This unscaled candidate is superseded by the calibrated API result above; **its quality screen failed and the unscaled recipe is not enabled as a default**.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Phi3 | 3.8B | w8a8 / INT8† (quality screen failed) | 128 | 64 | 1017.28 / **645.87** | 7.45 / **7.81** | 3758.34 / 6539.96* |
+
+The 1,024-target original-checkpoint screen gives NLL 2.17686250 versus 2.12285684: +0.05400566 nats/token, PPL +5.55%, case-bootstrap 95% interval [+0.03742,+0.07351]. It exceeds the predeclared mean and interval limits; those limits are unchanged. Thirteen completed original-reference contexts were retained after a timeout; the remaining three and two exact cross-process repeats complete the reference without rewriting the failure.
+
+Separate CPU-only llama.cpp 0893ec9 synthetic references: **pp128 10.87 / tg64 3.19 tok/s**. These are separate internal tests, not first-answer TTFT or one 128+64 conversation. The new `--device CPU` calibration route passes 11 CPU tests and 12 subtests, but has not yet produced Phi3 scales. Next is separate-prompt input-channel calibration, keeping down projections unscaled, followed by unchanged quality gates and fresh performance/API checks. All original sessions/settings are restored with two fresh replies; six cases passed and three launcher/timeout failures remain recorded.
+
+[Full study, all trials and quality failure](docs/benchmark-phi3-current-20261101.json) · [Executed source cohort](docs/benchmark-phi3-current-source-20261101.json).
+
+
+## Historical Gemma2 backend preparation before safe-head/API qualification
+
+The fast raw-token backend candidate measures 509.63 ms TTFT, **251.16 prefill-proxy tok/s**, and 9.95 decode tok/s against RKLLM 598.41 ms / 213.90 / **10.37**. It retains all 32×256,000 current-control logit values exactly. This is three measured 128-input/64-output requests after three warmups at context 512; it is not an API or independent-quality result. Decode still misses reference, and this candidate is not promoted to the app.
+
+| Backend case | TTFT(ms) | Prefill proxy(tok/s) | Decode(tok/s) |
+|---|---:|---:|---:|
+| Retained options, measured source cohort | 831.31 | 153.97 | 9.93 |
+| Generic fast path, measured source cohort | **509.63** | **251.16** | 9.95 |
+| Published RKLLM | 598.41 | 213.90 | **10.37** |
+
+The fast path selects shared workers for plain GELU graphs, static prefill, packed Q8 embedding, CPU token buffers, native borrowing, and scalar replay. Both cases retain mapped/file-backed weights and shared packed projections; CPU allocation-cache suppression during configuration leaves minimum available RAM of 4.49 GB and 4.57 GB respectively (rounded), while the original GPU remains resident. Existing current-code flags are evaluated together; no per-flag causal gain is claimed.
+
+**This earlier preparation was blocked by a transition defect:** the retained M1/K2304/N24576 task gives exact integer output, but the next cached FP16 health call fails. The failing logical task has 8,192 columns per core. The new bank setting had not run at that shape; it must not be blamed for the retained-path failure. The experiment stops and original sessions are restored with two fresh replies. The later safe-head tiles and current API above complete that qualification; the unsafe 8,192/core failure remains retained.
+
+CPU tests also exposed and fixed cold scalar tracing outside the shared-worker context and duplicate pool entry. The CPU soft-cap kernel is byte-exact in 20 component cases and 3.8× faster in its direct serial-versus-pool test; that is not a model speed claim. The source map changed after the backend timings, so those later fixes await full-model remeasurement. Backend tests pass (46 plus five subtests), mypy passes for 289 files and whole-backend Ruff passes. Independent Gemma2 quality, serving and model-maximum context remain open. [Measurements, source epochs, failed transition and restoration](docs/benchmark-gemma2-preparation-20261101.json) · [Measured and working source maps](docs/benchmark-gemma2-preparation-source-20261101.json).
+
+<!-- end Gemma2 preparation -->
+
+## LFM2.5-VL 450M text decoder — A16/C4 prefill port, November 1, 2026
+
+The actual app recipe now measures 1,094.87 prefill-proxy / **69.85 decode tok/s**, TTFT 116.91 ms, for 128 uncached input / 64 actual output / context 512. **Decode beats RKLLM; API prefill still misses its 1,245.86 tok/s target.** All 18 serving checks pass, including streaming, cancellation/recovery and the 448+64 context boundary. All ten decode requests lead; no prefill request leads. This is one process with three warmups, ten measured requests and fixed 200 ms idle, not a consistent all-phase win.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms), RK / API | Tokens/s, RK / API | memory(MB), RK / API |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| LFM2.5-VL | 450M | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **102.74** / 116.91 | 62.16 / **69.85** | 436.94 / — |
+
+Prefill proxy is **1,245.86** / 1,094.87 tok/s. Bold compares measured medians, not certified RKLLM-quality wins. The GGUF is the text decoder; images, vision encoder/connector and model-maximum context are excluded. Local adaptive governors and original GPU residency were preserved; RKLLM publishes maximum CPU/NPU-frequency results.
+
+The port prepares ten small convolution coefficient tensors once in their original dtype, then enables the qualified M128/N9216/K1024 A16-input/C4-output gate/up schedule. Its primitive improves 2.429→1.002 ms with 14 exact INT32 checks and 15 interleaved FP16 health checks. The actual port retains all 32×65,536 regression values and every full-logit hash over 1,024 natural targets. A sandboxed Jinja extension fixes LFM's generation-block template; six attention and ten convolution blocks are verified, and static prefill stays disabled for recurrent state.
+
+The independent same-checkpoint llama.cpp CPU quality screen passes its declared limited bounds: NLL 4.06172 versus 4.07337, delta −0.01165, 95% context-bootstrap interval [−0.03233, +0.00816], worst-context delta +0.05070, top-1 agreement 92.87%. This does not certify RKLLM-quality equivalence or model maximum. A separate CPU-only llama-bench reference gives pp128 376.85 and tg64 63.49 tok/s; these synthetic tests have different boundaries from API TTFT.
+
+The raw fixed-ID backend records 1,639.43 prefill / 70.06 decode tok/s at 78.08 ms TTFT, with a different prompt and first-token boundary. It does not replace the slower API row. Earlier API controls measured 920.53/70.02 and 875.11/69.74. A resident paired request-spacing test, before the SDK port, gives 947.71 prefill at zero added idle versus 883.17 at 200 ms; both miss reference. A separate full-request cProfile/native trace shows only ~0.1 ms between first model token and first text, with most time inside native execution. Instrumented timing is not a speed candidate.
+
+Twelve of fourteen owner cases finish valid. The two retained failures were harness assertions on omitted optional metadata after models reached ready, before inference; the corrected harness passes. Original sessions/settings are restored and both models answer fresh requests. That LFM run uses **300 backend + 14 app files**, with its recorded hashes; older Qwen/MiniCPM4 rows retain their own measured source cohorts. [All trials, quality, CPU reference, failed attempts and restoration](docs/benchmark-lfm450-sdk-20261101.json) · [Executed sources](docs/benchmark-lfm450-sdk-source-20261101.json).
+
+The down-projection follow-up validates literal SDK layouts but finds no useful complete-request improvement to promote. The K4096 literal plan loses slightly; K512 improves only its isolated task. A derived single-row-task experiment fails its integer oracle and is rejected; known-good FP16 health and original-model restoration pass afterward. CPU reciprocal/packing/fusion screens and all failures remain recorded. [Down-projection investigation](docs/benchmark-lfm450-down-20261101.json).
+
+<!-- end LFM SDK port -->
+
+## Historical pinned Qwen-family API baseline — November 1, 2026
+
+The Qwen3.5/4B row uses a new 314-file R300/A14 source cohort; the other six rows retain their dated R300/A13 API cohorts and were not remeasured in this source epoch. Each uses worker-reported metrics for 128 prompt / 64 output / context 512; Qwen3-VL is text-only. Bold marks the better median, not a quality-qualified win.
+
+| Model | Model Size | TTFT(ms) RK / API | Prefill proxy(tok/s) RK / API | Decode(tok/s) RK / API | Requests above both rates |
+|---|---:|---:|---:|---:|---:|
+| Qwen2 | 0.5B | 145.90 / **143.29** | 877.31 / **893.32** | 41.58 / **48.83** | 27/50 |
+| Qwen3 | 0.6B | 199.09 / **181.90** | 642.93 / **703.69** | 32.91 / **40.68** | 8/10 |
+| Qwen2.5 | 1.5B | 378.31 / **349.85** | 338.35 / **365.87** | 16.69 / **17.44** | 10/10 |
+| Qwen3-VL (text only) | 2B | 383.62 / **356.35** | 333.66 / **359.20** | 14.98 / **16.29** | 10/10 |
+| Qwen3.5 | 0.8B | 587.74 / **438.16** | 217.78 / **292.13** | 27.05 / **30.26** | 10/10 |
+| Qwen3.5 | 2B | 776.95 / **520.35** | 164.75 / **245.99** | 13.59 / **14.31** | 10/10 |
+| Qwen3.5 | 4B | 2068.88 / **1631.58** | 61.87 / **78.45** | 6.22 / **6.43** | 9/10 |
+
+All seven selected medians exceed both references, but this is descriptive, not a consistent or quality-certified win. Qwen2 now includes all **five** compatible ordinary/default processes: **893.32 prefill-proxy / 48.83 decode tok/s**, TTFT 143.286 ms, with 27/50 requests above both rates. The two latest independent processes measured 867.88/48.70 and 895.17/48.84; both passed 18 serving checks. Process prefill medians span 836.19–929.39 tok/s and the five-process bootstrap interval still crosses 877.31. The first process inherited its compiler default without a per-executable snapshot; four later processes explicitly used PARALLEL=8. No new kernel or causal speedup is established. Qwen3.5/4B direct-decode v2 measures 1631.58 ms TTFT, 78.45 prefill-proxy tok/s and 6.43 decode tok/s in the 128-input/64-output/context-512 API. The separate 12-trial paired backend comparison changes decode by +3.0% for candidate versus control; it does not establish API causality. Independent NLL and model-maximum context remain unqualified. The other six rows retain their original current-source cohorts. Those source maps match the frozen R300/A13 cohort. Independent quality and model-maximum context remain unqualified.
+
+The latest margin investigation rejects three CPU packing candidates: all 24 packet/scale cases each are exact, but component medians improve only about 1–5%, below the 10% screen gate. No candidate was promoted. A down-projection bank proposal fails CPU descriptor preflight because M64/K4096 already uses eight data/four weight banks; preserve that failed attempt, which opened no device. Both fresh Qwen2 API cases completed, and the original sessions/settings were restored with two fresh replies. [New trials, all-five-process aggregate, rejected screens and restoration](docs/benchmark-qwen-margin-investigation-20261101.json).
+
+The separate `PARALLEL=8/0/0/8` screen rejects the serial setting: controls measured 917.04/48.855 and 929.39/48.811 versus 902.59/48.676 and 869.06/48.203 for serial runs. Production default remains unchanged; no consistent or causal speed gain is established.
+
+The earlier seven-model source/API restoration completed with eight of eight compiler/API owner cases valid and two fresh replies. Prior owner-exit and capture-accessor failures remain preserved as separate historical attempts. [Final seven-model API receipt](docs/benchmark-qwen-final-api-20261101.json) · [R300/A13 source manifest](docs/benchmark-qwen-final-api-source-20261101.json) · [Previous R300/A12 baseline](docs/benchmark-qwen-current-api-20261101.json).
+
+### Related diagnostic experiments (not promoted)
+
+- Qwen2 down-rowchain NPU primitive: 14 INT32 and 16 FP16 exact checks pass, but median device-call time rises from 0.3665 ms to 0.4427 ms; reject.
+- Qwen2 C4 rowbatch CPU: 24 exact cases measure 0.8699 ms for row4+prefetch16; row8/16/32 are slower at 0.9215/1.0288/1.1073 ms. No rowbatch change was ported. A separate zero-added-idle API cohort measures 863.72 prefill-proxy / 48.80 decode tok/s, but does not replace the fixed-200 ms production row. The original production-port Qwen2 process is 836.19 / 48.86, so its prefill still misses 877.31; the table row above is the subsequent five-process pooled summary. The earlier prototype cohort’s 930/16.28/6.28 tuple remains separately dated and is not selected here.
+- The full-model 16-channel C4 prototype has 24 prefetch hints and exact 32×151,936 teacher data at 114.70 ms TTFT; its control report has `complete=0` after an exporter failure. Do not treat those distinct-process reports as a paired win. The production API result above is a separate current-source run.
+- Native-profile diagnostics are not timing candidates: native prefix sums were 165.58 and 144.79 ms versus TTFT 168.99 and 148.26 ms, leaving about 3.4–3.5 ms outside the native prefix. The profile does not suggest a large missing HTTP phase; most profiled time is inside CPU/NPU native work, without isolating a causal bottleneck.
+- Qwen3-VL SDK prefill: control TTFT 357.18 ms versus 554.91 ms prepared (55.3% slower). The raw `complete` fields are invalid booleans (`[]` for control, 28 labels for prepared); preserve those reports without reclassifying them as valid.
+- Earlier Qwen3.5-4B and VL wait overlays launched from the wrong working directory and selected the stock package, so those attempts did not test their candidates. Their copied-pycache and guard failures remain recorded. The corrected launches subsequently verified the actual bounded 4B policy and VL decode-wait setting; both were ported and tested through the current API as reported above.
+
+[Down-rowchain primitive](</home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/qwen2-down-rowchain-20261101-v2/results/primitive.json>) · [C4 rowbatch CPU checks](</home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/qwen2-c4-rowbatch-cpu-20261101-v1/results/cpu.json>) · [C4 production backend](</home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/qwen2-c4-prefetch-production-20261101-v1/results/actual-port.json>) · [C4 prototype](</home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/qwen2-c4-prefetch-model-20261101-v2/results/prefetch16.json>) · [C4 failed control](</home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/qwen2-c4-prefetch-model-20261101-v1/results/control.json>) · [Zero-idle cohort](</home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/qwen2-production-zero-idle-20261101-v1/results/qwen2-zero-idle.json>) · [Native profile](</home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/qwen2-production-native-profile-20261101-v1/results/profile.json>) · [VL SDK reports](</home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/qwen-vl-sdk-20261101-v1/results/>).
+
+## MiniCPM4 — pinned API baseline, November 1, 2026
+
+Two independent current-source API processes each passed 18 serving checks, including 10 measured 128-input/64-output requests at context 512. Pooled over all 20 requests, TTFT is **130.07 ms**, prefill proxy **984.11 tok/s**, and decode **57.56 tok/s** against RKLLM 135.29 ms / 946.12 / 45.34. The API source maps match the unchanged 313-file R300/A13 snapshot before and after. Local governors were unchanged, with no board-setting changes. The result is a two-process descriptive estimate; only 13/20 requests beat the prefill reference, and this result is not attributed to a new kernel. No production code or model recipe changed.
+
+| Model | Size | Dtype | Input | Output | TTFT(ms), RKLLM / API | Prefill proxy(tok/s), RKLLM / API | Decode(tok/s), RKLLM / API | Peak memory(MB) |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| MiniCPM4 | 0.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 135.29 / **130.07** | 946.12 / **984.11** | 45.34 / **57.56** | 534.82 / — |
+
+Process medians (all 10 requests retained):
+
+| Process | TTFT range (ms) | Prefill proxy range (tok/s) | Decode range (tok/s) | Median TTFT / prefill / decode |
+|---|---:|---:|---:|---:|
+| Control A | 114.95–169.39 | 755.66–1113.52 | 54.66–57.82 | 127.52 / 1003.74 / 57.65 |
+| Control B | 118.02–169.04 | 757.21–1084.53 | 56.41–57.74 | 132.82 / 963.70 / 57.33 |
+
+An independent same-checkpoint quality screen scores 1,024 natural-text targets over 16 contexts. Mean NLL is 2.63605 for llama.cpp CPU and 2.64051 for oNPU; delta +0.00447 (PPL +0.448%), 95% context-bootstrap interval [−0.00657, +0.01561], max case +0.05534, top-1 agreement 94.92%. It passes the declared configuration-scoped screen (mean delta ≤0.02, CI upper ≤0.04, max case ≤0.20); overall quality remains unqualified and this does not certify against RKLLM. Model-maximum context and all-model requalification also remain pending.
+
+Separate CPU-only component checks are not promoted: channel scratch measures 0.74765 ms versus 0.74479 baseline; adding prefetch16 measures 0.68468 ms (about 8.1% lower, below the 10% gate). The copied-input norm/quant probe has 32 exact cases; the linked SDK probe improves 0.07946→0.07187 ms (about 9.6%, below the 15% gate). No prototype was enabled in model inference. The quality stage also records an optional merges-metadata preflight failure; no model inference failed. A separate llama.cpp CPU-only benchmark reports pp128 289.87 and tg64 47.24 tok/s; these are synthetic tests with different boundaries, not a direct comparison with oNPU API timing.
+
+The current backend report reproduces all 32×73,448 teacher values exactly against the prior local oracle. All six lease cases completed successfully; the owner restored the original sessions and obtained two fresh replies (exit 0). [Complete API trials, per-process ranges, quality, component screens and restoration](docs/benchmark-minicpm4-current-20261101.json) · [313-file R300/A13 source record](docs/benchmark-minicpm4-current-source-20261101.json).
+
+<!-- end current MiniCPM4 API baseline -->
+
+## Spark-X2.5 1.7B — resident paired decode comparison
+
+The existing narrow-allocation option improves decode in one resident model: **14.47 to 14.90 tok/s**, median paired-block ratio **1.0255×**. All five ABBA blocks favor it. This resolves the direction of the earlier component/process disagreement under this controlled protocol; it does not erase the earlier loss or establish RKLLM parity.
+
+| Resident mode | TTFT(ms) | Prefill proxy (tok/s) | Decode (tok/s) |
+|---|---:|---:|---:|
+| Control | 467.12 | 274.02 | 14.47 |
+| Narrow allocation | 457.67 | 279.68 | 14.90 |
+| Published RKLLM | 386.23 | 331.41 | 15.61 |
+
+Twenty requests use 128 uncached input / 64 actual output / context 512, identical weights/buffers/command addresses, five ABBA blocks and fixed 200 ms idle. Bank writes and sync are recorded outside request time as fixed experimental setup. This is not a deployed per-request routing result. Both medians still trail RKLLM; app rows/defaults remain unchanged. The paired-ratio 95% bootstrap interval is 1.0006–1.0333 over five blocks from one process, not 20 independent process replications.
+
+All 20 sequences match and every original command byte is restored. Native execution and command allocation are checked after each request; original GPU residency and board settings are preserved. The prior exact 1,024-position regression remains separate. A new CPU-only prepared-QKV check at 8/2/256 passes exact Q/K/V and untouched-cache comparisons in four cases; full-model selection/performance remains pending and partial RoPE remains excluded. Original sessions/settings are restored with two fresh replies. [All trials, fixed protocol, source hashes, command checks and restoration](docs/benchmark-spark-narrow-paired-20261101.json).
+
+<!-- spark-narrow-paired-nov01 -->
+
+## Spark-X2.5 1.7B — quality screen and narrow decode qualification
+
+The unselected narrow-decode candidate records **297.65 prefill / 14.83 decode tok/s**, TTFT 430.04 ms, for 128 uncached input / 64 actual output / context 512. This is a raw-token backend cohort; selected app rows/defaults are unchanged. All measured trials remain linked below. Prefill parity, independent quality certification, stock API and model-maximum context remain unfinished.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Spark-X2.5 | 1.7B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **386.23** / 430.04 | **15.61** / 14.83 | 1830.32 / — |
+
+Cells are published RKLLM / oNPU; prefill proxy is 331.41 / 297.65 tok/s. RKLLM publishes maximum CPU/NPU clocks. Local governors are unchanged; original GPU residency is preserved. Bolding compares medians, not a certified or consistent win.
+
+| Experiment | Control prefill / decode (tok/s) | Candidate prefill / decode (tok/s) | Decision |
+|---|---:|---:|---|
+| FP16 NPU attention | 306.19 / 14.46 | 300.74 / 14.32 | Reject speed and quality gates |
+| Existing K4096 narrow allocation | 311.12 / 15.72 | 297.65 / 14.83 | Numerical pass; whole-request screen loses |
+
+The new real-text screen scores 16 disjoint 128-prefix/64-continuation windows, totaling 1,024 targets. Mean NLL: independent llama.cpp CPU 5.65377, exact oNPU control 5.67298, FP16-attention candidate 5.71655. Candidate-minus-control is +0.04357 nats/token (PPL +4.45%). It fails the predeclared gate. Confidence intervals are wide with 16 contexts; corpus/pretraining overlap is disclosed. This is independent quality evidence, not RKLLM quality certification.
+
+The exact K4096 narrow option changes per-core widths 704/640 from eight data/four weight banks to one data/eleven weight banks. Its primitive improves 0.393 to 0.336 ms, passes 14 INT32 and 16 mixed FP16 checks, and preserves all 16 real-text logit-sequence hashes covering 1,024 positions plus the 32-vector regression. A separate K2048 SDK-matching bank patch loses on the large shapes and is rejected. Erf reciprocal reuse saves only 6.2% of its CPU component, below the declared 10% gate, and is also rejected. No rejected arithmetic-changing prototype is ported.
+
+Both owner sessions restore original models/settings and obtain fresh replies. One owner retains exit code 1 from a pre-launch source-pin rejection after its four valid completed cases; an earlier narrow test's CPU reshape error also remains a failed attempt. [Every trial, quality contract/source, capture, failure and restoration](docs/benchmark-spark-quality-decode-20261101.json).
+
+<!-- spark-quality-decode-nov01 -->
+
+## Spark-X2.5 1.7B — opt-in CPU head gating
+
+The actual head-gate port records **297.64 prefill / 15.48 decode tok/s**, TTFT 430.06 ms. Both latest medians remain below their published throughput targets. This is raw-token backend timing for 128 input / 64 actual output / context 512; the selected app row and defaults are unchanged.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Spark-X2.5 | 1.7B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **386.23** / 430.06 | **15.61** / 15.48 | 1830.32 / — |
+
+Cells are published RKLLM / oNPU. Prefill proxy: **331.41** / 297.64 tok/s. Governors are unchanged and the original GPU remains resident; RKLLM publishes maximum CPU/NPU frequency results. Distinct source/process cohorts and all measured trials remain below.
+
+| Local cohort | TTFT(ms) | Prefill proxy (tok/s) | Decode (tok/s) |
+|---|---:|---:|---:|
+| Prototype control | 453.48 | 282.26 | 15.71 |
+| Prototype denominator | 415.98 | 307.70 | 15.69 |
+| Actual control | 465.53 | 274.95 | 15.76 |
+| Actual denominator | 430.06 | 297.64 | 15.48 |
+
+All 24 sequences and 32 × 131,072 local logit values match. Fifty CPU tests, mypy and whole-tree Ruff pass. The optimization is explicit and preserves original graphs for unevaluated CPU expressions; a one-ULP matmul counterexample motivated that guard. Head-gating native prefill costs are 43.69 ms before and 7.84 ms after in separate diagnostic runs, with source-hash labels, actual CPU ELF objects and disassembly. The actual decoder retains its original gating source and operation labels, so no decode improvement is claimed.
+
+A synthetic CPU control already hoisted the denominator and was slower with the change (0.447 to 0.504 ms); the actual flattened-source linked test improves 1.005 to 0.262 ms. Both results are retained. Independent quality, maximum context and stock API qualification remain open. Six owned cases finish, original sessions/settings are restored and both original models answer fresh requests. [All trials, numerical scope, compiler/ISA evidence and restoration](docs/benchmark-spark-head-gate-20261031.json).
+
+<!-- spark-head-gate-oct31 -->
+
+## Spark-X2.5 1.7B — SDK schedule and erf-GELU batching ported
+
+The current opt-in backend records **285.80 prefill / 15.85 decode tok/s**, TTFT 447.86 ms. **Prefill still trails RKLLM's 331.41 tok/s.** These are raw-token backend measurements at 128 input / 64 actual output / context 512, not stock API timings. The app profile is unchanged; independent quality and model-maximum context remain unqualified.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Spark-X2.5 | 1.7B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **386.23** / 447.86 | 15.61 / **15.85** | 1830.32 / — |
+
+Cells are published RKLLM / oNPU. Prefill proxy: **331.41** / 285.80 tok/s. Bolding compares medians only: one of three measured decode requests is below reference. RKLLM publishes maximum CPU/NPU frequencies; local governors are unchanged and the original GPU stays resident.
+
+| Local backend cohort | TTFT(ms) | Prefill proxy (tok/s) | Decode (tok/s) |
+|---|---:|---:|---:|
+| Control before row-batching port | 471.63 | 271.40 | 15.77 |
+| Actual SDK schedule, one-row erf packing | 468.59 | 273.16 | 15.65 |
+| SDK four-row prototype | 454.72 | 281.49 | 15.74 |
+| Actual SDK schedule and four-row port | 447.86 | 285.80 | 15.85 |
+
+Each process has three warmups and three measured requests; retain the distinct source snapshots and process variation. All 24 sequences and 32 × 131,072 local logit values match. Passive SDK captures show two 64-row tasks per core with four data/eight weight CBUF banks. The wide primitive improves about 18%, while the small tail loses. With C4 inputs, four-row CPU packing improves 3.99 to 3.31 ms; scratch-layout changes add less than 1% and are not selected.
+
+The actual opt-in code passes 50 CPU tests, with two hardware-only skips, mypy across 289 files and whole-tree Ruff. Hardware checks cover 56 full INT32 matrices and 64 mixed INT8/FP16 transitions; golden tests match all 864 captured words. Two earlier exporter failures remain failed reports, separately audited; corrected actual implementation cohorts complete successfully. All original sessions/settings are restored with fresh replies. [Every cohort, source pin, failed export, oracle and restoration](docs/benchmark-spark-sdk-prefill-20261031.json).
+
+<!-- spark-sdk-prefill-oct31 -->
+
+## Spark-X2.5 1.7B — current backend investigation
+
+The generic runtime candidate improves the current-source control, but **prefill still trails RKLLM**. These are raw-token backend measurements, not a deployed API result. Each local process uses three warmups and three measured 128-input/64-output requests at context 512, INT8 projections with FP32 host helpers. Governors are unchanged and the original GPU remains resident; RKLLM publishes maximum-clock results.
+
+| Recipe | TTFT(ms) | Prefill proxy (tok/s) | Decode (tok/s) |
+|---|---:|---:|---:|
+| Published RKLLM W8A8 | 386.23 | 331.41 | 15.61 |
+| Current-source fused erf-GELU control | 582.85 | 219.61 | 11.09 |
+| Generic token/static/embedding/native candidate | 487.28 | 262.68 | 15.77 |
+| Candidate plus grouped-query CPU attention | 474.52 | 269.74 | 15.65 |
+
+All 18 local sequences match, and all 32 × 131,072 historical logit values are bit-exact. Small decode leads are not a consistent-win claim: the grouped-query candidate includes a measured decode request below reference. No serving profile is enabled and the selected main-table row remains unchanged.
+
+The independent llama.cpp CPU reference measures **76.60 prompt-eval / 13.06 decode tok/s** using the same checkpoint and exact prompt IDs. Its prompt-eval boundary excludes TTFT overhead. A separate full-vector diagnostic has 28/32 top-token agreement with oNPU and mean KL 0.087; forced-prefix NLL is 2.779 versus 2.904. The continuations differ, and this forced-prefix test is not held-out quality qualification.
+
+Native profiling identifies erf-GELU packing (99.89 ms), K2048 gate/up projection tiles (73.79 ms), attention (64.77 ms), and a mixed CPU elementwise group (56.92 ms) as major prefill costs. The mixed group includes additions, conversion and head gating. A bit-exact head-gate prototype loses its CPU screen; erf row batching saves only about 4% for two rows and loses for four. Neither is promoted. Six owned cases finish, original sessions/settings are restored, and both original models answer fresh requests. [All trials, source pins, CPU screens, independent reference and restoration](docs/benchmark-spark-generic-runtime-20261031.json).
+
+<!-- spark-generic-runtime-oct31 -->
+
+## Spark-X2.5 1.7B — prepared head-QKV prototype rejected
+
+The prepared QKV-without-normalization variant reduces SDK prefill labels from 84 to 63 using 21 prepared calls, but loses decode: control measured **307.85 prefill / 16.13 decode tok/s**, while prepared measured **307.12 / 14.91**. The 3-run medians are not a model-speed win, so the prototype is not ported.
+
+Both cohorts retain three warmups and all three measured trials. Generated IDs match, both match 32 full-vocabulary teacher vectors and the prior 1,024-position logits bitwise. CPU-only raw-QKV and wrapper integration checks pass exact Q/K/V/cache comparisons; partial RoPE remains excluded. These are local regression checks, not independent quality qualification or NPU path evidence. The worker lease restored original sessions/settings and collected two fresh replies. [Raw reports, all trials, CPU checks and restoration receipt](docs/benchmark-spark-head-qkv-20261101.json).
+
+<!-- spark-head-qkv-nov01 -->
+
+## Historical: Qwen2 October 31 stock API result
+This two-worker October 31 cohort is superseded by the current API baseline above; comparisons across cohorts are unpaired.
+
+
+Two fresh workers measure **899.14 prefill / 48.77 decode tok/s**, TTFT **142.36 ms**, for 128 uncached input / 64 actual output / context 512. Both process medians lead the published RKLLM figures. All 20 measured requests and 36 functional checks are retained; 11/20 prefill and 20/20 decode requests lead. This is a bounded published-reference median comparison, not a consistent or independent-quality win. Local adaptive governors are unchanged; RKLLM publishes maximum-clock numbers.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Qwen2 | 0.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 145.90 / **142.36** | 41.58 / **48.77** | 669.56 / — |
+
+Prefill proxy: 877.31 / **899.14** tok/s. Worker medians are 881.49 and 919.63 prefill tok/s. Greedy generation skips an unused temperature-tensor allocation; sampling keeps its original contract. All 32 full-vocabulary vectors and six 64-token sequences match; 28 focused generation tests, mypy and Ruff pass. The matched-protocol baseline is 813.78 prefill tok/s, but process/clock variation prevents assigning the full timing difference to this small edit. Requests use fixed 200 ms idle and buffered evidence export; older cohorts remain below.
+
+Both original sessions/options/settings are restored with two fresh replies; the GPU stayed resident. Model-maximum context and independent RKLLM quality remain unqualified. [All trials, slower baselines, code/source hashes and serving checks](docs/benchmark-qwen2-lazy-temperature-20261031.json) · [Native/Python/clock diagnostics](docs/benchmark-qwen2-stock-profile-20261031.json).
+
+<!-- end Qwen2 lazy temperature qualification -->
+
+## Historical Qwen2 — native replay and NPU command-chain investigation
+
+Before lazy-temperature qualification, the selected stock API result was **855.23 prefill / 48.72 decode tok/s**. None of the native-chain/cache/layout proposals in this historical section was enabled. Cells below compare local controls/candidates; worker trials use 128 uncached input / 64 actual output / context 512.
+
+| Experiment | Control | Candidate | Decision |
+|---|---:|---:|---|
+| Residual ADD/normalization fusion, worker TTFT(ms) | 148.21 | 148.95 | Reject |
+| Three prepared down matrices, native submit-only(ms) | 1.211 | 0.863 | Component gain; excludes packing/transfers |
+| Trained-model down chain, backend TTFT(ms) | 112.09 | 110.34 | Exact outputs; serving gap remains |
+| Original versus down chain, worker TTFT(ms) | 152.60 | 150.73 | Small median gain; target unmet |
+| Native TO inside larger arenas, worker TTFT(ms) | 150.32 | 153.19 | Reject |
+| Native versus driver FROM, worker TTFT(ms) | 151.31 | 158.79 | Reject |
+| SDK C4 versus row-major gate/up, worker TTFT(ms) | 155.14 | 159.74 | Reject |
+
+The NPU chain reduces prefill submissions 151 to 103 across 24 blocks, with original matrix bodies and nine tasks per triplet. All 36 INT32 oracle checks and 32 full-vocabulary vectors match exactly. Its balanced worker measures 849.20 versus 838.81 prefill tok/s, so it does not establish an RKLLM win. Each worker experiment retains all 20 measured requests with identical visible responses. Cache tests verify stable registered binding sets and the selected executable; all 32 request starts are on CPU4. FP16x8 SiLU also loses its CPU gate despite confirmed ARM half-vector instructions, so no model-quality claim or default change is made.
+
+The historical `E_28672_4` timing group includes additions and a conversion as well as copies. All four leases restore original sessions/options/settings and obtain two fresh replies; the original GPU stays resident. Independent RKLLM quality/model-maximum context remain unqualified. [Every trial, source cohort, numerical archive, CPU screen and restoration](docs/benchmark-qwen2-native-chain-investigation-20261031.json).
+
+<!-- qwen2-native-chain-investigation-oct31 -->
+
+## Qwen2 — October 31 channel-major scratch qualification
+
+Two fresh stock-app HTTP workers measure **855.23 prefill / 48.72 decode tok/s**, TTFT **149.67 ms**. The published prefill target remains unmet. All 20 requests and 36 functional checks are retained. Workload: 128 uncached input / 64 actual output / context 512, three warmups per worker. No sudo or board-setting changes; RKLLM publishes maximum-frequency numbers. This is a published-reference speed comparison; independent output-quality and model-maximum context remain unqualified.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Qwen2 | 0.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **145.90** / 149.67 | 41.58 / **48.72** | 669.56 / — |
+
+Cells are RKLLM / oNPU. Prefill proxy: **877.31** / 855.23 tok/s. Worker prefill medians are 839.04 and 882.98 tok/s; this variation exceeds the small paired-worker gain.
+
+Channel-major vector scratch preserves the original activation/quantization arithmetic. CPU fixtures and all 32 full-vocabulary regression vectors match exactly; backend TTFT is 119.72/control, 113.11/prototype and 111.13/production ms. The paired-worker gain is smaller: 147.60/146.24 ms. Extra efficiency-core workers and smaller row batches lost and remain disabled. Both original sessions/settings are restored with two fresh replies, and the original GPU stayed resident. [All trials, rejected candidates, source hashes and restoration](docs/benchmark-qwen2-channel-scratch-20261031.json).
+
+<!-- end Qwen2 channel scratch qualification -->
+
+## InternLM2 — October 31 current-app serving qualification
+
+Two independent HTTP workers, three warmups and ten measured requests each, report **377.37 prefill / 16.16 decode tok/s**. Every measured request exceeds both published references. Cells are RKLLM/oNPU; bold marks the better median. Requests use 128 uncached input and 64 actual output tokens at context 512. Local adaptive governors remain unchanged, without sudo; RKLLM publishes maximum-frequency results. Independent quality remains unqualified.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :---------- | :--------: | :---: | :----: | :--------: | :------: | :------: | :--------: |
+| InternLM2 | 1.8B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 380.14 / **339.19** | 15.45 / **16.16** | 1775.56 / — |
+
+Prefill proxy: 336.72 / **377.37** tok/s. Worker medians are 382.52/16.51 and 370.07/15.85 prefill/decode tok/s. All 36 serving checks pass, including cache, streaming, cancellation/recovery and 448+64. Both original sessions are restored with fresh replies; the original 40k GPU model stayed resident. [All 20 requests, source cohort and restoration](docs/benchmark-internlm2-generic-runtime-20261031.json).
+
+The app selects shared projection weights, persistent CPU workers, static SwiGLU layout, prepared QKV without normalization, exact fast exp2 scaling, direct token inputs, Q8 embedding, native cache maintenance and scalar decode. The source-compatible control/fast backend comparison is 258.40/15.54 versus 454.94/16.86 tok/s; all 32 full-vocabulary vectors and twelve 64-token sequences match. This uses the existing generic backend; no model-specific kernel or new register geometry was needed. Model-maximum context and independent RKLLM output-quality equivalence remain unqualified.
+
+<!-- end InternLM2 current-app qualification -->
+
+## Historical Qwen2 — submission, cache locality and matrix follow-up
+
+Before the channel-scratch follow-up, the selected Qwen2 API row was **844.36 prefill / 48.23 decode tok/s**. None of the submission/locality/tiling proposals in this section was enabled; the later scratch-layout result appears above.
+
+Four diagnostic requests put only 0.92–1.36ms outside the driver's execution interval across 151submissions. That interval includes register programming and IRQ handling, so the measurement does not bound all host overhead. Two direct-view proposals fail full-model scheduling and remain unpromoted. Guarded copy coalescing preserves numerical fixtures but loses both worker comparisons, including one using identical graph and physical buffers.
+
+| Experimental component | Original ms | Candidate ms | Scope |
+|---|---:|---:|---|
+| GQA, copy and quantization | 0.650 | 0.610 | CPU-only row-local fusion; not model timing |
+| K4096 to two K2048 projections, with dequantization | 1.107 | 0.952 | Prepared integer payloads; same original scales |
+| SDK A16/C4 version, with dequantization | 1.103 | 1.159 | Captured two-task SDK layout; rejected |
+
+A combined direct-packing/INT32-reduction/shared-worker prototype passes 13 CPU tests, 32 full-vocabulary vectors and all six 64-token sequences. Its actual-worker comparison is **831.02 control / 817.46 candidate prefill tok/s**, so it is not promoted. New matrix geometry and faster CPU components do not establish a complete-request win. [Every trial, failed schedule, source record and boundary interpretation](docs/benchmark-qwen2-submit-locality-20261031.json).
+
+<!-- end Qwen2 submission-locality follow-up -->
+
+## Historical: Qwen2 October 31 current-source HTTP refresh
+This October 31 refresh is retained as history; the November 1 API baseline above supersedes it for current Qwen2.
+
+
+Qwen2 remains the only measured Qwen prefill gap. Two fresh workers using the unchanged production recipe report **844.36 prefill / 48.23 decode tok/s** across 20 requests. Their prefill medians are 856.68 and 844.36 tok/s; 8/20 prefill and 20/20 decode requests exceed the published reference. Local governors remain adaptive, without sudo; RKLLM publishes maximum-frequency results. This refresh supersedes earlier selected Qwen2 timing rows, including the faster historical 901.11 cohort.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :---------- | :--------: | :---: | :----: | :--------: | :------: | :------: | :--------: |
+| Qwen2 | 0.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **145.90** / 151.59 | 41.58 / **48.23** | 669.56 / — |
+
+Prefill proxy: **877.31** / 844.36 tok/s, RKLLM/oNPU. All 36 serving checks pass, the current-source 32-vector regression is exact, and both original sessions are restored with fresh replies. Independent quality and model-maximum contexts remain unqualified. [All 20 requests and source cohort](docs/benchmark-qwen2-current-api-refresh-20261031.json).
+
+An exact unsigned-magnitude maximum improved the CPU activation/packing screen by 6–7%, but its paired worker median was 889.08 versus 922.85 prefill tok/s for the control. The experiment is not promoted. Loop unrolling also lost. No production code changed in this refresh. [CPU fixtures, full-model vectors, all paired trials and failed harness attempt](docs/benchmark-qwen2-maxbits-20261031.json).
+
+<!-- end Qwen2 latest current-source refresh -->
+
+## MiniCPM4 — October 31 SDK gate/up qualification
+
+Two independent workers, three warmups and ten measured requests each:128 uncached input /64 actual output, context 512. Cells are published RKLLM / oNPU; bold marks the better median. Local adaptive governors were unchanged, without sudo; publisher figures use maximum frequencies. Independent quality remains unqualified.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| MiniCPM4 | 0.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **135.29** / 143.88 | 45.34 / **57.59** | 534.82 / — |
+
+Prefill proxy: **946.12** / 889.60 tok/s, with 7/20 requests above reference; decode 20/20. Worker prefill medians are 971.90 and 868.27 tok/s. At least one pooled median still misses the published target.
+
+The app selects the captured A16/C4 gate/up geometry. Ordered command goldens and full/tail packing tests preserve the existing arithmetic; live addresses are generated from owned buffers. All32 full-vocabulary vectors and64-token backend sequences match the control. Each API cohort passes18 functional checks, including cache, partial/boundary prompts, streaming, cancellation and recovery. Original GPU/NPU sessions and settings are restored with fresh replies. Independent RKLLM quality and model-maximum contexts remain unqualified. [All trials, source cohorts and controls](docs/benchmark-minicpm4-sdk-api-20261031.json).
+
+<!-- end current MiniCPM4 SDK qualification -->
+
+
+## Serving diagnosis and MiniCPM4 SDK candidate
+
+A separate Qwen2 HTTP sweep buffered report writes and fixed request-idle intervals. Prefill medians were864.80tok/s with no added gap,826.99at200ms, and829.39at1s. These are separate protocols, not replacements for the selected858.73row. Instrumented native counters attribute most latency to native work; the four sampled requests associate later DDR ramp-up with higher NPU time. No clock-setting experiment or new win is claimed. [All requests, phase counters and frequency timelines](docs/benchmark-qwen2-serving-diagnosis-20261031.json).
+
+MiniCPM4's missing M128/K1024 gate/up core shapes were captured and derived. The native A16/C4 command matches all108ordered words for both widths. Fourteen fresh-input integer checks pass; the primitive median is1.44ms versus1.89ms for the ordinary layout, about24%faster. This is not a full-model/API result and no default changed. The full-model experiment is prepared. [Capture, integer oracle and every timing block](docs/benchmark-minicpm4-sdk-gateup-20261031.json).
+
+<!-- end serving diagnosis and MiniCPM4 candidate -->
+
+
+## Qwen2 — rejected packed-attention follow-up
+
+The exact packed key/value proposal improved the CPU primitive by about15% and the same-worker prefill median from851.90 to891.16tok/s. That gain did not survive the two fresh HTTP workers:845.34 and853.38prefill tok/s. The pooled experimental result is851.24prefill /48.67decode tok/s. All36serving checks and the32-vector regression pass, but the prefill target remains877.31.
+
+The experimental runtime, app selection and tests were rolled back. The selected production result remains **858.73 prefill /48.75 decode tok/s**. The experimental cohort and every loss remain recorded. Native ELF disassembly also confirms the stock kernel already emits FMA; explicit FMA was slower. [All component/model/API trials, ISA evidence and rollback proof](docs/benchmark-qwen2-packed-attention-20261031.json).
+
+<!-- end rejected Qwen2 packed attention -->
+
+
+## Qwen2 — October 31 fused normalization/quantization API result
+
+Two fresh workers, three warmups and ten measured requests each;128 uncached input /64 actual output tokens, context 512. Cells are published RKLLM / oNPU. Local adaptive governors were unchanged; the reference uses maximum frequencies.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Qwen2 | 0.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **145.90** / 149.06 | 41.58 / **48.75** | 669.56 / — |
+
+Prefill proxy: **877.31** / 858.73 tok/s. Only 6/20 prefill requests exceed reference; all20decode requests do. The two process prefill medians are856.17 and859.71tok/s. Prefill remains about2.1% below target.
+
+The app now fuses RMSNorm and row quantization for this static first-chunk geometry. All32 full-vocabulary vectors and64-token sequences match the existing arithmetic. Both API cohorts pass18functional checks, including cached/partial prompts, streaming, cancellation/recovery and448+64. The within-worker screen favors fusion by about2%, but block variation is larger; the older848.58tok/s cohort is retained. This is a validated candidate, not a certified RKLLM prefill win. Both original sessions are restored with fresh replies. Independent quality and model-maximum contexts remain unqualified. [Every trial, source cohort and check](docs/benchmark-qwen2-norm-quant-20261031.json).
+
+<!-- end current Qwen2 norm/quant API result -->
+
+
+## Qwen2 — October 31 additional prefill experiments
+
+Qwen2's selected two-worker HTTP result remains **848.58 prefill / 48.85 decode tok/s**, versus published RKLLM 877.31 / 41.58. Backend-only and patched-worker experiments below are diagnostic comparisons and do not replace that API cohort.
+
+| Proposal | Backend TTFT: control / candidate (ms) | Balanced worker prefill: control / candidate (tok/s) | Decision |
+|---|---:|---:|---|
+| Broader output-copy borrowing | 114.07 / 119.72 | — | Reject |
+| Parallel cache maintenance | 114.82 / 118.66 | — | Reject |
+| Parallel pointwise kernels | 123.84 / 116.39 | 873.96 / 873.48 | Reject |
+| Eight-row SwiGLU packing | 119.70 / 111.42 | 909.99 / 876.10 | Reject |
+
+All four backend proposals preserve the 32 full-vocabulary vectors and fixed-count output sequences. Balanced worker tests retain all 20 measured requests per experiment in ABBA order. Decode event waits remain enabled: their separate balanced test beats polling in both phases. Two-row CPU attention reuse also passed seven exact cases per tile, but its primitive results were slower or within about 1%; it was not promoted. No production runtime changes from these proposals were retained. [Raw reports, every block, numerical checks and restoration](docs/benchmark-qwen2-prefill-followup-20261031.json).
+
+<!-- end Qwen2 additional prefill experiments -->
+
+
+## MiniCPM4 — October 31 generic runtime qualification
+
+Two independent workers, three warmups and ten measured requests each:128 uncached input /64 actual output, context 512. Cells are published RKLLM / oNPU; bold marks the better median. Local adaptive governors were unchanged, without sudo; publisher figures use maximum frequencies. Independent quality remains unqualified.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| MiniCPM4 | 0.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **135.29** / 148.60 | 45.34 / **57.45** | 534.82 / — |
+
+Prefill proxy: **946.12** / 861.35 tok/s, with 1/20 requests above reference; decode 20/20. Worker prefill medians are 834.83 and 872.51 tok/s. At least one pooled median still misses the published target.
+
+The app reuses existing static first-chunk capture, packed embedding, native scalar generation, exact activation scaling, shared FFN upload and decode event waits. All32 full-vocabulary vectors and64-token backend sequences match the control. Each API cohort passes18 functional checks, including cache, partial/boundary prompts, streaming, cancellation and recovery. Original GPU/NPU sessions and settings are restored with fresh replies. Independent RKLLM quality and model-maximum contexts remain unqualified. [All trials, source cohorts and controls](docs/benchmark-minicpm4-generic-runtime-20261031.json).
+
+<!-- end current MiniCPM4 runtime qualification -->
+
+
+## TinyLLAMA — October 31 generic runtime qualification
+
+Two independent workers, three warmups and ten measured requests each:128 uncached input /64 actual output, context 512. Cells are published RKLLM / oNPU; bold marks the better median. Local adaptive governors were unchanged, without sudo; publisher figures use maximum frequencies. Independent quality remains unqualified.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| TinyLLAMA | 1.1B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 243.93 / **235.18** | 24.43 / **27.04** | 1093.66 / — |
+
+Prefill proxy: 524.74 / **544.27** tok/s, with 13/20 requests above reference; decode 20/20. Worker prefill medians are 549.92 and 534.61 tok/s. Both pooled medians lead the published targets.
+
+The app reuses existing static first-chunk capture, packed embedding, native scalar generation, exact activation scaling, shared FFN upload and decode event waits. All32 full-vocabulary vectors and64-token backend sequences match the control. Each API cohort passes18 functional checks, including cache, partial/boundary prompts, streaming, cancellation and recovery. Original GPU/NPU sessions and settings are restored with fresh replies. Independent RKLLM quality and model-maximum contexts remain unqualified. [All trials, source cohorts and controls](docs/benchmark-tinyllama-generic-runtime-20261031.json).
+
+<!-- end current TinyLLAMA runtime qualification -->
+
+
+## Historical: Qwen2/Qwen2.5/Qwen3 — October 31 API follow-up
+These October 31 API rows are retained as history; the November 1 current-source measurements appear above.
+
+
+Cells are published RKLLM / oNPU; bold marks the better median. Workload:128 uncached input /64 actual output, context 512. Local adaptive governors, no sudo or board-setting changes; RKLLM publishes maximum-frequency figures. Each model retains its own measured source cohort. Qwen2 now uses two independent worker processes with ten measured requests each; other rows retain ten-request cohorts. Independent quality remains unqualified.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Qwen2 | 0.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | **145.90** / 150.84 | 41.58 / **48.85** | 669.56 / — |
+| Qwen2.5 | 1.5B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 378.31 / **352.89** | 16.69 / **17.61** | 1689.21 / — |
+| Qwen3 | 0.6B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 199.09 / **187.15** | 32.91 / **40.76** | 791.11 / — |
+
+| Model | Prefill proxy tok/s, RKLLM / oNPU | Prefill / decode requests above reference |
+|---|---:|---:|
+| Qwen2/0.5B | **877.31** / 848.58 | 4/20 · 20/20 |
+| Qwen2.5/1.5B | 338.35 / **362.72** | 10/10 · 10/10 |
+| Qwen3/0.6B | 642.93 / **683.95** | 7/10 · 10/10 |
+
+Prefill proxy is input divided by first-text TTFT; `Tokens/s` is decode. At least one pooled median still misses a published target. Qwen2 worker prefill medians are 837.30 and 848.58 tok/s; all measured trials are retained. The static first-chunk path preserves full logits, while asynchronous IRQ-helper requests remove low-priority thread acknowledgements from first-answer latency. Each API cohort passes18 functional checks, including cached/partial prompts, streaming, cancellation/recovery and448+64. Both original sessions are restored with fresh replies. Independent RKLLM quality and model-maximum contexts remain unqualified. [Latest rows and source cohorts](docs/benchmark-qwen-classic-latest-20261031.json) · [Qwen2 trials and rejected experiments](docs/benchmark-qwen2-static-irq-20261031.json).
+
+<!-- end current classic Qwen qualification -->
+
+
+## Historical: Remaining Qwen models — October 31 API serving qualification
+These October 31 measurements are historical and are superseded by the November 1 API rows above where a current report exists.
+
+
+All four rows lead the published reference in both medians for 128 uncached input / 64 actual output tokens at context 512. These are actual HTTP worker measurements, with no added cooldowns or board-setting changes. Cells are RKLLM / oNPU; bold marks the better median. Independent quality remains unqualified.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Qwen3.5 | 0.8B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 587.74 / **425.92** | 27.05 / **29.47** | 1039.66 / — |
+| Qwen3.5 | 2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 776.95 / **527.97** | 13.59 / **14.16** | 2121.91 / — |
+| Qwen3-VL | 2B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 383.62 / **364.50** | 14.98 / **15.80** | 1868.98 / — |
+| Qwen3.5 | 4B | W8A8 / INT8 projections + FP32 helpers | 128 | 64 | 2068.88 / **1551.08** | 6.22 / **6.32** | 4575.78 / — |
+
+| Model | RKLLM prefill proxy (tok/s) | oNPU prefill proxy (tok/s) | Prefill / decode requests above reference |
+|---|---:|---:|---:|
+| Qwen3.5/0.8B | 217.78 | **300.53** | 10/10 · 10/10 |
+| Qwen3.5/2B | 164.75 | **242.44** | 10/10 · 10/10 |
+| Qwen3-VL/2B | 333.66 | **351.16** | 10/10 · 10/10 |
+| Qwen3.5/4B | 61.87 | **82.52** | 10/10 · 10/10 |
+
+Each row has ten measured requests and 18 functional checks, including streaming, cache behavior, cancellation/recovery and the 448+64 boundary. 0.8B/VL now use fresh current-runtime cohorts; 2B/4B retain their verified same-runtime results. All 32 full-vocabulary regression vectors match the controls. VL is text only; image processing and model-maximum contexts remain unqualified. Narrow median leads vary between requests. Both original sessions are restored with two fresh replies. [All trials, source scope, controls and restoration](docs/benchmark-qwen-margin-refresh-20261031.json).
+
+<!-- end current Qwen qualification -->
+
+## Qwen3.5 0.8B — October 31 native generation API result
+
+Ten uncached requests use 128 input and 64 actual output tokens at context 512: **306.86 prefill proxy / 27.40 decode tok/s**. All 10 prefill and 8 of 10 decode requests exceed the published rates. All 18 functional checks pass, including streaming, EOS-aware generation, the 448+64 boundary, cancellation/recovery and safe recurrent cache fallback. Both original sessions are restored with fresh replies; the GPU stayed resident. No sudo or board-setting changes.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Qwen3.5 | 0.8B | w8a8 / INT8 projections + FP32 CPU helpers | 128 | 64 | 587.74 / **417.13** | 27.05 / **27.40** | 1039.66 / — |
+
+Cells are RKLLM / oNPU worker timings. Prefill proxy: 217.78 / **306.86 tok/s**. The decode median lead is narrow and varies between requests. Exact local regression, including 32 full-vocabulary vectors from actual scalar replay, passes; independent RKLLM quality and model-maximum context remain unqualified. [Every request, source scope and restoration](docs/benchmark-qwen35-08b-api-loop-v1.json).
+
+## Historical Qwen3.5 0.8B — prior HTTP serving result
+
+Ten uncached requests use 128 prompt and 64 actual output tokens at context 512. All18 functional requests pass, including streaming, the448+64 boundary, cancellation and recovery. A repeated prompt after64decoded tokens is recomputed: the recurrent state cannot rewind. Both original sessions were restored and answered fresh requests; the GPU stayed resident. Table cells are RKLLM / oNPU, using worker metrics rather than HTTP first-text timing.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Qwen3.5 | 0.8B | w8a8 / INT8 projections + FP32 CPU helpers | 128 | 64 | 587.74 / **427.36** | **27.05** / 24.66 | 1039.66 / — |
+
+Prefill proxy:217.78 / **299.52tok/s**. All10prefill requests exceed the published rate; decode remains slower on every request. This is a context 512 serving result with exact local backend regression, not independent RKLLM quality or model-maximum-context qualification. [Every request, source scope and restoration](docs/benchmark-qwen35-08b-api-fast-v3.json).
+
+## Qwen family — October 30 backend follow-up
+
+These are unprofiled 128-input/64-output, context-512 requests with three full warmups and three measured runs. The two Qwen3.5 rows use the actual backend port; Qwen3-VL uses a staged direct-Q8-row lookup. All generated sequences are stable and 32 full-vocabulary teacher vectors match the same-day local controls bit for bit. This is a published-reference speed comparison, not independent RKLLM output-quality qualification or an API/model-maximum-context result. Cells are RKLLM / oNPU; bold marks the better median.
+
+| Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Qwen3.5 | 0.8B | w8a8 / INT8 projections + FP32 CPU helpers | 128 | 64 | 587.74 / **413.17** | **27.05** / 25.31 | 1039.66 / 2071.64* |
+| Qwen3.5 | 2B | w8a8 / INT8 projections + FP32 CPU helpers | 128 | 64 | 776.95 / **537.50** | **13.59** / 12.72 | 2121.91 / 4699.95* |
+| Qwen3-VL | 2B | w8a8 / INT8 projections + FP32 CPU helpers | 128 | 64 | 383.62 / **339.94** | 14.98 / **15.10** | 1868.98 / 4940.47* |
+
+| Model | RKLLM prefill proxy (tok/s) | oNPU prefill proxy (tok/s) | Prefill / decode reference wins |
+|---|---:|---:|---:|
+| Qwen3.5/0.8B | 217.78 | **309.80** | 3/3 · 0/3 |
+| Qwen3.5/2B | 164.75 | **238.14** | 3/3 · 0/3 |
+| Qwen3-VL/2B | 333.66 | **376.54** | 3/3 · 2/3 |
+
+Prefill proxy means input tokens divided by TTFT. `Tokens/s` is decode. *Local memory is lifetime peak RSS in MiB; Rockchip's MB accounting is not established as comparable. No sudo, governor or IRQ changes were used. The GPU model stayed resident; each NPU lease restored both original sessions with fresh replies.
+
+Qwen3.5 decode still trails RKLLM. Qwen3-VL's decode margin is small and this row measures its text decoder, excluding image encoding. The new shared-worker preparation, combined recurrent projections, wider scan value tile and narrow-FFN division contract are implemented in tinygrad. App profile and HTTP qualification are tracked separately. The rejected intermediate arithmetic/layout changes and invalid microbenchmark are preserved and excluded from these rows.
+
+[Raw trials, exact-regression scope, failures and restoration receipts](docs/benchmark-qwen-remaining-20261030.json) · [Remaining work](docs/qwen-remaining-plan.md).
+
 ## Qwen2 0.5B — October 30 SDK/GQA API result
 
 Ten uncached API requests use 128 input / 64 actual output tokens, context 512, CPU4–7 and unchanged adaptive governors, without sudo. Cells are published RKLLM / oNPU; bold marks the better reported median. This is a published-reference comparison with different operating conditions, not a local RKLLM rerun. TTFT ends at the worker's first emitted text; prompt preparation is excluded.
@@ -46,7 +2139,9 @@ The upstream llama.cpp binary matches checkout `0893ec9`; three CLI requests use
 
 [Current API, raw trials, numerical scope and profiler/llama evidence](docs/benchmark-qwen2-dense-software-v1.json).
 
-## Qwen2.5 1.5B — October 30 current API result
+## Historical: Qwen2.5 October 30 API result
+This October 30 cohort is historical and is superseded by the November 1 current API baseline above.
+
 
 Five measured API requests used the Qwen2.5 Q8_0 checkpoint at context 512, with 128 prompt and 64 generated tokens. Measurements are worker-reported TTFT and prefill proxy, not separate HTTP transport timings. No sudo or clock changes were used. Table cells are RKLLM / oNPU; bold marks the better reported value.
 
@@ -230,6 +2325,8 @@ The backend candidate preserves all 1,024 held-out full-vocabulary logit vectors
 
 ## RK3588
 
+This is the original FP16 baseline, retained for comparison. Updated INT8 candidate and API measurements appear in their source-specific sections and summary tables.
+
 | Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
 | :---------- | :--------: | :---: | :----: | :--------: | :------: | :------: | :--------: |
 | Qwen2 | 0.5B | w8a8 / FP16 | 128 | 64 | **145.90** / 1280.52 | **41.58** / 10.21 | 669.56 / 2753.29* |
@@ -274,8 +2371,7 @@ DeepSeekOCR also measures text-only language decoding; its image encoder and con
 
 These are actual CPU+NPU INT8 projection runs, shown as **published RKLLM / oNPU**.
 Candidate timings now cover all 21 main models plus Spark-X2.6; quality and speed qualification remain open. A dash is pending or failed, never an inferred result.
-Each timing row requires three full warmups and three measured 128-input/64-output requests at context 512,
-stable measured IDs and positive NPU submissions in both phases. **Bold marks only the better reported number.**
+Backend rows use three full warmups and three measured 128-input/64-output requests at context 512, stable measured IDs and positive NPU submissions in both phases. The newer Qwen API rows use three warmups, ten measured requests and18functional checks; their separate backend controls supply full-logit/ID regression evidence. **Bold marks only the better reported number.**
 Whole-model INT8 coverage and comparable output quality remain unqualified; no row is a certified RKLLM win.
 
 A subsequent storage-view lifetime correction changes the current runtime. The
@@ -283,6 +2379,8 @@ recorded timings below remain tied to their captured source cohorts; numerical
 and performance requalification after that correction is pending. The fix
 passes 144 tests, with 11 skips, plus mypy and Ruff.
 [Regression, source and restoration evidence](docs/benchmark-memory-view-cpu-verification-v1.json).
+
+An earlier unmodified Qwen3.5-4B load failed the 2 GiB reserve check before timing, and a later partial probe report failed finalization without timing. The corrected production-port API now has a current 4B result, with 2.35169 GiB minimum available memory; the Oct 31 row is retained as historical. [Current production report](docs/benchmark-qwen-production-api-20261101.json) · [Prior attempt status](docs/benchmark-qwen-current-api-20261101.json).
 
 A controlled Qwen3.5-4B follow-up captured an errno-14 failure for a 20 MiB
 INT8 projection buffer (8,192×2,560) while more than 5 GiB remained available.
@@ -305,27 +2403,27 @@ and API support for the opt-in configuration remain unqualified.
 
 | Model | Model Size | Dtype | Seqlen | New_tokens | TTFT(ms) | Tokens/s | memory(MB) |
 | :---------- | :--------: | :---: | :----: | :--------: | :------: | :------: | :--------: |
-| Qwen2 | 0.5B | w8a8 / INT8† | 128 | 64 | 145.90 / **142.06** | 41.58 / **43.98** | 669.56 / — |
-| MiniCPM4 | 0.5B | w8a8 / INT8† | 128 | 64 | **135.29** / 177.75 | **45.34** / 42.73 | 534.82 / 1977.30* |
-| Qwen3 | 0.6B | w8a8 / INT8 projections + FP16 attention‡ | 128 | 64 | 199.09 / **149.50** | 32.91 / **38.58** | 791.11 / — |
-| TinyLLAMA | 1.1B | w8a8 / INT8† | 128 | 64 | **243.93** / 257.96 | 24.43 / **25.33** | 1093.66 / 3502.47* |
-| Qwen2.5 | 1.5B | w8a8 / INT8† | 128 | 64 | 378.31 / **371.51** | 16.69 / **16.80** | 1689.21 / 4688.60* |
-| RWKV7 | 1.5B | w8a8 / INT8† | 128 | 64 | **634.34** / 1963.26 | 13.82 / **14.51** | 1486.19 / 3711.14* |
-| InternLM2 | 1.8B | w8a8 / INT8† | 128 | 64 | **380.14** / 533.32 | **15.45** / 15.11 | 1775.56 / 6220.91* |
-| Gemma2 | 2B | w8a8 / INT8† | 128 | 64 | **598.41** / 713.58 | **10.37** / 9.93 | 2779.22 / 6247.94* |
+| Qwen2 | 0.5B | w8a8 / INT8† | 128 | 64 | 145.90 / **141.62** | 41.58 / **48.78** | 669.56 / — |
+| MiniCPM4 | 0.5B | w8a8 / INT8† | 128 | 64 | 135.29 / **130.07** | 45.34 / **57.56** | 534.82 / — |
+| Qwen3 | 0.6B | w8a8 / INT8† | 128 | 64 | 199.09 / **184.83** | 32.91 / **40.48** | 791.11 / — |
+| TinyLLAMA | 1.1B | w8a8 / INT8† | 128 | 64 | 243.93 / **235.18** | 24.43 / **27.04** | 1093.66 / — |
+| Qwen2.5 | 1.5B | w8a8 / INT8† | 128 | 64 | 378.31 / **355.97** | 16.69 / **17.42** | 1689.21 / — |
+| RWKV7 | 1.5B | w8a8 / INT8† | 128 | 64 | 634.34 / **563.90** | 13.82 / **15.12** | 1486.19 / — |
+| InternLM2 | 1.8B | w8a8 / INT8† | 128 | 64 | 380.14 / **339.19** | 15.45 / **16.16** | 1775.56 / — |
+| Gemma2 | 2B | w8a8 / INT8† | 128 | 64 | 598.41 / **543.21** | 10.37 / **10.68** | 2779.22 / — |
 | Gemma3n | 2B | w8a8 / INT8† | 128 | 64 | 1124.51 / **1091.49** | **9.91** / 8.57 | 2702.59 / 5957.46* |
 | TeleChat2 | 3B | w8a8 / INT8† | 128 | 64 | **618.48** / 696.42 | **10.18** / 9.81 | 2788.39 / 11106.87* |
-| Phi3 | 3.8B | w8a8 / INT8† | 128 | 64 | **1017.28** / 1137.48 | **7.45** / 7.22 | 3758.34 / 8922.37* |
-| MiniCPM3 | 4B | w8a8 / INT8† | 128 | 64 | **1408.49** / 8140.42 | **5.94** / 4.61 | 4384.02 / 9778.67* |
+| Phi3 | 3.8B | w8a8 / calibrated INT8† | 128 | 64 | 1017.28 / **748.45** | 7.45 / **7.68** | 3758.34 / — |
+| MiniCPM3 | 4B | w8a8 / INT8† | 128 | 64 | **1408.49** / 3503.60 | **5.94** / 5.42 | 4384.02 / — |
 | ChatGLM3 | 6B | w8a8 / INT8† | 128 | 64 | **1352.94** / 2298.50 | **4.98** / 4.32 | 5985.99 / 12262.25* |
-| Qwen3-VL | 2B | w8a8 / INT8† | 128 | 64 | **383.62** / 732.18 | **14.98** / 14.39 | 1868.98 / 5752.71* |
+| Qwen3-VL | 2B | w8a8 / INT8† | 128 | 64 | 383.62 / **361.86** | 14.98 / **16.08** | 1868.98 / — |
 | DeepSeekOCR | 3B(A570M) | w8a8 / INT8† | 128 | 64 | **701.21** / 1345.75 | **31.60** / 23.29 | 3066.66 / 8856.39* |
-| Qwen3.5 | 0.8B | w8a8 / INT8† | 128 | 64 | **587.74** / 882.05 | **27.05** / 21.02 | 1039.66 / 2031.64* |
-| Qwen3.5 | 2B | w8a8 / INT8† | 128 | 64 | **776.95** / 1122.42 | **13.59** / 11.13 | 2121.91 / 4647.27* |
-| Qwen3.5 | 4B | w8a8 / INT8† | 128 | 64 | **2068.88** / 2677.79 | **6.22** / 5.29 | 4575.78 / 9737.73* |
+| Qwen3.5 | 0.8B | w8a8 / INT8† | 128 | 64 | 587.74 / **427.96** | 27.05 / **30.94** | 1039.66 / — |
+| Qwen3.5 | 2B | w8a8 / INT8† | 128 | 64 | 776.95 / **544.88** | 13.59 / **14.39** | 2121.91 / — |
+| Qwen3.5 | 4B | w8a8 / INT8† | 128 | 64 | 2068.88 / **1689.74** | 6.22 / **6.29** | 4575.78 / — |
 | Gemma4 | E2B | w8a8 / INT8† | 128 | 64 | **599.06** / 873.51 | **11.12** / 9.58 | 2498.70 / 5589.87* |
-| LFM2.5-VL | 450M | w8a8 / INT8† | 128 | 64 | **102.74** / 161.75 | **62.16** / 60.37 | 436.94 / 1505.80* |
-| Spark-X2.5 | 1.7B | w8a8 / INT8† | 128 | 64 | **386.23** / 574.79 | **15.61** / 14.65 | 1830.32 / 5808.43* |
+| LFM2.5-VL | 450M | W8A8 / INT8† | 128 | 64 | **102.74** / 105.85 | 62.16 / **69.68** | 436.94 / — |
+| Spark-X2.5 | 1.7B | w8a8 / INT8† | 128 | 64 | 386.23 / **351.24** | 15.61 / **15.81** | 1830.32 / 5808.43* |
 
 Additional candidate with no RKLLM reference row:
 
@@ -370,52 +2468,42 @@ whole-model INT8 coverage, comparable quality, API qualification or speed wins.
 [Raw run](docs/benchmark-chatglm-mapped-weights-v1.json) ·
 [Loader tests, source cohorts, memory and restoration evidence](docs/benchmark-chatglm-mapped-verification-v1.json).
 
-**Recorded main-table models: 21/21.** Original sweep snapshot: 2026-10-23T09:48:47.724248+00:00.
-TinyLLAMA and Qwen2.5 now use the October 29 focused process cohorts shown at the top of this page, rather than their older sweep variants. TinyLLAMA still misses the combined prefill target; Qwen2.5 has a small median lead with trial ranges crossing the target. These backend results do not establish independent RKLLM quality equivalence. [TinyLLAMA](docs/benchmark-tinyllama-adaptive-layout-v1.json) · [Qwen2.5](docs/benchmark-qwen25-exp2-abba-v1.json).
-The Qwen3.5-2B preferred row now uses the October 25 CPU sigmoid/pool follow-up.
-Its 128-row CPU scan, parked head workers and pooled prefill sigmoid preserve
-the prior INT8 output sequence across all twelve control/candidate requests.
-[Updated model evidence](docs/benchmark-cpu-sigmoid-backend-model-v1.json).
-† Dynamic per-token activation/per-channel weight INT8 projections, INT32 accumulation and FP32 host arithmetic. ‡ Qwen3 uses the October 29 fixed-stock profile: 12 measured requests across four processes, with all requests above the published prefill and decode targets. This profile requires the documented CPU/NPU performance governors, NPU IRQ placement and CPU6 idle setting; output quality versus RKLLM remains unqualified. Its local memory figure is omitted because this profile's table does not report one. [Profile and conditions](docs/benchmark-qwen3-stock-tuning-v1.json). Earlier Qwen3 CPU-token-input results remain in [their original cohort](docs/benchmark-qwen3-cpu-token-inputs-v1.json).
-Qwen3 uses the preferred matched FP16 source where selected. Other checkpoint provenance is in the result record.
-The learned-matrix coverage audit is separate; INT8 placement alone does not establish that every learned projection was quantized.
-* Local memory is lifetime peak process RSS in MiB and is not the reference memory metric; no memory winner is declared.
+**Recorded main-table models: 21/21.** The earlier sweep rows above and prefill summary below retain their dated cohorts; the latest selected table at the top and the result index supersede them. Qwen2 and Qwen3.5 4B now use the current batched-pack/safe-head production source manifest; other Qwen rows retain their dated measured source hashes. Earlier baselines remain in history. MiniCPM4 retains its measured R300/A13 API cohort; earlier MiniCPM4 cohorts remain in history. Other CPU+NPU candidate rows retain their dated source cohorts. Broader independent-quality, model-maximum-context and all-model requalification remains pending.
+
+† INT8 projections use dynamic per-token activation and per-channel weight scales, INT32 accumulation and FP32 host helpers. VLM decoder timings exclude image processing. Local memory, where present, is lifetime peak RSS in MiB and is not directly comparable with the reference memory metric.
 
 Prefill proxies are `128000 / TTFT(ms)` and include first-token work.
 
 | Model | Model Size | Prefill proxy(tok/s), RKLLM / oNPU INT8 |
 | :--- | :---: | ---: |
-| Qwen2 | 0.5B | 877.31 / **901.11** |
-| MiniCPM4 | 0.5B | **946.12** / 720.13 |
-| Qwen3 | 0.6B | 642.93 / **856.18‡** |
-| TinyLLAMA | 1.1B | **524.74** / 496.20 |
-| Qwen2.5 | 1.5B | 338.35 / **344.54** |
-| RWKV7 | 1.5B | **201.78** / 65.20 |
-| InternLM2 | 1.8B | **336.72** / 240.01 |
-| Gemma2 | 2B | **213.90** / 179.38 |
+| Qwen2 | 0.5B | 877.31 / **903.82** |
+| MiniCPM4 | 0.5B | 946.12 / **984.11** |
+| Qwen3 | 0.6B | 642.93 / **692.53** |
+| TinyLLAMA | 1.1B | 524.74 / **544.27** |
+| Qwen2.5 | 1.5B | 338.35 / **359.58** |
+| RWKV7 | 1.5B | 201.78 / **226.99** |
+| InternLM2 | 1.8B | 336.72 / **377.37** |
+| Gemma2 | 2B | 213.90 / **235.64** |
 | Gemma3n | 2B | 113.83 / **117.27** |
 | TeleChat2 | 3B | **206.96** / 183.80 |
-| Phi3 | 3.8B | **125.83** / 112.53 |
-| MiniCPM3 | 4B | **90.88** / 15.72 |
+| Phi3 | 3.8B | 125.83 / **171.02** |
+| MiniCPM3 | 4B | **90.88** / 36.53 |
 | ChatGLM3 | 6B | **94.61** / 55.69 |
-| Qwen3-VL | 2B | **333.66** / 174.82 |
+| Qwen3-VL | 2B | 333.66 / **353.73** |
 | DeepSeekOCR | 3B(A570M) | **182.54** / 95.11 |
-| Qwen3.5 | 0.8B | **217.78** / 145.12 |
-| Qwen3.5 | 2B | **164.75** / 114.04 |
-| Qwen3.5 | 4B | **61.87** / 47.80 |
+| Qwen3.5 | 0.8B | 217.78 / **299.09** |
+| Qwen3.5 | 2B | 164.75 / **234.91** |
+| Qwen3.5 | 4B | 61.87 / **75.75** |
 | Gemma4 | E2B | **213.67** / 146.53 |
-| LFM2.5-VL | 450M | **1245.86** / 791.37 |
-| Spark-X2.5 | 1.7B | **331.41** / 222.69 |
+| LFM2.5-VL | 450M | **1245.86** / 1209.23 |
+| Spark-X2.5 | 1.7B | 331.41 / **364.43** |
 | Spark-X2.6 | 4B | — / 84.99 |
-
-† Qwen3 uses the October 29 existing-recipe prefill remeasurement: six requests per arm in balanced control/candidate/candidate/control order. Trial variability crosses the RKLLM reference. Its 38.39 tok/s decode value in the main table comes from the separate ready-CPU-token-input cohort, not this prefill-only remeasurement.
-‡ Qwen3 uses the newer fixed-stock profile described above. The 667.79 tok/s existing-recipe and 655.35 tok/s rejected candidate measurements remain documented in the score-vector experiment section.
 
 Pending timing rows: none. Candidate timing coverage is complete; comparable quality and qualified RKLLM wins remain open.
 [Per-model runs, variants, ranges, failures and hashes](docs/benchmark-w8a8-results.json).
 Vision/connector performance is excluded for text-only VLM decoder cases.
 
-The October 26 CPU recurrent-scan follow-up updates the preferred Qwen3.5 timing variants to Qwen3.5/0.8B: 145.12 prefill proxy tok/s and 21.02 decode tok/s, Qwen3.5/2B: 114.04 prefill proxy tok/s and 11.13 decode tok/s, Qwen3.5/4B: 47.80 prefill proxy tok/s and 5.29 decode tok/s. Each uses the 128/64/512 protocol with three warmups and three measured requests. These candidates also include mapped CPU loading and current CPU attention placement; earlier-run differences do not isolate recurrent-scan unrolling. Output quality and full-model W8A8 coverage remain pending. [Run reports and restoration verification](docs/benchmark-cpu-gdn-models-v1-verification.json).
+The historical October 26 CPU recurrent-scan follow-up recorded the Qwen3.5 timing variants to Qwen3.5/0.8B: 145.12 prefill proxy tok/s and 21.02 decode tok/s, Qwen3.5/2B: 114.04 prefill proxy tok/s and 11.13 decode tok/s, Qwen3.5/4B: 47.80 prefill proxy tok/s and 5.29 decode tok/s. Each uses the 128/64/512 protocol with three warmups and three measured requests. These candidates also include mapped CPU loading and current CPU attention placement; earlier-run differences do not isolate recurrent-scan unrolling. Output quality and full-model W8A8 coverage remain pending. [Run reports and restoration verification](docs/benchmark-cpu-gdn-models-v1-verification.json).
 
 A diagnostic-only CPU-attention profile measured Gemma4/E2B at 6.46s TTFT without the hook and 4.11s with 35 CPU attention blocks; the attention pilot decoded at 0.36 tok/s. Gemma3n/2B used 30 CPU attention blocks and measured 9.83s TTFT and 0.33 tok/s decode. Each report contains only 8 generated tokens. Both attention candidates were below the 1.5 tok/s gate and honestly skipped the 64-token full sweep; these are not timing candidates. The native profile and selected generated C show whole-weight Q8 unpacking dominates CPU decode time. [Raw diagnostic profiles and source verification](docs/benchmark-gemma-attention-profile-verification-v1.json).
 
@@ -1328,7 +3416,9 @@ This recipe is not enabled in a model. No model timing rows or preferred variant
 change. [Discovery, retained v1 failure, corrected v2 and
 restoration proof](docs/benchmark-dpu-layout-series-verification-v1.json).
 
-## Prefill throughput
+## Historical FP16 prefill throughput
+
+This section retains the original FP16 baseline. The current INT8 candidate summary appears earlier; these historical values are not its latest timings.
 
 These values are `128000 / TTFT(ms)` for 128 input tokens. They include the first output token's overhead;
 they are proxies, not separately timed prefill kernels. The original eight-column table is unchanged.
@@ -4308,3 +6398,7 @@ Three measured 128-input/64-output requests at context 512, adaptive governors a
 | Qwen2.5 1.5B, CPU decode pool | **338.35** / 303.94 | 16.69 / **16.73** |
 
 Three unprofiled measured requests after three warmups, 128 input/64 actual output, context 512. All 32 checked full-vocabulary teacher vectors remain bitwise equal to the prior local recipe. No sudo or governor/IRQ changes. Prefill is still below the reference; decode's small lead needs process-level repetition. The worker completed successfully, but the original validator incorrectly required 28 distinct source hashes for 28 same-shaped CPU kernel calls; independent revalidation preserved that ancillary failure and verified primary timing/numerical gates and actual shared source hashes. [Trials, scope and verification](docs/benchmark-qwen25-decode-pool-v1.json).
+
+## Qwen3.5 scalar-loop backend qualification — October31
+
+The actual backend C-loop port reports 0.8B at 324.04 / 27.48 and 2B at 238.66 / 13.63 prefill/decode tok/s. Each uses 128 input / 64 output tokens at context 512, three full warmups and three measured requests. All 32 full-vocabulary vectors were read from the actual scalar replay's live argmax input and match the same-day control bits. The 2B decode median margin over 13.59 is only 0.3%; this is not a broad statistical or independent quality certification. The 0.8B HTTP result above is separate. [All scalar trials and restoration](docs/benchmark-qwen35-scalar-production-v1.json).

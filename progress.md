@@ -10,6 +10,11 @@
 - soak-v17: +1.72% on its accepted pairs (1.0184/1.0161; third pair rejected on a
   5 °C start gap but +1.43% anyway), sd 0.0016.
 
+**Remaining benchmark target (not ChatGLM): MiniCPM3-4B, behind in both
+phases** (prefill 2300.4–2412.5 ms vs RKLLM 1461.6; decode 5.309–5.342 vs 5.785
+tok/s). The team is on it (shared tasks 11–17: model-agnostic levers, harness
+gap, CPU MLA, prefill). See `benchmark.md` and `plan.md`.
+
 The gap is now **−2.2 ms/token in oNPU's favour** (195.3 vs 197.5 ms), from +11.74 ms
 against it at session start.
 

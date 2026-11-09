@@ -1,5 +1,25 @@
 # ChatGLM3-6B: observations, hypotheses, and test ledger
 
+## November 10 update — decode now WINS (supersedes the "9–10% slower" rows)
+
+oNPU decode now **beats local RKLLM bit-exactly**: soak-v18 (55 °C cold start,
+n=3 pairs, 5 trials, 64 output tokens, every arm at 55 °C, gate checker PASS)
+oNPU **5.1212 tok/s / 195.3 ms** vs RKLLM **5.0630 / 197.5 ms**, paired median
+ratio **1.0115 (+1.15%)**, all three pairs ahead, sd 0.0010; soak-v17 +1.72%.
+All 64 `generated_ids` identical on every trial. Full path 4.7711 → 5.1212
+tok/s (+7.3%).
+
+The decisive lever changed the diagnosis: the remaining gap was **not only host
+work**. The rknpu driver detaches/re-attaches the IOMMU domain on every blocking
+submit whose domain differs from the previous one; the two-pass weight prepare
+made a layer's four submits alternate domains (`[0,1,0,0,1,1]` = 111 switches/
+token). Block-major placement (`ONPU_BLOCK_DOMAIN_ORDER=1`) → 4 switches/token,
+NPU phase 192.37 → 189.94 ms. Submit merging (171 → 113 ioctls; fixed cost is
+per ioctl), the prepared INT8 QKV kernel (with the lazy-bias realise fix), the
+fused FFN/down chain and fast replay validation complete the stack. See
+[progress.md](progress.md) §0.3–0.4f and
+[analysis/session3/GIT-COMMITS.md](analysis/session3/GIT-COMMITS.md).
+
 ## November 7 continuation update
 
 The serialized ChatGLM comparison is complete. Local RKLLM A/B each completed ten greedy requests at 128 input / 64 requested output / context 512, with 63 decode steps per request: decode medians **4.981 / 5.042 tok/s**, TTFT **1373.5 / 1367.6 ms**. The oNPU control completed ten requests at **4.5325 tok/s / 1259.4 ms TTFT**. It remains 9.0–10.1% slower on decode and faster on prefill. All arms report CPU4/6=2.256 GHz, NPU=1 GHz, and DDR=2112 MHz. The two RKLLM process medians differ by 1.2%, which narrows the earlier process-drift concern. oNPU per-request temperatures were not recorded, so full thermal equivalence is not established. RKLLM reports contain no generated token IDs, so do not claim cross-engine ID equality. See [corrected cohort receipt](docs/benchmark-rkllm-target-chatglm-priority-20261107.json).
