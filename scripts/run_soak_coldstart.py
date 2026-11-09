@@ -139,6 +139,10 @@ def run_onpu(out: Path, runs: int, tokens: int = 64) -> dict | None:
            # (-23.1%) and 4.8936 -> 4.9108 tok/s (+0.35%) in single runs. Earlier
            # soak-v8 gave +0.16% arm / -0.04% ratio, so n=3 settles it.
            "ONPU_GROUPED_DECODE_DOWN": "1",
+           # Tested soak-v10: host 7.407 -> 7.216 but the ratio moved -0.16pp
+           # (0.9754 -> 0.9738). Real host reduction, no wall pass-through.
+           # Left OFF so the soaked reference stays the best config.
+           # "ONPU_INT8_REUSE_ACTIVATION": "1",
            "CAPTURING": "1", "PARALLEL": "0", "DEBUG": "0", "PROFILE": "0",
            "VIZ": "0", "PYTHONPATH": str(TREE), "PYTHONDONTWRITEBYTECODE": "1"}
     with (out / "backend.log").open("w") as log:

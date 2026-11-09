@@ -82,6 +82,10 @@ ARMS: dict[str, dict] = {
     # three-core job. This flag exists solely to expose that scheduling
     # difference and has never been A/B'd. 1 = three single-core jobs.
     "cores1": {"ONPU_INT8_DECODE_CORES": "1"},
+    # Quantize the gate+up activation once and share it across both output tiles
+    # instead of once per tile: 1.221 -> 1.043 ms of rockchip_quantize, host
+    # 7.407 -> 7.216, tasks unchanged.
+    "reuse_act": {"ONPU_INT8_REUSE_ACTIVATION": "1", "ONPU_GROUPED_DECODE_DOWN": "1"},
     # Batch the four per-layer quantize launches into one stacked launch.
     "batch_quant": {"ONPU_INT8_BATCH_QUANTIZE": "1"},
     # Control for the fifth win.

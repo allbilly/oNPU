@@ -184,7 +184,56 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-## CORRECTED attribution: oNPU's NPU phase is now FASTER than RKLLM's whole token (2026-11-09)
+## Attention is exhausted; reuse_activation is a real host win that misses the wall (2026-11-09)
+
+Following the corrected attribution, I attacked the host labels. Two results.
+
+### `rockchip_cpu_attention` has no headroom left
+
+| | ms |
+|---|---:|
+| FLOP model, 4 cores (A76 2×float4 FMA/cycle @2.256 GHz) | 1.627 |
+| **measured** | **1.300** |
+
+Attention runs at **125% of its own modelled 4-core roofline** — the model is conservative, and there is nothing left to extract. This is the third time attention has been a target; after group=16 (−46%), the head slice (−49%), and now this check, it is finished.
+
+### `ONPU_INT8_REUSE_ACTIVATION` — a genuine host reduction that does not pass through
+
+Gate+up packs as two output tiles (24576 + 2816) that share one activation. The plain path quantizes that activation **once per tile**; `ONPU_INT8_REUSE_ACTIVATION=1` quantizes once and shares the payload. Located by tracing adjacent quantize pairs in the per-call profile (pos 72/73 followed by the two gate+up GEMMs).
+
+| label | baseline | + reuse | delta |
+|---|---:|---:|---:|
+| **`rockchip_quantize`** | **1.221** | **1.043** | **−0.178** |
+| everything else | 6.186 | 6.173 | −0.013 |
+| **host TOTAL** | **7.407** | **7.216** | **−0.191** |
+
+Tasks unchanged (541.88), `fused_swiglu_ffn_blocks` 28, `generated_ids` identical across all four A/B arms.
+
+**But it does not reach the wall:**
+
+| | oNPU | ratio | gap |
+|---|---:|---:|---:|
+| soak-v9 (`grouped_down`) | 4.9111 | 0.9754 | −2.46% |
+| soak-v10 (+ reuse_activation) | 4.9049 | 0.9738 | **−2.62%** |
+
+−0.13% on the arm, −0.16 pp on the ratio — the opposite sign to the +0.09% the 0.191 ms saving should produce at 90% pass-through. The A/B was also inconsistent (−0.01% / +0.47%), which in hindsight was the warning.
+
+**Conclusion: the saved quantize was already overlapping the NPU.** Removing host work that happens to run in parallel with a submit buys nothing — the same lesson as the `grouped_down` GEMM merge, from the opposite direction. Left off; soak-v9's config remains the best.
+
+### What this says about the corrected 57% target
+
+The target is right (host 8.79 ms vs a 3.78 ms budget), but **not every host label is on the critical path even when it looks adjacent to a submit.** `quantize` sits immediately before the GEMM yet overlaps it. The pass-through rates measured this session now span:
+
+| change | host saving | wall | passed |
+|---|---:|---:|---:|
+| pool + WFE | 2.712 | 2.450 | 90% |
+| attention head slice | 2.461 | 1.580 | 64% |
+| grouped_down GEMM | 1.100 (label) | ~0.100 | ~10% |
+| **reuse_activation** | **0.191** | **−0.006** | **~0%** |
+
+**Only work that is serial *and* not overlapped passes through**, and adjacency in the profile is not sufficient evidence that work is serial.
+
+## CORRECTED attribution: oNPU's NPU phase is now FASTER than RKLLM's whole token (2026-11-09)## CORRECTED attribution: oNPU's NPU phase is now FASTER than RKLLM's whole token (2026-11-09)
 
 I restored the aggregate profile writer (destroyed in the earlier overwrite and only partially reconstructed) and re-profiled the *actual* current config. Two of my standing tables were wrong.
 

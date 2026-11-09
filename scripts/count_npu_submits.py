@@ -52,7 +52,7 @@ ONPU_ENV = {
 }
 
 
-for _k in ("ONPU_GROUPED_DECODE_DOWN","ONPU_INT8_DECODE_CORES"):
+for _k in ("ONPU_GROUPED_DECODE_DOWN","ONPU_INT8_DECODE_CORES","ONPU_INT8_REUSE_ACTIVATION"):
     if os.environ.get(_k): ONPU_ENV[_k]=os.environ[_k]
 # Only set when calibrating, so the default path is untouched.
 if os.environ.get("CORES"):
