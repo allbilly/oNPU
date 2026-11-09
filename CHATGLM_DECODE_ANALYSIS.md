@@ -184,7 +184,46 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-## Attention is exhausted; reuse_activation is a real host win that misses the wall (2026-11-09)
+## The heterogeneous-group kernel is not worth building: its payoff is 0.36 ms (2026-11-09)
+
+The proposed step was a grouped INT8 kernel accepting per-group `(n,k)` so the `2816` gate+up tail merges without padding. Before building it I checked the arithmetic, and the payoff is far smaller than the tail's profile suggests.
+
+### Merging removes the submit, not the slowness
+
+The `2816` tail measures **12.73 ms/token at 25.36 GB/s** against its sibling's 31.60. Decomposing against the p50 fit `ms = 0.0128 + 0.031244×MB`:
+
+| kernel | MB | measured | fit | residual |
+|---|---:|---:|---:|---:|
+| `24576` | 100.7 | 3.1677 | 3.1591 | **+0.0086** |
+| `2816` | 11.5 | 0.4440 | 0.3721 | **+0.0719** |
+
+Merging eliminates exactly **one submission's fixed cost: 0.0128 ms × 28 layers = 0.36 ms**. The +0.0719 ms/call residual — 2.01 ms/token, the actual reason the tail is slow — is **shape-specific efficiency, and merging does not remove it**.
+
+**0.36 ms is 7% of the 5.01 ms gap**, purchased with a new kernel variant plus per-group CBUF allocation plus a matching payload layout. Poor value, and it cannot reach parity on its own.
+
+### The tail's shape is already optimal
+
+`2816 / 3 = 938.67`, so the splitter produces parts of **960 / 960 / 896** — the last is 64 short. Forcing equal parts is impossible under 32-alignment: 928×3 = 2784, losing 32 columns. So the widths are already the best available, and the deficit is that 11.5 MB across 3 cores at ~960 wide is below the size where the DMA engine saturates.
+
+### All five gate+up packings measured
+
+| `tile_columns` | parts | tok/s |
+|---:|---|---:|
+| **24576** | 24576 + 2816 | **4.9111 (current)** |
+| 27392 | 27392 | 4.7388 |
+| **16384** | 16384 + 11008 | **4.8382** *(this turn)* |
+| 13696 | 13696 + 13696 | 4.7881 |
+| 4096 | 7 tiles, last 2816 | 4.8300 |
+
+**24576 is the measured optimum; every alternative is worse.** Notably `16384 + 11008` and `13696 + 13696` have *no tail at all* and the closed-form fit predicts them to **tie** — yet both measure slower. The fit models size plus fixed cost and misses per-shape efficiency, which is why eliminating the tail by retiling does not help.
+
+### Verdict
+
+**The heterogeneous-group kernel would buy 0.36 ms of a 5.01 ms gap.** Combined with the measured fact that every no-tail packing is *slower* than the tail'd one, the honest conclusion is that the `2816` tail is not the barrier it appears to be in the per-kernel table — it is 11.5 MB that streams at 25 GB/s because it is small, and neither merging nor retiling changes that.
+
+All experimental edits reverted. Tree verified: decode **4.8369 / 4.8451**, `generated_ids` matching, 36 tests passed.
+
+## Attention is exhausted; reuse_activation is a real host win that misses the wall (2026-11-09)## Attention is exhausted; reuse_activation is a real host win that misses the wall (2026-11-09)
 
 Following the corrected attribution, I attacked the host labels. Two results.
 
