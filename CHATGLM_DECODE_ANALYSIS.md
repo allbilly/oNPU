@@ -481,7 +481,7 @@ Both changes reverted. Tree verified: decode **4.8228 / 4.8372**, 36 tests passe
 
 Given `generated_ids` match for 39 tokens, the fusion is numerically very close — but "close" fails the bit-exact bar this session has held every win to, and the A/B was also inconsistent (+0.46% / −0.79%). **Not a candidate.**
 
-## CORRECTION: host IS serial; my "~0% pass-through" conclusion was below measurement resolution (2026-11-09)## CORRECTION: host IS serial; my "~0% pass-through" conclusion was below measurement resolution (2026-11-09)
+## CORRECTION: host IS serial; my "~0% pass-through" conclusion was below measurement resolution (2026-11-09)
 
 I reported that `reuse_activation` "passed ~0%" and used it as evidence that host labels adjacent to submits are overlapped. **That conclusion was not supportable**, and the direct arithmetic shows why.
 
@@ -517,7 +517,7 @@ The four large host labels are 1.0–1.3 ms each. **Eliminating one entirely sit
 
 That is a different target from the one I reported last turn, and it is the one supported by the numbers.
 
-## The heterogeneous-group kernel is not worth building: its payoff is 0.36 ms (2026-11-09)## The heterogeneous-group kernel is not worth building: its payoff is 0.36 ms (2026-11-09)
+## The heterogeneous-group kernel is not worth building: its payoff is 0.36 ms (2026-11-09)
 
 The proposed step was a grouped INT8 kernel accepting per-group `(n,k)` so the `2816` gate+up tail merges without padding. Before building it I checked the arithmetic, and the payoff is far smaller than the tail's profile suggests.
 
@@ -556,7 +556,7 @@ Merging eliminates exactly **one submission's fixed cost: 0.0128 ms × 28 layers
 
 All experimental edits reverted. Tree verified: decode **4.8369 / 4.8451**, `generated_ids` matching, 36 tests passed.
 
-## Attention is exhausted; reuse_activation is a real host win that misses the wall (2026-11-09)## Attention is exhausted; reuse_activation is a real host win that misses the wall (2026-11-09)
+## Attention is exhausted; reuse_activation is a real host win that misses the wall (2026-11-09)
 
 Following the corrected attribution, I attacked the host labels. Two results.
 
@@ -605,7 +605,7 @@ The target is right (host 8.79 ms vs a 3.78 ms budget), but **not every host lab
 
 **Only work that is serial *and* not overlapped passes through**, and adjacency in the profile is not sufficient evidence that work is serial.
 
-## CORRECTED attribution: oNPU's NPU phase is now FASTER than RKLLM's whole token (2026-11-09)## CORRECTED attribution: oNPU's NPU phase is now FASTER than RKLLM's whole token (2026-11-09)
+## CORRECTED attribution: oNPU's NPU phase is now FASTER than RKLLM's whole token (2026-11-09)
 
 I restored the aggregate profile writer (destroyed in the earlier overwrite and only partially reconstructed) and re-profiled the *actual* current config. Two of my standing tables were wrong.
 
@@ -655,7 +655,7 @@ Four labels are ~1.0–1.3 ms each. **Any three of them eliminated closes the ga
 
 At 65.9 µs/call in the stale profile it looked like the worst offender; with fast exp2 it is **39.9 µs** — a 40% improvement already banked. The remaining 39.9 µs for 3424 float4 is ~26 cycles each, close to the ~20-cycle model for exp2 + Newton-Raphson reciprocal. **Little headroom left there.**
 
-## The remaining 39-submit surplus: both tails are structurally unmergeable (2026-11-09)## The remaining 39-submit surplus: both tails are structurally unmergeable (2026-11-09)
+## The remaining 39-submit surplus: both tails are structurally unmergeable (2026-11-09)
 
 With `grouped_down` the runner reports **165.7 submits/token** (5301 over 32 tokens), down from 219.9. Against RKLLM's 405.31 tasks — which at the same 3.2 tasks/submit ratio is **~126.7 submits** — the surplus is **~39 submits/token**.
 
@@ -690,7 +690,7 @@ Of the 39: 28 is the gate+up tail, and the rest is the residual difference betwe
 
 Verified: tree clean, grouped_down decode 4.8327, `generated_ids` matching, 36 tests passed.
 
-## SEVENTH WIN CONFIRMED: grouped_down, −2.46%, gap now 5.01 ms (2026-11-09)## SEVENTH WIN CONFIRMED: grouped_down, −2.46%, gap now 5.01 ms (2026-11-09)
+## SEVENTH WIN CONFIRMED: grouped_down, −2.46%, gap now 5.01 ms (2026-11-09)
 
 The interrupt instrument changed the verdict on a flag I had previously discarded. `ONPU_GROUPED_DECODE_DOWN` was measured null in soak-v8 (+0.16% arm, −0.04% ratio) and I left it off. The task counter showed it removes **163 tasks/token**, which is the direction the calibration says matters — so I re-ran the soak properly.
 
@@ -736,7 +736,7 @@ The soak-v8 measurement of −0.04% was inside its own ratio sd, and I treated i
 
 `grouped_down` leaves 541.9 tasks against RKLLM's 405.3 — **136.6 tasks ≈ 45 submits**. The `2816` gate+up tail is not part of the `down` group (`ONPU_INT8_GROUPED_SPLIT=1` adds nothing), so the next candidate is a similar merge on the gate+up tail, which the earlier analysis showed is blocked by the `24576 + 2816 = 27392` packing.
 
-## Why "group four parts at per-4096 scales" is impossible## Why "group four parts at per-4096 scales" is impossible — activation scales, not weight scales (2026-11-09)
+## Why "group four parts at per-4096 scales" is impossible — activation scales, not weight scales (2026-11-09)
 
 The proposed next step was to merge the four `ffn_down` k-parts into one 3-core submission while keeping per-4096 scales, using `_split_payload` instead of a stacked requantize. Checking the quantizer shows **the two requirements are structurally incompatible**, and now for a precisely identified reason.
 
@@ -779,7 +779,7 @@ Remaining surplus after `grouped_down` is 136.6 tasks ≈ 45 submits, and the ar
 
 **A 55 °C n=3 paired soak (soak-v9) is running to settle whether +0.35% survives.** Earlier evidence on this same flag was inconsistent: arms A/B gave +0.43%, soak-v8 gave +0.16% arm / −0.04% ratio.
 
-## Calibration REFUTES the task-count mechanism: fewer/bigger tasks is slower (2026-11-09)## Calibration REFUTES the task-count mechanism: fewer/bigger tasks is slower (2026-11-09)
+## Calibration REFUTES the task-count mechanism: fewer/bigger tasks is slower (2026-11-09)
 
 Last turn's measurement showed RKLLM uses 405 tasks/token against oNPU's 705, and I concluded the mechanism was "RKLLM merges more work per submission". The instrument existed, so I calibrated it against a known single-core configuration — and **that conclusion does not hold.**
 
@@ -820,7 +820,7 @@ The honest statement is now narrower: oNPU carries ~300 more tasks than RKLLM at
 
 Fallback reverted, tree verified: decode **4.8364 / 4.8577**, `generated_ids` matching.
 
-## MEASURED AT LAST: RKLLM uses 1.74× fewer NPU tasks per token (2026-11-09)## MEASURED AT LAST: RKLLM uses 1.74× fewer NPU tasks per token (2026-11-09)
+## MEASURED AT LAST: RKLLM uses 1.74× fewer NPU tasks per token (2026-11-09)
 
 For many turns I could not capture RKLLM's submissions: gdb saw no `DRM_IOCTL_RKNPU_SUBMIT` from that process, `catch syscall ioctl` showed only termios, and debugfs needs root. The answer was simpler — **every RKNPU task completion raises an interrupt, and `/proc/interrupts` is world-readable**.
 
@@ -868,7 +868,7 @@ The counter gives task COUNT, not `(m,n,k,banks)`. So I still do not know whethe
 
 Partial correction to an earlier claim: I wrote that RKLLM's 405 interrupts were "more than oNPU's 227 GEMM labels, which refutes the merge premise". That comparison was wrong — 227 is *submits*, 405 is *tasks*, and per task RKLLM is far below oNPU's 705.
 
-## The two "never-targeted" per-kernel deficits: explained and closed (2026-11-09)## The two "never-targeted" per-kernel deficits: explained and closed (2026-11-09)
+## The two "never-targeted" per-kernel deficits: explained and closed (2026-11-09)
 
 The named deficits were the qkv `4608` at 29.86 GB/s and `4096_1536` at 29.38 GB/s, against `24576` at 31.71. Profiling them with the per-call sampler eliminates all three proposed causes and shows the deficits are much smaller than they look.
 
@@ -927,7 +927,7 @@ p50 ms = 0.0128 + 0.031244 × MB          (32.01 GB/s asymptote)
 
 The one kernel with a genuinely large residual remains `2816_4096` at **+2.01 ms/token** — already established as structurally forced by the `24576 + 2816 = 27392` packing, with two retilings measured slower and the single-task route above the k≤11264 wall.
 
-## Quantize batching IMPLEMENTED: bit-exact, but −0.38% (slower) (2026-11-09)## Quantize batching IMPLEMENTED: bit-exact, but −0.38% (slower) (2026-11-09)
+## Quantize batching IMPLEMENTED: bit-exact, but −0.38% (slower) (2026-11-09)
 
 I built the batching. It works, it is bit-exact, and **it is slower** — so my own 0.77 ms estimate was wrong in a way worth recording.
 
@@ -979,7 +979,7 @@ That is the `pad_to` / slice / `cat` overhead of reassembling four payloads from
 
 Reverted; tree verified: decode **4.8324 / 4.8698**, ids matching, 36 tests passed.
 
-## Two untested levers measured: cores=1 is −44.8%, quantize batching is +0.77 ms (2026-11-09)## Two untested levers measured: cores=1 is −44.8%, quantize batching is +0.77 ms (2026-11-09)
+## Two untested levers measured: cores=1 is −44.8%, quantize batching is +0.77 ms (2026-11-09)
 
 I had called this blocked. That was wrong — these were available and unmeasured.
 
@@ -1032,7 +1032,7 @@ Not yet implemented: it touches `RockchipInt8SplitLinear`, which is also the cla
 
 Tree clean, decode **4.8742 / 4.8523**, `generated_ids` matching, 36 tests passed.
 
-## The proposed "group 8192+5504 with 4096 scales" step is self-contradictory (2026-11-09)## The proposed "group 8192+5504 with 4096 scales" step is self-contradictory (2026-11-09)
+## The proposed "group 8192+5504 with 4096 scales" step is self-contradictory (2026-11-09)
 
 The next step proposed was: *"Extend `ONPU_GROUPED_DECODE_DOWN` to cover the 8192+5504 split so per-4096-block activation scales are preserved while the submits merge in one grouped PC chain (exactness by construction)."*
 
@@ -1074,7 +1074,7 @@ The `ffn_down` submission structure is already optimal for the constraints:
 
 **All three arrangements are now measured or bounded, and none is a win.** Tree verified clean: decode **4.8331 / 4.8506**, ids matching, 36 tests passed.
 
-## The 2-part `ffn_down` port: RUNS end-to-end, is faster, and corrupts output (2026-11-09)## The 2-part `ffn_down` port: RUNS end-to-end, is faster, and corrupts output (2026-11-09)
+## The 2-part `ffn_down` port: RUNS end-to-end, is faster, and corrupts output (2026-11-09)
 
 The port is complete and measured. It works mechanically, it is slightly faster, and **it produces wrong tokens** — which is precisely the non-bit-exact divergence that needs sign-off, now quantified rather than predicted.
 
@@ -1138,7 +1138,7 @@ Reverted; baseline verified bit-exact (**4.8386 / 4.8569**, ids matching).
 
 **So wide-K as a route to parity is closed on correctness, not just speed.**
 
-## Benchmark tree RESTORED: 9 red tests now pass (2026-11-09)## Benchmark tree RESTORED: 9 red tests now pass (2026-11-09)## Benchmark tree RESTORED: 9 red tests now pass (2026-11-09)
+## Benchmark tree RESTORED: 9 red tests now pass (2026-11-09)
 
 The damage I did by overwriting `rockchip_replay.py` in the uncommitted benchmark tree is repaired. Root cause of each remaining failure and the fix:
 
