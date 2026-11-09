@@ -1,12 +1,231 @@
 # ChatGLM3-6B INT8 decode: progress against RKLLM
 
 **Objective: make oNPU faster than RKLLM on ChatGLM3-6B INT8 decode.**
-**Status: NOT MET.** Best measured arm is **4.9611 tok/s vs RKLLM 5.0500**, ratio
-**0.9824 = −1.76%**, wall gap **3.55 ms** (soak-v13, 2026-11-09).
+**Status: PARITY reached on 2026-11-10; not yet a confirmed win.** Two independent
+n=3 soaks of the session-2 stack: **soak-v15 paired median ratio 1.0003
+(+0.03%)**, **soak-v16 0.9981 (−0.19%, sd 0.0022)**. oNPU ~**5.05 tok/s**
+(198.0 ms/token) vs RKLLM ~**5.06 tok/s** (197.4 ms): the gap is **0.4–0.6 ms**,
+down from **11.74 ms** at the start of session 1 (4.7711 tok/s) and **3.55 ms** at
+soak-v13 (4.9611). Every step is bit-exact (`generated_ids` identical, 64 tokens).
 
-No measurement in any session shows oNPU ahead. This file is the honest scoreboard;
-the detailed reasoning and every closed route live in
+Start of session 2: 4.9611 tok/s. End of session 2: 5.0500–5.0553 tok/s, i.e.
+**+1.8 to +1.9%** from four new verified levers (§0.3, §0.4a–0.4e). This file is the
+honest scoreboard; the detailed reasoning and every closed route live in
 `CHATGLM_DECODE_ANALYSIS.md`.
+
+---
+
+## 0. Session 2 (2026-11-10) — corrected model and a proven 2 ms lever
+
+Three facts changed the plan. Read this before §1; the numbers in §4 and §8 are
+superseded where they conflict.
+
+### 0.1 The host labels were inflated 1.3387× (measurement bug, corrected)
+
+`run_decode_arms.py:184` divided the cumulative replay profile by 186 tokens, but the
+profile file accumulates over 249 decode replays. Every per-label ms/token in the
+2026-11-09 arms artifacts is therefore inflated by 1.3387×. Corrected shipped-config
+per-token costs (per-call µs in brackets):
+
+| label | ms/tok | calls |
+|---|---:|---:|
+| `rockchip_cpu_attention` | 1.305 | 28 (46.6 µs) |
+| `rockchip_quantize` | 1.219 | 171 (7.1) |
+| `rockchip_gated_activation_vector` | 1.106 | 28 (39.5) |
+| all COPY | 0.838 | 342 (2.5) |
+| `rockchip_dequantize` | 0.544 | 143 (3.8) |
+| `E_32_32_2_2` (q-rotary+cat, identified by host-attn) | 0.500 | 28 (17.9) |
+| `rockchip_cpu_rmsnorm` | 0.386 | 57 (6.8) |
+| `E_1024_4` | 0.371 | 143 (2.6) |
+| `E_3424_4` | 0.211 | 56 (3.8) |
+| `E_4096_3` | 0.176 | 84 (2.1) |
+| `rockchip_grouped_dequantize` | 0.139 | 28 |
+| **host + copy total** | **6.91** | 1351 host ops |
+
+NPU labels sum to 193.28 ms; profiled total 200.19 ms vs soak-v13 wall 201.57 ms.
+The launch census is the point: **1351 host ops/token at ~5.1 µs each**. Host time is
+launch overhead, so fusion/reduction of launches is the lever, not arithmetic.
+
+### 0.2 The n-split merge lever is REFUTED (0.00 ms)
+
+A 3-core decode matmul is *already* one ioctl containing 3 tasks
+(`ops_rockchip._matmul_parts` -> `RockchipMatmul.prepare`: `self.tasks=3`,
+`core_mask=0b111`, one `DRM_IOCTL_RKNPU_SUBMIT`). A 3-group grouped call is also one
+ioctl with 3 tasks (`RockchipGroupedMatmul`, `active=3`), so merging n-parts changes
+neither submits nor tasks; it only adds activation payload replication. Counters
+confirm: profile lines carry `submits=171, tasks=513` per decoded token, exactly 3.000
+tasks/submit, and unprofiled soak-v13 `decode_submits=10773` over 63 decode steps =
+171.0/token. Do not build the n-split merge.
+
+### 0.3 The real per-call fixed cost is per SUBMIT, and merging submits works
+
+Refit from the same artifacts (988 token deltas, 14 label rows):
+`ms_per_call = 0.034573 + MB_per_call / 32.03 GB/s` (R² = 0.99985). On decode data
+this is degenerate with a per-task model (every call has 3 tasks), so it was settled
+with a primitive probe, `scripts/probe_merged_submit.py`: two independent real INT8
+matmuls submitted as 2 ioctls vs 1 ioctl (6 tasks either way), interleaved paired
+rounds, outputs compared byte-for-byte:
+
+| pair (MB) | 2 submits | 1 submit | saving | outputs |
+|---|---:|---:|---:|---|
+| 22.5 | 0.8798 ms | 0.8579 ms | **−22.9 µs** | identical |
+| 67.1 | 2.1476 | 2.1214 | **−25.2 µs** | identical |
+| 201.3 | 6.3297 | 6.2936 | **−36.2 µs** | identical |
+
+**The ~34.6 µs is paid per ioctl, not per task.** Mechanism that works: patch the
+earlier plan's per-core terminating tail into a PC jump to the later plan's body, then
+submit one ioctl with the descriptors ordered core-major `[A0,B0,A1,B1,A2,B2]` and
+`subcore_task = ((0,0),(0,0),(0,2),(2,2),(4,2))`.
+
+The decode graph has exactly **113 adjacent NPU submit groups vs 171 submits**: 28×
+`[24576_4096, 2816_4096]`, 28× `[grouped 4096_4096, 1536]`, 1×
+`[15872_4096, 24576_4096, 24576_4096]` (lm_head shards). Merging them is expected to
+save **≈1.9-2.0 ms/token** at bit-identical output. Implementation is in progress
+(`rockchip_replay.py`, flag `ONPU_MERGE_SUBMITS`, default off).
+
+### 0.4 Stack measured on hardware: soak-v14, gap −1.76% → −0.94%
+
+`soak-v14-20261110` (55 °C cold start, n=3 pairs, 5 trials, 64 tokens, bit-exact ids)
+ran the integrated stack with two levers active — the submit merge
+(`ONPU_MERGE_SUBMITS=2`) and the fused FFN/decode pack
+(`ONPU_WIDE_RAW_SWIGLU_DECODE=1`). The QKV/RoPE lever was gated at the time (a
+boolean-precedence bug in its install predicate; fixed afterwards, see §0.5).
+
+| pair | oNPU tok/s | RKLLM tok/s | ratio | gap % |
+|---|---:|---:|---:|---:|
+| 1 | 5.0194 | 5.0670 | 0.9906 | −0.94 |
+| 2 | 5.0223 | 5.0460 | 0.9953 | −0.47 |
+| 3 | 4.9400 | 5.0580 | 0.9767 | −2.33 |
+| **median** | | | **0.9906** | **−0.94** |
+
+oNPU ms/token 199.23 / 199.11 / 202.43 against RKLLM 197.36 / 198.18 / 197.71.
+`decode_submits` = 7119/63 = **113.0 submits/token** (merge confirmed), tasks
+unchanged at 513, all 64-token ids bit-exact, `fused_swiglu_ffn_blocks=28`,
+`fused_swiglu_decode_blocks=28`, native replay engaged. Pair 3's oNPU arm degraded
+monotonically (5.004 → 4.863, last two trials ending at 800 MHz NPU) while its
+RKLLM arm stayed flat — thermal, not lever-related; it is included, not excluded.
+Cumulative: **11.74 ms → 1.9 ms gap**, from 4.9611 to 5.02 tok/s.
+
+### 0.4b soak-v15: PARITY — paired median ratio 1.0003 (+0.03%)
+
+`soak-v15-20261110` is the same protocol as v13/v14 (55 °C cold start, n=3 pairs,
+5 trials, 64 tokens) and adds the prepared-QKV/RoPE fusion
+(`ONPU_DECODE_FUSED_QKV_ROPE=1`) with the per-token QKV-bias materialisation fixed
+(§0.4c). All pairs accepted (0 °C temp gap), all ids bit-exact.
+
+| pair | oNPU tok/s | RKLLM tok/s | ratio | gap % | oNPU ms | RKLLM ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 4.9996 | 5.0500 | 0.9900 | −1.00 | 200.02 | 198.02 |
+| 2 | 5.0380 | 5.0300 | 1.0016 | +0.16 | 198.49 | 198.81 |
+| 3 | 5.0374 | 5.0360 | 1.0003 | +0.03 | 198.52 | 198.57 |
+| **median** | | | **1.0003** | **+0.03** | | |
+
+**oNPU is at parity with RKLLM.** Two of three pairs are ahead; pair 1 is a −1.0%
+thermal/baseline outlier of the same kind seen in every soak. Spread 0.9900–1.0016,
+sd 0.0063. Scoreboard: 4.7711 (v3) → 5.0378 (v15 median) = **+5.6% over the session,
+gap 11.74 ms → ~0.0 ms**.
+
+### 0.4c The per-token QKV-bias densification ("E_36_2_32_2"), found and fixed
+
+The prepared-QKV lever initially *cost* 1.042 ms/token via a new profile label
+`CPU:E_36_2_32_2` (28 calls, 37 µs, shape 36×2×32×2 = 4608). Root cause: ChatGLM3-6B
+has a per-layer `attn_qkv.bias` (F32, 4608); under `--defer-weight-realization` it is
+a lazy gather, and the prepared kernel's `bias.contiguous()` re-materialised it —
+head permutation + F32→F16 cast, one kernel per layer — inside *every* replayed token,
+hoisted to the head of the graph because it is weight-only. Fix (host-attn,
+`stream-bias-realize.patch`): realise `joint.bias` once in
+`RockchipPreparedQKV.__init__`; `bias.contiguous()` then compiles to nothing. 258 KB
+resident, bit-identical values; E_36 vanishes from the profile
+(host+copy 5.916 → 5.047 ms/token) and the QKV/RoPE lever becomes net **+0.51 ms**
+instead of −0.53. Verified on hardware: placement `prepared_qkv_blocks=28`,
+`E_36_2_32_2` absent, ids exact.
+
+### 0.4d Fast replay-valid guard: 0.425 → 0.018 ms (banked)
+
+An instrumented unprofiled run (`probe_where_time_goes_stack.py`) splits the
+out-of-replay 1.35 ms into `valid` 0.425 (the `_valid_deduplicated` walk over 171 plans
++ guards, every token), `external_model_generate` 0.680, `input_copies` 0.115,
+`jit_pre`+`native_pre` 0.121, `sym_infer` 0.002. `ONPU_REPLAY_FAST_VALID=1`
+(stream-diag/verifier, default off) caches the last successful verdict behind an epoch
+that is bumped only by genuinely-invalidating mutations; measured on hardware:
+`valid` 0.425 → **0.0183 ms**, ids exact, decode 5.0304 → 5.0523 tok/s in the same
+probe. This is carried into soak-v16.
+
+### 0.4e soak-v16: repeat confirms parity (−0.19%, sd 0.0022)
+
+`soak-v16-20261110` repeats the protocol with the 4-flag stack that additionally
+enables `ONPU_REPLAY_FAST_VALID` (and with the unproven phase-wrapper reverted).
+All pairs accepted, ids bit-exact.
+
+| pair | oNPU tok/s | RKLLM tok/s | ratio | oNPU ms | RKLLM ms |
+|---|---:|---:|---:|---:|---:|
+| 1 | 5.0500 | 5.0590 | 0.9982 | 198.02 | 197.67 |
+| 2 | 5.0453 | 5.0740 | 0.9943 | 198.20 | 197.08 |
+| 3 | 5.0553 | 5.0650 | 0.9981 | 197.81 | 197.43 |
+| **median** | **5.0500** | **5.0650** | **0.9981** | **198.02** | **197.43** |
+
+soak-v15 (3-flag) and soak-v16 (4-flag) bracket parity: **+0.03%** and **−0.19%**
+— statistically indistinguishable, both vastly better than soak-v14 (**−0.94%**)
+and soak-v13 (**−1.76%**). The RKLLM reference itself drifts ±0.4% between soaks
+(5.030–5.074), which is now larger than the residual oNPU deficit.
+
+**Shipped configuration (session 2), all bit-exact, all default-off flags enabled
+by the runner scripts:** the previous 11 flags plus
+`ONPU_MERGE_SUBMITS=2 ONPU_WIDE_RAW_SWIGLU_DECODE=1
+ONPU_DECODE_FUSED_QKV_ROPE=1 ONPU_REPLAY_FAST_VALID=1`. The benchmark tree
+`/home/orangepi/tg-decode-all` now carries this stack (PROVENANCE refreshed
+2026-11-10); the pre-session-2 tree is backed up in
+`patches/tg-decode-all-20261110-session2/`.
+
+**What is left to turn parity into a win (next round, in priority order):**
+1. attention QK two-position pairing — bit-exact, measured ceiling 0.13–0.27 ms
+   (`host-attn-task1/stream-attn-qk-pair.patch`, default off, spill risk).
+2. external/model.generate Python 0.68 ms — the residual is
+   `_TinyJit._prepare_jit_inputs` (per-call substitution/unbind) + `out.item()` +
+   loop bookkeeping; a template cache is the only route and touches tinygrad's hot
+   path (unproven).
+3. norm+quantize fusion and the E_1024_4 residual-add/cast ops (~0.2–0.4 ms),
+   each needing exactness work.
+4. The ~0.9 ms of NPU→CPU/CPU→NPU copies (≈292 ops) — only a graph-level
+   buffer-layout change can reduce them.
+Estimated stacked gain of 1–3: ~0.4–0.8 ms, i.e. enough for a **+0.2–0.4%**
+headline, which the soak can resolve now that its sd is 0.0022.
+
+### 0.5 Where the remaining time is (profiled 3-lever stack, 248 token deltas)
+
+After also fixing the prepared-QKV install gate (`prepared_qkv_blocks=28`), the
+corrected per-label costs of the 3-lever stack are:
+
+| label | ms/tok | note |
+|---|---:|---|
+| `rockchip_cpu_attention` | 1.361 | 28 calls, 48.6 µs; largest remaining |
+| **`E_36_2_32_2`** | **1.042** | **28 calls, 37 µs, 4608 el — NOT present in the pristine profile; a per-layer buffer init/materialisation introduced by the prepared-QKV path; under investigation** |
+| `rockchip_int8_swiglu_pack` | 0.726 | the fused FFN pack (26 µs/call, pool-parallel) |
+| `rockchip_quantize` | 0.501 | 85 calls (was 1.219) |
+| `E_1024_4` | 0.407 | |
+| `rockchip_cpu_rmsnorm` | 0.389 | |
+| copies (all) | 0.881 | ~292 calls |
+| `rockchip_dequantize` | 0.155 | was 0.544 |
+| `rockchip_prepare_qkv` | 0.137 | 4.9 µs/call, matches projection |
+| `rockchip_grouped_dequantize` | 0.137 | |
+| `E_4096_3` + new `E_3088_4`/`E_400_4`/`E_3` | 0.109 | |
+| **CPU+COPY total** | **5.916** | |
+
+Next levers in priority order: (1) eliminate `E_36_2_32_2` (~1.0 ms, the biggest
+single item); (2) attention ILP — per-worker head slice 8 instead of 4 without
+changing any dot-product order (bit-exact, up to ~0.4 ms); (3) the ~1.3 ms that
+lives outside the replay (instrumented probe ready); (4) fewer copies.
+NB: the QKV/RoPE fusion is currently **net negative** until `E_36_2_32_2` is
+removed: it adds 1.18 ms (E_36 1.042 + prepare_qkv 0.137) where the three kernels
+it replaced cost ~0.59 ms.
+
+**Remaining arithmetic after that win:** wall ≈ 199.5 ms (5.01 tok/s) against RKLLM
+5.05, so ~1.2-1.5 ms more must come from the 6.91 ms host budget. Priorities there:
+(a) fuse the 11-launch FFN segment (dequant×2, E_3424_4×2, gated activation,
+E_4096_3×2, E_352_4×2, quantize×2) into 1-2 pool-parallel kernels; (b) fuse the
+8-launch down segment; (c) fold RoPE into attention and absorb E_32_32_2_2 (0.5 ms).
+The gated activation (1.106 ms, single-threaded ~26 cycles/float4) is compute-bound and
+should go onto the parked decode pool, as attention already did.
 
 ---
 

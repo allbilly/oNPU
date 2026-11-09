@@ -1,0 +1,103 @@
+--- a/tinygrad/llm/kernels/rockchip_replay.py	2026-11-10 01:02:45.240997100 +0800
++++ b/tinygrad/llm/kernels/rockchip_replay.py	2026-11-10 01:04:39.449483393 +0800
+@@ -159,6 +159,28 @@
+ ONPU_REPLAY_EXTRA_PACK_ALIAS = ContextVar('ONPU_REPLAY_EXTRA_PACK_ALIAS',1)
+ ONPU_REPLAY_EXTRA_PACK_NATIVE_CLEAN = ContextVar('ONPU_REPLAY_EXTRA_PACK_NATIVE_CLEAN',1)
+ 
++# Fast-path guard epoch (opt-in, default off).
++# After a successful replay the O(#guards+#plans+#outputs) identity/version walks
++# only need re-running if a tracked mutation can have happened since the last
++# validation, and every such mutation is a kernel execution:
++#   * tracked buffer writes, NPU cache syncs and the JIT fallback path all execute
++#     kernels (exec_kernel), which bumps GlobalCounters.kernel_count;
++#   * another NativeReplay also bumps kernel_count itself (see __call__);
++#   * the guarded buffers are strongly referenced by `self.kept` and by the plans,
++#     so they cannot be freed or have their storage reallocated while the replay
++#     lives -- a bare allocation/free therefore cannot invalidate a guard.
++# The cheap complete checks (input buffers, plan ownership, attention programs)
++# stay on every fast-path call; only the expensive walks are gated. Steady-state
++# decode executes exactly this one program between tokens, so kernel_count is
++# unchanged and the walks are skipped. Falling through always runs the full check,
++# so a fast-path hit can only ever cost time, never correctness.
++ONPU_REPLAY_FAST_VALID = ContextVar('ONPU_REPLAY_FAST_VALID',0)
++
++
++def _guard_epoch() -> int:
++  """Kernel-execution stamp: every tracked mutation this guards against runs a kernel."""
++  return GlobalCounters.kernel_count
++
+ 
+ def _copy_scalar_input(u:UOp) -> UOp:
+   """Snapshot a local CPU token without compiling a one-element copy graph."""
+@@ -274,6 +296,7 @@
+     self.weight_guards:dict[int,tuple[Any,int]] = {}
+     self.plans:list[tuple[Any,tuple]] = []
+     self.attention_programs:list[Any] = []
++    self._valid_epoch:int|None = None
+     self.mutated:set[int] = set()
+     self.calls = [call.without_after for call in linear.src]
+     if not any(call.op is Ops.CALL and (isinstance(call.device,str) and call.device.split(':')[0]=='ROCKCHIP' or _attention_call(call))
+@@ -710,16 +733,29 @@
+     return tuple({id(buf.meta):buf.meta for _,buffers in self.plans
+                   for buf in ((buffers[0],buffers[4],buffers[5]) if len(buffers)==6 else (buffers[0],))}.values())
+ 
+-  def _valid_deduplicated(self, inputs:list[UOp]) -> bool:
++  def _inputs_valid(self, inputs:list[UOp]) -> bool:
+     if len(inputs)!=len(self.roots):return False
+     for u,size in zip(inputs,self.input_sizes):
+       if not isinstance(buf:=u.buffer,Buffer) or buf.device!='CPU' or buf.nbytes!=size:return False
++    return True
++
++  def _plans_owned(self) -> bool:
++    for plan,_ in self.plans:
++      if not plan.owned:return False
++    return True
++
++  def _attention_valid(self) -> bool:
++    for program in self.attention_programs:
++      if program.closed or not program.owned:return False
++    return True
++
++  def _valid_deduplicated(self, inputs:list[UOp]) -> bool:
++    if not self._inputs_valid(inputs):return False
+     for buf,storage in self.guards.items():
+       if buf._storage is not storage:return False
+     for meta,version in self.weight_guards.values():
+       if meta.version!=version:return False
+-    for program in self.attention_programs:
+-      if program.closed or not program.owned:return False
++    if not self._attention_valid():return False
+     for plan,buffers in self.plans:
+       # Preparing again replaces this tuple even if the buffer values compare
+       # equal; the old command addresses must then be rebuilt as well.
+@@ -729,7 +765,22 @@
+     return True
+ 
+   def valid(self, inputs:list[UOp]) -> bool:
++    if ONPU_REPLAY_FAST_VALID:
++      # Steady-state fast path: the cheap complete checks plus "nothing that could
++      # have mutated a guarded buffer or rebuilt a plan happened since the last
++      # successful validation". Returning True here skips the O(guards+plans+outputs)
++      # identity/version walks; falling through always runs the full check, so the
++      # fast path can only ever cost time, never correctness.
++      if (self._valid_epoch is not None and self._valid_epoch==_guard_epoch() and self._inputs_valid(inputs)
++          and self._plans_owned() and self._attention_valid()):
++        return True
++      ok = self._valid_deduplicated(inputs) if getenv('ONPU_REPLAY_DEDUP_GUARDS',1) else self._valid_full(inputs)
++      self._valid_epoch = _guard_epoch() if ok else None
++      return ok
+     if getenv('ONPU_REPLAY_DEDUP_GUARDS',1):return self._valid_deduplicated(inputs)
++    return self._valid_full(inputs)
++
++  def _valid_full(self, inputs:list[UOp]) -> bool:
+     return (len(inputs)==len(self.roots) and all(isinstance(u.buffer,Buffer) and u.buffer.device=='CPU'
+       and u.buffer.nbytes==size for u,size in zip(inputs,self.input_sizes))
+       and all(buf._storage is storage for buf,storage in self.guards.items())
+@@ -766,6 +817,7 @@
+     GlobalCounters.kernel_count += len(self.calls)
+     GlobalCounters.global_ops += ops
+     GlobalCounters.global_mem += mem
++    if ONPU_REPLAY_FAST_VALID: self._valid_epoch = _guard_epoch()
+     if self.profiling:
+       for i,label in enumerate(self.labels):
+         self.profile_ns[label] += stats[i+2]

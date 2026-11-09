@@ -1,0 +1,15 @@
+--- a/test/stream/test_fast_valid.py	2026-11-10 01:53:17.007888208 +0800
++++ b/test/stream/test_fast_valid.py	2026-11-10 01:53:17.041221105 +0800
+@@ -53,6 +53,12 @@
+   inst.input_sizes = list(sizes)
+   inst.variables = []
+   guarded = [Buffer("CPU", 64), Buffer("CPU", 64)]
++  # The guard records the storage identity, so the fixture must allocate: an
++  # unallocated Buffer has _storage None and Buffer.deallocate() asserts that the
++  # buffer is allocated. (A test that only allocates inside its own body leaves
++  # every other guard test validating against a None storage, which silently
++  # weakens them.)
++  for buf in guarded: buf.allocate()
+   inst.guards = {buf: buf._storage for buf in guarded}
+   weight_meta = SimpleNamespace(version=1)
+   inst.weight_guards = {id(weight_meta): (weight_meta, 1)}  # real init keys are id(meta)

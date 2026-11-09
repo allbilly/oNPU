@@ -68,7 +68,14 @@ BASE_ENV = {
 # resulting mismatched anchor manufactured a phantom "+0.52% rms_all win" that
 # had to be retracted. Any new arm is measured against `base`, so `base` drifting
 # from the shipped config corrupts every delta at once.
+# Session-2 wins (2026-11-10), all bit-exact and soak-verified: the submit merge
+# (171 -> 113 submits/token), the fused FFN/down host chain, the prepared INT8
+# QKV/RoPE kernel, and the epoch-gated replay guard. `base` must include these.
 SHIPPED_EXTRA = {
+    "ONPU_MERGE_SUBMITS": "2",
+    "ONPU_WIDE_RAW_SWIGLU_DECODE": "1",
+    "ONPU_DECODE_FUSED_QKV_ROPE": "1",
+    "ONPU_REPLAY_FAST_VALID": "1",
     "ONPU_GROUPED_DECODE_DOWN": "1",
     "ONPU_CPU_RMS_ALL_ROWS": "1",
     "ONPU_INT8_REUSE_ACTIVATION": "1",
@@ -144,18 +151,23 @@ def cool_to(target: int, limit_s: float = 900) -> bool:
     return True
 
 
-def run_arm(name: str, runs: int, out_dir: Path) -> dict | None:
+def run_arm(name: str, runs: int, out_dir: Path, tree: Path | None = None,
+            tokens: int = 64, spec_override: dict | None = None,
+            profile_enabled: bool = True) -> dict | None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    spec = ARMS[name]
+    spec = spec_override if spec_override is not None else ARMS[name]
+    tree = tree or TREE
     env = {**os.environ, **BASE_ENV, **{k: v for k, v in spec.items() if k != "cli"}}
+    env["PYTHONPATH"] = str(tree)
     profile = out_dir / f"{name}.profile.jsonl"
-    env["ONPU_REPLAY_PROFILE"] = "1"
-    env["ONPU_REPLAY_PROFILE_OUT"] = str(profile)
+    if profile_enabled:
+      env["ONPU_REPLAY_PROFILE"] = "1"
+      env["ONPU_REPLAY_PROFILE_OUT"] = str(profile)
     env["ONPU_EVIDENCE_RUN"] = "arms"
     cmd = [
         "taskset", "-c", "4-7", PYTHON, "-m", "extra.rockchip.benchmark_inference",
         "--checkpoint", CKPT, "--input", TOKENS, "--device", "CPU",
-        "--prefill", "on", "--decode", "on", "--context", "512", "--tokens", "64",
+        "--prefill", "on", "--decode", "on", "--context", "512", "--tokens", str(tokens),
         "--warmups", "2", "--runs", str(runs), "--precision", "int8",
         "--tile-columns", "24576", "--chunk-size", "128", "--fuse-projections",
         "--cpu-attention", "--native-replay", "--fused-qkv", "--cpu-norm",
@@ -167,7 +179,7 @@ def run_arm(name: str, runs: int, out_dir: Path) -> dict | None:
         *spec.get("cli", []),
     ]
     with (out_dir / f"{name}.log").open("w") as log:
-        rc = subprocess.run(cmd, cwd=TREE, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
+        rc = subprocess.run(cmd, cwd=tree, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
     if rc != 0:
         print(f"    {name}: rc={rc} (see {out_dir}/{name}.log)")
         return None
@@ -179,15 +191,46 @@ def run_arm(name: str, runs: int, out_dir: Path) -> dict | None:
         print(f"    {name}: no decode runs recorded")
         return None
     labels: dict[str, float] = {}
+    profile_tokens = 0
     try:
-        last = json.loads(profile.read_text().splitlines()[-1])
-        tokens = 186  # 128-token prompt + 64 generated - 6, as used by the replay
-        labels = {k: v / 1e6 / tokens for k, v in last["ns"].items()
-                  if k.startswith(("CPU", "COPY"))}
+        lines = [json.loads(line) for line in profile.read_text().splitlines()]
+        # The replay profile is CUMULATIVE PER PROCESS, and several replay instances
+        # (decode, prefill) append to the same file. Their lines interleave, so the
+        # decode instance's token count is NOT the benchmark's --tokens: it is the
+        # number of decode replays the process actually executed (warmups + runs,
+        # minus cold-start replays that did not go through the native replay).
+        #
+        # Some lines are foreign (the prefill replay writes its own cumulative
+        # counters into the same file). They are detected by the counters going
+        # backwards, and dropped; the last surviving line is the decode instance's
+        # cumulative sample and spans len(selected)-1 replays (its first sample
+        # already carries 1 token).
+        #
+        # THE OLD CODE HARDCODED 186 ("128-token prompt + 64 generated - 6"). The
+        # 20261109-202020 arms cohort actually accumulated 249 decode replays
+        # (2 warmups + 2 runs = 256, minus 7 cold-start replays), so every per-token
+        # label in that cohort was inflated by 249/186 = 1.3387x. Do not fix that
+        # artifact in place -- recover the true counts from this derivation.
+        # The decode instance is the only instance whose cumulative counters grow
+        # monotonically across the whole file; a foreign line (the prefill replay)
+        # resets them to its own small values. Skip any line whose counters fall
+        # below the last accepted line's counters, then count the accepted lines.
+        selected = [lines[0]]
+        for candidate in lines[1:]:
+            if any(candidate["counts"].get(key, 0) < value for key, value in selected[-1]["counts"].items()):
+                continue  # foreign replay instance interleaved here
+            selected.append(candidate)
+        # Each surviving line is one decode replay and "ns" is a cumulative counter,
+        # so the per-token cost is the DELTA across the kept span divided by the
+        # number of replay intervals (the first sample already carries token 1).
+        profile_tokens = max(1, len(selected) - 1)
+        first, last = selected[0], selected[-1]
+        labels = {k: (v - first["ns"].get(k, 0)) / 1e6 / profile_tokens
+                  for k, v in last["ns"].items() if k.startswith(("CPU", "COPY"))}
     except (OSError, IndexError, KeyError, json.JSONDecodeError):
         pass
     return {"decode_tps": statistics.median(tps), "trials": tps,
-            "temp_start_c": soc(), "labels": labels}
+            "temp_start_c": soc(), "labels": labels, "profile_tokens": profile_tokens}
 
 
 def main() -> int:
@@ -198,6 +241,12 @@ def main() -> int:
     ap.add_argument("--target-c", type=int, default=55)
     ap.add_argument("--max-temp-gap", type=int, default=2)
     ap.add_argument("--out", default="/home/orangepi/oNPU/analysis/arms")
+    ap.add_argument("--tree", default=str(TREE), help="benchmark tree to run from (default: official)")
+    ap.add_argument("--tokens", type=int, default=64, help="generated tokens per run")
+    ap.add_argument("--arm-env", action="append", default=[], metavar="NAME:K=V[,K=V]",
+                    help="define an ad-hoc arm on top of SHIPPED_EXTRA (repeatable)")
+    ap.add_argument("--no-profile", action="store_true",
+                    help="disable ONPU_REPLAY_PROFILE (cleaner wall-clock A/B)")
     ap.add_argument("--list", action="store_true")
     args = ap.parse_args()
 
@@ -206,14 +255,38 @@ def main() -> int:
             print(f"  {name:16s} {delta if delta else '(control)'}")
         return 0
 
-    names = args.arm or ["base"]
-    unknown = [n for n in names if n not in ARMS]
+    tree = Path(args.tree)
+    if not (tree / "tinygrad" / "__init__.py").exists():
+        print(f"not a tinygrad tree: {tree}")
+        return 2
+    overrides: dict[str, dict] = {}
+    for item in args.arm_env:
+        name, _, body = item.partition(":")
+        if not name or not body:
+            print(f"bad --arm-env {item!r}; expected NAME:K=V[,K=V]")
+            return 2
+        extra = {}
+        for pair in body.split(","):
+            k, _, v = pair.partition("=")
+            if not k:
+                continue
+            if k.startswith("--"):
+                extra.setdefault("cli", []).extend([k, v])
+            else:
+                extra[k.strip()] = v.strip()
+        overrides[name] = {**SHIPPED_EXTRA, **extra}
+    names = list(args.arm) or ["base"]
+    # --arm-env both DEFINES an ad-hoc arm and (unless already listed) adds it to the run.
+    # A missing add here silently measured the base arm twice on 2026-11-10.
+    names += [n for n in overrides if n not in names]
+    unknown = [n for n in names if n not in ARMS and n not in overrides]
     if unknown:
-        print(f"unknown arm(s): {unknown}; use --list")
+        print(f"unknown arm(s): {unknown}; use --list or --arm-env")
         return 2
 
     out_root = Path(args.out) / time.strftime("%Y%m%d-%H%M%S")
-    print(f"=== {args.rounds} interleaved rounds of {names}, {args.runs} trials each, target {args.target_c}C ===")
+    print(f"=== {args.rounds} interleaved rounds of {names}, {args.runs} trials each, "
+          f"target {args.target_c}C, tree={tree}, tokens={args.tokens} ===")
     results: dict[str, list[dict]] = {n: [] for n in names}
     for rnd in range(1, args.rounds + 1):
         for name in names:
@@ -222,7 +295,8 @@ def main() -> int:
                 continue
             start = soc()
             print(f"  round {rnd} {name:16s} start {start}C", end="", flush=True)
-            r = run_arm(name, args.runs, out_root / f"r{rnd}-{name}")
+            r = run_arm(name, args.runs, out_root / f"r{rnd}-{name}", tree, args.tokens,
+                        overrides.get(name), not args.no_profile)
             if r is None:
                 print("  -> failed")
                 continue
@@ -243,7 +317,10 @@ def main() -> int:
         delta = f"{100*(med/base-1):+.2f}%" if base else "n/a"
         print(f"{name:16s} {len(vals):6d} {med:9.4f} {1000/med:8.2f} {delta:>9s}")
     (out_root / "summary.json").write_text(json.dumps(
-        {"arms": {n: results[n] for n in names}, "median_tps": summary}, indent=1))
+        {"arms": {n: results[n] for n in names}, "median_tps": summary,
+         "tree": str(tree), "tokens": args.tokens, "rounds": args.rounds, "runs": args.runs,
+         "arm_env": {k: v for k, v in overrides.items()},
+         "profiling": not args.no_profile}, indent=1))
     print(f"\nwritten to {out_root}/summary.json")
     return 0
 

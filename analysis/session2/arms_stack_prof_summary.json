@@ -1,0 +1,59 @@
+{
+ "arms": {
+  "stack": [
+   {
+    "decode_tps": 4.932886430085192,
+    "trials": [
+     4.96952648378421,
+     4.896246376386173
+    ],
+    "temp_start_c": 79,
+    "labels": {
+     "CPU:E": 0.009583758064516128,
+     "CPU:E_1024_4": 0.4065991370967742,
+     "CPU:E_36_2_32_2": 1.0424173548387097,
+     "CPU:cpu_packed_q8_embedding": 0.004950036290322581,
+     "CPU:rockchip_cpu_rmsnorm": 0.3887477782258064,
+     "CPU:rockchip_quantize": 0.5006959153225806,
+     "COPY:CPU->ROCKCHIP": 0.02718575,
+     "COPY:ROCKCHIP->CPU": 0.3694440040322581,
+     "CPU:rockchip_prepare_qkv": 0.13702762096774193,
+     "CPU:rockchip_cpu_attention": 1.3606976008064517,
+     "COPY:CPU->ROCKCHIP:1": 0.06009972580645161,
+     "COPY:ROCKCHIP:1->CPU": 0.3052158427419355,
+     "CPU:rockchip_dequantize": 0.15541169758064516,
+     "CPU:rockchip_int8_swiglu_pack": 0.7257160080645161,
+     "CPU:E_3088_4": 0.03363630241935484,
+     "CPU:E_3": 0.0031895645161290325,
+     "CPU:E_400_4": 0.004914721774193548,
+     "CPU:E_4096_3": 0.06738344354838709,
+     "CPU:rockchip_grouped_dequantize": 0.1365323508064516,
+     "COPY:CPU->ROCKCHIP:2": 0.017488157258064515,
+     "COPY:ROCKCHIP:2->CPU": 0.10254615725806451,
+     "CPU:E_16256_4": 0.03362475,
+     "CPU:gpt2_argmax": 0.023007262096774193
+    },
+    "profile_tokens": 248
+   }
+  ]
+ },
+ "median_tps": {
+  "stack": 4.932886430085192
+ },
+ "tree": "/home/orangepi/tg-exp-stream",
+ "tokens": 64,
+ "rounds": 1,
+ "runs": 2,
+ "arm_env": {
+  "stack": {
+   "ONPU_GROUPED_DECODE_DOWN": "1",
+   "ONPU_CPU_RMS_ALL_ROWS": "1",
+   "ONPU_INT8_REUSE_ACTIVATION": "1",
+   "ONPU_INT8_DECODE_NARROW_CBUF": "1",
+   "ONPU_MERGE_SUBMITS": "2",
+   "ONPU_WIDE_RAW_SWIGLU_DECODE": "1",
+   "ONPU_DECODE_FUSED_QKV_ROPE": "1"
+  }
+ },
+ "profiling": true
+}

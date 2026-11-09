@@ -5,9 +5,15 @@ operational facts that are not in the code and not in `progress.md`.
 
 ## 0. Status in one paragraph
 
-**The objective is NOT met and has never been met.** Best measured arm: oNPU
-**4.9611 tok/s** vs RKLLM **5.0500**, ratio **0.9824 (−1.76%)**, wall gap
-**3.55 ms/token** (soak-v13, 55 °C cold start, n=3 pairs, 64 tokens, bit-exact).
+**2026-11-10 UPDATE — PARITY REACHED, not yet a confirmed win.** Two independent
+n=3 soaks of the session-2 stack: **soak-v15 ratio 1.0003 (+0.03%)** and
+**soak-v16 0.9981 (−0.19%, sd 0.0022)**; oNPU 5.0500 tok/s / 198.02 ms vs RKLLM
+5.0650 / 197.43 ms. The old reference below (soak-v13, −1.76%, gap 3.55 ms) is kept
+for history. The four new levers (submit merge, fused FFN/down host chain, prepared
+QKV/RoPE kernel, fast replay guard — `progress.md` §0.3–0.4e) are all bit-exact,
+carried by default-off env flags that the runner scripts now enable, and the
+benchmark tree has them installed with a refreshed PROVENANCE. Remaining gap
+0.4–0.6 ms; the next-round levers are listed in `progress.md` §0.4e.
 `progress.md` is the scoreboard (all 10 soaks, the 9 wins, every closed route).
 `CHATGLM_DECODE_ANALYSIS.md` is the full reasoning. This file is how to operate
 the box and where the remaining time is.
@@ -312,30 +318,48 @@ the 8192-part rate (31.67 GB/s), but 31.67 is just the asymptote with a *smaller
 fixed-cost share. A 6.29 MB submit cannot get there. Retiling is also impossible
 per §7. **Do not spend time retiling.**
 
-### 8.2 The one remaining lever: remove the submit surplus
+### 8.2 The biggest lever: merge adjacent submits into ONE ioctl (PROVEN)
 
-The runner reports **165.7 submits/token** with `grouped_down`. RKLLM's 405.31
-tasks is **~126.7 submits** at the same tasks/submit ratio, so the surplus is
-**~39 submits**, of which **28 are the `2816` gate+up tail** (one per layer).
+**Status 2026-11-10: mechanism proven on hardware, integration in progress.**
+`scripts/probe_merged_submit.py` takes two independent *prepared* INT8 matmuls,
+submits them as 2 ioctls vs 1 ioctl (6 tasks either way), interleaved paired
+rounds, and compares outputs byte-for-byte:
 
-At 34.8 µs per submit that surplus is **~1.36 ms — 38% of the 3.55 ms gap** and the
-largest single identified lever. This **supersedes the earlier 0.36 ms estimate**,
-which implicitly assumed 12.8 µs/submit; re-derive with the fitted value before
-committing to a build.
+| pair (MB) | 2 submits | 1 submit | saving | outputs |
+|---|---:|---:|---:|---|
+| 22.5 | 0.8798 ms | 0.8579 ms | **−22.9 µs** | identical |
+| 67.1 | 2.1476 | 2.1214 | **−25.2 µs** | identical |
+| 201.3 | 6.3297 | 6.2936 | **−36.2 µs** | identical |
 
-Every cheap merge is already closed (measured or bounded):
+So the 34.8 µs is paid **per ioctl**, not per task. Mechanism that works (do not
+invent another): patch the earlier plan's per-core terminating tail into a PC jump
+to the later plan's body for the same core; submit ONE ioctl with the descriptors
+ordered core-major `[A0,B0,A1,B1,A2,B2]` and
+`subcore_task=((0,0),(0,0),(0,2),(2,2),(4,2))`. Kernel bodies and arithmetic are
+unchanged, so output is bit-identical (verified).
+
+The decode graph's NPU ops are exactly **113 adjacent submit groups vs 171
+submits**: 28× `[24576_4096, 2816_4096]`, 28× `[grouped down, 4096_1536]`, 1×
+`[15872, 24576, 24576]` head triple (verified from the profile label stream; they
+are adjacent with no CPU call between). Merging them is expected to save
+**≈1.9–2.0 ms/token** and needs NO new grouping kernel and NO padding — it is a
+dispatch change in `rockchip_replay.py` behind `ONPU_MERGE_SUBMITS` (default off).
+
+This supersedes the "heterogeneous-group kernel" plan below (which was costed at
+0.97 ms and would have required a new kernel); the pair merge is strictly better
+and already measured. The old closed routes still hold:
 
 | route | outcome |
 |---|---|
-| group `2816` with `24576` | needs padding 2816→24576 ⇒ **+80.5 ms** dead traffic |
+| group `2816` with `24576` via a **grouped kernel** | needs padding/heterogeneous geometry ⇒ +80.5 ms or a new kernel |
 | `tile_columns=27392` (one tile) | slower (4.7388 vs 4.8554) |
 | `tile_columns=13696` (2 tiles) | exceeds the grouped kernel's `n≤4096` cap |
 | `tile_columns=4096` (7 tiles) | slower (4.8300 vs 4.9111) |
 | group 4 `down` parts incl. the 1536 tail | pad 1536→4096 ⇒ +9.5 ms dead traffic |
 
-So removing the 28 tail submits requires a grouping kernel that accepts
-**heterogeneous group shapes** — it does not exist in the tree and is a
-substantial change, not a flag. That is the only path with a >1 ms payoff.
+After the merge the submit count is 4/layer (qkv, attn_out, FFN, down) + 1
+lm_head. That is the floor for this graph: the CPU dequantize/attention/SwiGLU
+steps sit between those submits and cannot be moved.
 
 ### 8.3 What NOT to try again
 
@@ -348,13 +372,26 @@ substantial change, not a flag. That is the only path with a >1 ms payoff.
   register-identical to RKLLM's capture (104/104) and measured −0.11% / −0.14%,
   reproduced twice. CBUF is already `0xb1` for every width ≥1024.
 
-### 8.4 Do not lead with host trimming
+### 8.4 Host trimming is the second lever, and it is a LAUNCH problem
 
-Host is ~6.8 ms of the 201.57 ms wall, and removing all of it would cover the
-3.55 ms gap — but every available reduction is 0.18–0.75 ms, at or below the n=3
-floor, so none can be *demonstrated* to help. `rms_all` and `reuse_activation`
-are kept because they are bit-exact and cut thermal load, **not** because they
-were shown to win. Only `grouped_down` (+0.41%) and `narrow_cbuf` (+1.02%) are
+Host+copy is **6.91 ms/token** after correcting the 1.3387× profile
+normalisation (see progress.md §0.1). The launch census is the point: **1351 host
+ops/token at ~5.1 µs each**, so the lever is fewer/fused launches and worker-pool
+parallelism, not arithmetic. The fusible chains, with corrected costs:
+
+* FFN segment: dequantize×2 + E_3424_4×2 + `gated_activation_vector` +
+  E_4096_3×2 + E_352_4×2 + quantize×2 ≈ 11 launches/layer. The gated activation
+  is 1.106 ms of single-threaded compute (~26 cycles/float4) and should run on the
+  parked 4-worker decode pool, as attention already does.
+* Down segment: E_4096_3 + dequantize + `grouped_dequantize` + E_1024_4 +
+  rmsnorm + E×2 + quantize ≈ 8 launches/layer.
+* Rotary/layout cluster: E_32_32_2_2 (0.500 ms = q-rotary+cat) +
+  E_2_32_2_2_2 (k-rotary) + part of E_1024_4 (0.371) + layout copies (0.838).
+
+Individually these were below the soak floor; stacked with the submit merge they
+are the ~1.5–2 ms that must accompany it. `rms_all` and `reuse_activation` remain
+kept because they are bit-exact and cut thermal load, **not** because they were
+shown to win. Only `grouped_down` (+0.41%) and `narrow_cbuf` (+1.02%) are
 soak-confirmed.
 
 ---

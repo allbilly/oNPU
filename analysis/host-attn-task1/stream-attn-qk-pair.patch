@@ -1,0 +1,51 @@
+--- a/tinygrad/llm/kernels/rockchip_cpu.py
++++ b/tinygrad/llm/kernels/rockchip_cpu.py
+@@ -22,6 +22,11 @@
+ ONPU_EXP2_SCALE_BITS = ContextVar('ONPU_EXP2_SCALE_BITS',1)
+ ONPU_CPU_GQA_PREFILL = ContextVar('ONPU_CPU_GQA_PREFILL',0)
+ ONPU_NORM_QUANT = ContextVar('ONPU_NORM_QUANT',0)
++# Decode attention QK phase: process two prefix positions per inner iteration so each
++# query vector is loaded once for two keys instead of once per position. Per-head dot
++# order and the `((a0+a1)+a2)+a3` lane reduction are unchanged, so it stays bit-exact;
++# it exists to relieve the load-throughput limit (8 query loads + 1 key per c step).
++ONPU_CPU_ATTN_QK_PAIR = ContextVar('ONPU_CPU_ATTN_QK_PAIR',0)
+ 
+ 
+ def head_gate(attention:Tensor, gate:Tensor) -> Tensor:
+@@ -136,12 +141,35 @@
+       for(int t=first;t<total;t++) {{p[i][t]=expf(p[i][t]-maximum[i]);sum+=p[i][t];}}
+       for(int t=first;t<total;t++)p[i][t]/=sum;
+     }}''')
++  # Two-prefix-positions-per-iteration QK phase (opt-in). Each (head, lane) chain keeps
++  # its exact c ascending order and the same lane reduction, so results are bit-identical;
++  # it halves the query loads (q_i[c] reused for two keys) at the cost of per extra
++  # accumulators. Register guard: at most 2*per float4 accumulators.
++  qk_pair = ''
++  if bool(ONPU_CPU_ATTN_QK_PAIR) and 2*per <= 16:
++    acc2 = ','.join(f'a{i}={{0}},b{i}={{0}}' for i in range(per))
++    dot2 = '\n'.join(f'a{i}=a{i}+q{i}[c]*k0;b{i}=b{i}+q{i}[c]*k1;' for i in range(per))
++    cap = f'p[{{i}}][t]=rockchip_attention_softcap(p[{{i}}][t]);'
++    scores2 = '\n'.join(
++      f'''p[{i}][t]=(((a{i}[0]+a{i}[1])+a{i}[2])+a{i}[3])*{scale};
++    {f'p[{i}][t]=rockchip_attention_softcap(p[{i}][t]);' if softcap else ''}
++    if(p[{i}][t]>maximum[{i}])maximum[{i}]=p[{i}][t];
++    p[{i}][t+1]=(((b{i}[0]+b{i}[1])+b{i}[2])+b{i}[3])*{scale};
++    {f'p[{i}][t+1]=rockchip_attention_softcap(p[{i}][t+1]);' if softcap else ''}
++    if(p[{i}][t+1]>maximum[{i}])maximum[{i}]=p[{i}][t+1];''' for i in range(per))
++    qk_pair = f'''for(;t+1<total;t+=2) {{
++      const half4 *s0=(const half4*)(keys+t*{dim}),*s1=(const half4*)(keys+(t+1)*{dim});float4 {acc2};
++      for(int c=0;c<{dim//4};c++) {{float4 k0=__builtin_convertvector(s0[c],float4),k1=__builtin_convertvector(s1[c],float4);{dot2}}}
++      {scores2}
++    }}'''
+   return f'''for(int base={hlo};base<{hhi};base+={per}) {{
+     const int kv=base/{group};
+     const __fp16 *keys=cache+kv*{context*dim},*values=keys+{kv_heads*context*dim};
+     const int first={f'total>{window}?total-{window}:0' if window else '0'};
+     float p[{per}][{context}],maximum[{per}]={{{maxima}}};{queries}
+-    for(int t=first;t<total;t++) {{const half4 *source=(const half4*)(keys+t*{dim});float4 {acc};
++    int t=first;
++    {qk_pair}
++    for(;t<total;t++) {{const half4 *source=(const half4*)(keys+t*{dim});float4 {acc};
+       for(int c=0;c<{dim//4};c++) {{float4 key=__builtin_convertvector(source[c],float4);{dot}}}
+       {scores}
+     }}

@@ -1,0 +1,11 @@
+--- a/tinygrad/llm/kernels/rockchip.py
++++ b/tinygrad/llm/kernels/rockchip.py
+@@ -891,7 +891,7 @@
+             and config.max_context<=4096 and isinstance(qkv_group,RockchipProjections)
+             and (full_rotary_prefill or decode_rotary)
+             and 8<=config.head_dim<=256 and config.head_dim%8==0 and 1<=config.n_kv_heads<=config.n_heads<=128
+-            and (full_rotary_prefill or isinstance(query_weight,Tensor) and isinstance(key_weight,Tensor)
++            and (full_rotary_prefill or decode_rotary or isinstance(query_weight,Tensor) and isinstance(key_weight,Tensor)
+                  and all(w.device=='CPU' and w.dtype in (dtypes.half,dtypes.float) for w in (query_weight,key_weight)))):
+           prepared_type:type[RockchipPreparedQKV] = RockchipPreparedQKV
+           if (precision=='int8' and (len(qkv_group.joint.packed)==1 or len(getattr(qkv_group.joint,'k_parts',()))==1)

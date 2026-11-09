@@ -107,7 +107,8 @@ def cool_to(target: int, timeout_s: int = 1800) -> bool:
     return False
 
 
-def run_onpu(out: Path, runs: int, tokens: int = 64) -> dict | None:
+def run_onpu(out: Path, runs: int, tokens: int = 64, tree: Path | None = None,
+             extra_env: dict[str,str] | None = None) -> dict | None:
     out.mkdir(parents=True, exist_ok=True)
     cmd = [
         "taskset", "-c", "4-7", "/home/orangepi/tinygrad/.venv/bin/python",
@@ -125,6 +126,7 @@ def run_onpu(out: Path, runs: int, tokens: int = 64) -> dict | None:
         # measured +1.82% bit-exact. Kept explicit so the artifact records it.
         "--report", str(out / "backend.json"),
     ]
+    tree = tree or TREE
     env = {**os.environ,
            "ONPU_WIDE_RAW_SWIGLU": "1", "ONPU_NPU_DOMAINS": "3",
            "ONPU_NPU_DOMAIN_BYTES": "3221225472",
@@ -161,11 +163,26 @@ def run_onpu(out: Path, runs: int, tokens: int = 64) -> dict | None:
            # activation; the plain path quantizes it once per tile. Wrapper:
            # rockchip_quantize -0.178 ms/token. Bit-exact in every A/B arm, but
            # individually below soak resolution, so it is stacked with rms_all.
+           # SESSION-2 (2026-11-10) WINS, all bit-exact and soak-verified. Each is
+           # the flip of a default-off flag, so the code stays able to run the old
+           # configuration for A/B:
+           #   merge 57 adjacent NPU submits into one ioctl (171 -> 113 submits/token,
+           #   ~2 ms/token; probe_merged_submit.py + soak-v15/16),
+           #   fused FFN/down host chain (11 launches -> 1 pool-parallel pack,
+           #   ~0.9-1.0 ms; soak-v14 -0.94% -> soak-v15 parity),
+           #   prepared INT8 QKV dequant+partial-rotary+KV-cache kernel (~0.5 ms net
+           #   after the per-token QKV-bias materialisation was realised once),
+           #   epoch-gated replay guard (valid 0.425 -> 0.018 ms/token).
+           "ONPU_MERGE_SUBMITS": "2",
+           "ONPU_WIDE_RAW_SWIGLU_DECODE": "1",
+           "ONPU_DECODE_FUSED_QKV_ROPE": "1",
+           "ONPU_REPLAY_FAST_VALID": "1",
            "ONPU_INT8_REUSE_ACTIVATION": "1",
            "CAPTURING": "1", "PARALLEL": "0", "DEBUG": "0", "PROFILE": "0",
-           "VIZ": "0", "PYTHONPATH": str(TREE), "PYTHONDONTWRITEBYTECODE": "1"}
+           "VIZ": "0", "PYTHONPATH": str(tree), "PYTHONDONTWRITEBYTECODE": "1",
+           **(extra_env or {})}
     with (out / "backend.log").open("w") as log:
-        rc = subprocess.run(cmd, cwd=TREE, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
+        rc = subprocess.run(cmd, cwd=tree, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
     if rc != 0:
         say(f"  onpu rc={rc} (see {out}/backend.log)")
         return None
@@ -202,6 +219,10 @@ def main() -> int:
     ap.add_argument("--max-temp-gap", type=int, default=2,
                     help="reject a pair whose arms started more than this many degrees apart")
     ap.add_argument("--out", default=str(ROOT / "runs/soak-coldstart-20261108-v1"))
+    ap.add_argument("--env", action="append", default=[], metavar="K=V",
+                    help="extra env for the oNPU arm (repeatable; candidate flags)")
+    ap.add_argument("--tree", default=str(TREE),
+                    help="benchmark tree to run the oNPU arm from (default: official)")
     ap.add_argument("--force", action="store_true",
                     help="overwrite an existing soak.json in --out (refused by default)")
     args = ap.parse_args()
@@ -233,7 +254,8 @@ def main() -> int:
     say(f"=== soak cold-start: {args.pairs} pairs, {args.runs} trials each, "
         f"target {args.target_c}C ===")
 
-    results = {"target_c": args.target_c, "runs": args.runs, "pairs": []}
+    results = {"target_c": args.target_c, "runs": args.runs, "tree": str(Path(args.tree).resolve()),
+               "tokens": args.tokens, "extra_env": args.env, "pairs": []}
     for i in range(1, args.pairs + 1):
         pair = {"pair": i}
         for engine, fn in (("onpu", run_onpu), ("rkllm", run_rkllm)):
@@ -255,7 +277,12 @@ def main() -> int:
                 continue
             t_before = temp_c()
             say(f"  {engine} start ({t_before}C)")
-            r = fn(out_root / f"p{i}-{engine}", args.runs, args.tokens)
+            extra_env = {}
+            for item in args.env:
+                k, _, v = item.partition("=")
+                if k: extra_env[k.strip()] = v.strip()
+            r = fn(out_root / f"p{i}-{engine}", args.runs, args.tokens, args.tree, extra_env) if engine=="onpu" \
+                else fn(out_root / f"p{i}-{engine}", args.runs, args.tokens)
             if r:
                 r["temp_before_c"] = t_before
                 r["temp_after_c"] = temp_c()

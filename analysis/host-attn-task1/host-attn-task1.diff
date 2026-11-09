@@ -1,0 +1,846 @@
+--- a/tinygrad/llm/kernels/rockchip_qkv.py
++++ b/tinygrad/llm/kernels/rockchip_qkv.py
+@@ -32,7 +32,8 @@
+ def _prepare(out:UOp, cache:UOp, projected:UOp|tuple[UOp,...], qnorm:UOp, knorm:UOp, freqs:UOp, start:UOp|None, rows:UOp|None,
+              heads:int, kv_heads:int, dim:int, context:int, capacity:int, eps:float, static_start:int,
+              raw_scales:tuple[UOp,...]=(), weight_scales:UOp|None=None, tile_rows:tuple[int,...]=(),
+-             static_rows:int|None=None, normalize:bool=True, balance_heads:bool=False, bias:UOp|None=None, token_major:bool=False) -> UOp:
++             static_rows:int|None=None, normalize:bool=True, balance_heads:bool=False, bias:UOp|None=None, token_major:bool=False,
++             rope_dim:int=0) -> UOp:
+   qtype,ktype = ('__fp16' if p.dtype is dtypes.half else 'float' for p in (qnorm,knorm))
+   qload = '__builtin_convertvector(*(const half4*)(qn+c),float4)' if qtype=='__fp16' else '*(const float4*)(qn+c)'
+   kload = '__builtin_convertvector(*(const half4*)(kn+c),float4)' if ktype=='__fp16' else '*(const float4*)(kn+c)'
+@@ -100,6 +101,69 @@
+       for(int c=0;c<{dim};c+=4) {{float4 v=*(const float4*)(normal+c),weight=h<{heads}?{qload}:{kload};
+         *(float4*)(normal+c)=(v*(float4)inverse)*weight;}}''' if normalize else ''
+   query_offset=f'(r*{heads}+h)*{dim}' if token_major else f'(h*{capacity}+r)*{dim}'
++  # Rotary prefix. `rope_dim==0` keeps the original full-head rotary (x1/x2 are the
++  # two halves of the head); a smaller `rope_dim` reproduces the model's
++  # `apply_rope(q[..., :rope_dim]).cat(q[..., rope_dim:])` path used by partial
++  # rotary models such as ChatGLM2/3 (rope_dim=head_dim//2).
++  #
++  # ROUNDING: the generic decode graph lowers `(x1*cos)-(x2*sin)` and
++  # `(x2*cos)+(x1*sin)` through clang -O2 (the tree passes no -ffp-contract flag, so
++  # C's default `on` applies) and each expression becomes ONE fused multiply-add:
++  #   left  = fma(x1, cos, -(x2*sin))     right = fma(x2, cos,  x1*sin)
++  # i.e. the second product is rounded to FP32 first and the first product is fused.
++  # Earlier work established this by disassembly, and an unfused variant is 1 ulp
++  # off (`docs/benchmark-chatglm-partial-qkv-cpu-20261106.json`: "non-fused arithmetic
++  # matches NumPy but differs from actual tinygrad"). Depending on the contraction
++  # heuristic for a different loop body is fragile, so the same fused rounding is
++  # emitted explicitly (FMLA on AArch64, `__builtin_fmaf` elsewhere) while the two
++  # standalone products are kept under `contract(off)`: no multiply/add pair is left
++  # for the compiler to fuse differently. Verified bit-identical to the generic path.
++  rotary = dim if rope_dim==0 else rope_dim
++  half = rotary//2
++  rope_open = '{\n#pragma clang fp contract(off)\n'
++  rope_fma = '''float4 left=-(b*sine),right=a*sine;
++#if defined(__aarch64__)
++        __asm__("fmla %0.4s, %1.4s, %2.4s":"+w"(left):"w"(a),"w"(cosine));
++        __asm__("fmla %0.4s, %1.4s, %2.4s":"+w"(right):"w"(b),"w"(cosine));
++#else
++        for(int lane=0;lane<4;lane++) {
++          left[lane]=__builtin_fmaf(a[lane],cosine[lane],left[lane]);
++          right[lane]=__builtin_fmaf(b[lane],cosine[lane],right[lane]);
++        }
++#endif'''
++  v_source = f'__builtin_convertvector(read_projected(src,r,(h+{kv_heads})*{dim}+c),half4)'
++  if rotary==dim:
++    rope_block = f'''{rope_open}for(int c=0;c<{half};c+=4) {{
++        float4 a=*(float4*)(normal+c),b=*(float4*)(normal+c+{half});
++        float4 cosine=*(const float4*)(freq+(first+r)*{rotary}+c),sine=*(const float4*)(freq+(first+r)*{rotary}+c+{half});
++        {rope_fma}
++        if(h<{heads}) {{*(float4*)(out+{query_offset}+c)=left;*(float4*)(out+{query_offset}+c+{half})=right;}}
++        else {{int target=((h-{heads})*{context}+first+r)*{dim}+c;
++          *(half4*)(cache+target)=__builtin_convertvector(left,half4);
++          *(half4*)(cache+target+{half})=__builtin_convertvector(right,half4);
++          *(half4*)(cache+target+{kv_heads*context*dim})={v_source};
++          *(half4*)(cache+target+{kv_heads*context*dim+half})=__builtin_convertvector(read_projected(src,r,(h+{kv_heads})*{dim}+c+{half}),half4);
++        }}
++      }}
++      }}'''
++  else:
++    rope_block = f'''{rope_open}for(int c=0;c<{half};c+=4) {{
++        float4 a=*(float4*)(normal+c),b=*(float4*)(normal+c+{half});
++        float4 cosine=*(const float4*)(freq+(first+r)*{rotary}+c),sine=*(const float4*)(freq+(first+r)*{rotary}+c+{half});
++        {rope_fma}
++        if(h<{heads}) {{*(float4*)(out+{query_offset}+c)=left;*(float4*)(out+{query_offset}+c+{half})=right;}}
++        else {{int target=((h-{heads})*{context}+first+r)*{dim}+c;
++          *(half4*)(cache+target)=__builtin_convertvector(left,half4);
++          *(half4*)(cache+target+{half})=__builtin_convertvector(right,half4);}}
++      }}
++      for(int c={rotary};c<{dim};c+=4) {{
++        float4 value=*(float4*)(normal+c);
++        if(h<{heads}) *(float4*)(out+{query_offset}+c)=value;
++        else {{int target=((h-{heads})*{context}+first+r)*{dim}+c;*(half4*)(cache+target)=__builtin_convertvector(value,half4);}}
++      }}
++      if(h>={heads}) for(int c=0;c<{dim};c+=4) {{int target=((h-{heads})*{context}+first+r)*{dim}+c;
++        *(half4*)(cache+target+{kv_heads*context*dim})={v_source};}}
++      }}'''
+   source = f'''typedef float float4 __attribute__((aligned(16),ext_vector_type(4)));
+   typedef __fp16 half4 __attribute__((aligned(8),ext_vector_type(4)));
+   {definitions}
+@@ -125,19 +189,7 @@
+       for(int c=0;c<{dim};c+=4) {{float4 v=read_projected(src,r,h*{dim}+c);*(float4*)(normal+c)=v;{
+         'acc=acc+v*v;' if normalize else ''}}}
+       {normalization}
+-      for(int c=0;c<{dim//2};c+=4) {{
+-        float4 a=*(float4*)(normal+c),b=*(float4*)(normal+c+{dim//2});
+-        float4 cosine=*(const float4*)(freq+(first+r)*{dim}+c),sine=*(const float4*)(freq+(first+r)*{dim}+c+{dim//2});
+-        float4 left=a*cosine-b*sine,right=b*cosine+a*sine;
+-        if(h<{heads}) {{*(float4*)(out+{query_offset}+c)=left;*(float4*)(out+{query_offset}+c+{dim//2})=right;}}
+-        else {{int target=((h-{heads})*{context}+first+r)*{dim}+c;
+-          *(half4*)(cache+target)=__builtin_convertvector(left,half4);
+-          *(half4*)(cache+target+{dim//2})=__builtin_convertvector(right,half4);
+-          *(half4*)(cache+target+{kv_heads*context*dim})=__builtin_convertvector(read_projected(src,r,(h+{kv_heads})*{dim}+c),half4);
+-          *(half4*)(cache+target+{kv_heads*context*dim+dim//2})=__builtin_convertvector(
+-            read_projected(src,r,(h+{kv_heads})*{dim}+c+{dim//2}),half4);
+-        }}
+-      }}
++      {rope_block}
+     }}
+   }}
+   {worker}'''
+@@ -150,18 +202,37 @@
+                                      UOp(Ops.BINARY,arg=renderer.compiler.compile_cached(source))))
+ 
+ 
+-def _normalizers(qnorm:Tensor|None, knorm:Tensor|None, dim:int) -> tuple[Tensor,Tensor,bool]:
++def _normalizers(qnorm:Tensor|None, knorm:Tensor|None, dim:int) -> tuple[Tensor|None,Tensor|None,bool]:
+   if (qnorm is None)!=(knorm is None):raise ValueError('Q/K normalization weights must both be present or absent')
+   normalize = qnorm is not None
+-  # Retain the existing kernel ABI; these constant operands are never loaded
+-  # when normalization is disabled in the generated source.
+-  if qnorm is None:qnorm=knorm=Tensor.ones(dim,device='CPU',dtype=dtypes.float)
+-  assert knorm is not None
+   return qnorm,knorm,normalize
+ 
+ 
++def _normalizer_inputs(qnorm:Tensor|None, knorm:Tensor|None, freqs:Tensor) -> tuple[Tensor,Tensor]:
++  """Placeholder Q/K weight pointers for the unnormalized graph.
++
++  The generated kernel never loads these operands when normalization is off, so
++  any realized FP32 CPU tensor of the same element type works. Reusing `freqs`
++  keeps the kernel ABI without adding a graph node: an unresolved
++  `Tensor.ones(dim)` would be materialized once per replayed token.
++  """
++  if qnorm is None: return freqs,freqs
++  assert knorm is not None
++  return qnorm,knorm
++
++def _rope_width(dim:int, rope_dim:int, freqs:Tensor, context:int) -> int:
++  """Validate and resolve a rotary prefix width (0 means the full head)."""
++  if type(rope_dim) is not int or not 0<=rope_dim<=dim: raise ValueError('Rotary width must be inside the head')
++  rotary = dim if rope_dim==0 else rope_dim
++  # The kernel copies the first half and the rotated second half four lanes at a time.
++  if rotary%8 or dim%8: raise ValueError('Partial rotary must be a multiple of eight lanes')
++  if freqs.device!='CPU' or freqs.dtype is not dtypes.float or freqs.shape!=(context,rotary):
++    raise ValueError('Rotary tables must be FP32 CPU (context, rope_dim) rows')
++  return rope_dim
++
++
+ def prepare_qkv(projected:Tensor, cache:Tensor, qnorm:Tensor|None, knorm:Tensor|None, freqs:Tensor, start:int|UOp,
+-                heads:int, eps:float) -> tuple[Tensor,Tensor]:
++                heads:int, eps:float, rope_dim:int=0) -> tuple[Tensor,Tensor]:
+   """Prepare rotary Q/K and cache V; absent Q/K weights skip normalization."""
+   if (projected.device!='CPU' or projected.dtype is not dtypes.float or projected.ndim!=3 or projected.shape[0]!=1
+       or cache.device!='CPU' or cache.dtype is not dtypes.half or cache.ndim!=5 or cache.shape[:2]!=(2,1)):
+@@ -171,9 +242,10 @@
+   qnorm,knorm,normalize = _normalizers(qnorm,knorm,dim)
+   if (not 1<=kv_heads<=heads<=128 or heads%kv_heads or not 8<=dim<=256 or dim%8 or not 1<=context<=4096
+       or not 1<=capacity<=context or projected.shape[-1]!=(heads+2*kv_heads)*dim
+-      or any(w.device!='CPU' or w.shape!=(dim,) or w.dtype not in (dtypes.float,dtypes.half) for w in (qnorm,knorm))
+-      or freqs.device!='CPU' or freqs.dtype is not dtypes.float or freqs.shape!=(context,dim)):
++      or normalize and any(w.device!='CPU' or w.shape!=(dim,) or w.dtype not in (dtypes.float,dtypes.half) for w in (qnorm,knorm))):
+     raise ValueError('Unsupported QKV preparation geometry')
++  rope_dim = _rope_width(dim,rope_dim,freqs,context)
++  qnorm,knorm = _normalizer_inputs(qnorm,knorm,freqs)
+   position = (Tensor(start,device='CPU',dtype=dtypes.int).reshape(1),) if isinstance(start,UOp) else ()
+   count = projected.shape[1]
+   rows = (Tensor(count,device='CPU',dtype=dtypes.int).reshape(1),) if isinstance(count,UOp) else ()
+@@ -181,12 +253,13 @@
+     cache,projected.pad_to(projected.max_shape).contiguous(),qnorm.contiguous(),knorm.contiguous(),freqs.contiguous(),*position,*rows,
+     fxn=lambda o,k,p,qw,kw,f,*r:_prepare(o,k,p,qw,kw,f,r[0] if position else None,r[-1] if rows else None,
+                                        heads,kv_heads,dim,context,capacity,eps,start if isinstance(start,int) else 0,
+-                                       normalize=normalize,balance_heads=bool(ONPU_PREFILL_CPU_TUNING)))
++                                       normalize=normalize,balance_heads=bool(ONPU_PREFILL_CPU_TUNING),rope_dim=rope_dim))
+   return mark_zero_tail(result[0][:,:,:count],result[0],'qkv'),result[1]
+ 
+ 
+ def prepare_qkv_int8(raw:list[Tensor], sa:list[Tensor], sw:Tensor, sizes:list[int], cache:Tensor, qnorm:Tensor|None, knorm:Tensor|None,
+-                     freqs:Tensor, start:int|UOp, heads:int, eps:float, count:int|UOp, *, bias:Tensor|None=None) -> tuple[Tensor,Tensor]:
++                     freqs:Tensor, start:int|UOp, heads:int, eps:float, count:int|UOp, *, bias:Tensor|None=None,
++                     rope_dim:int=0) -> tuple[Tensor,Tensor]:
+   if cache.device!='CPU' or cache.dtype is not dtypes.half or cache.ndim!=5 or cache.shape[:2]!=(2,1):
+     raise ValueError('Unsupported INT8 QKV cache')
+   kv_heads,context,dim=cache.max_shape[2:]
+@@ -199,9 +272,10 @@
+       or not 1<=kv_heads<=heads<=128 or heads%kv_heads or sw.device!='CPU' or sw.dtype is not dtypes.float or sw.shape!=(columns,)
+       or any(r.device!='CPU' or r.dtype is not dtypes.int32 or r.numel()!=m*round_up(columns,32) for r,m in zip(raw,sizes))
+       or any(s.device!='CPU' or s.dtype is not dtypes.float or s.shape!=(m,) for s,m in zip(sa,sizes))
+-      or any(w.device!='CPU' or w.shape!=(dim,) or w.dtype not in (dtypes.float,dtypes.half) for w in (qnorm,knorm))
+-      or freqs.device!='CPU' or freqs.dtype is not dtypes.float or freqs.shape!=(context,dim)):
++      or normalize and any(w.device!='CPU' or w.shape!=(dim,) or w.dtype not in (dtypes.float,dtypes.half) for w in (qnorm,knorm))):
+     raise ValueError('Unsupported INT8 QKV geometry')
++  rope_dim = _rope_width(dim,rope_dim,freqs,context)
++  qnorm,knorm = _normalizer_inputs(qnorm,knorm,freqs)
+   if bias is not None and (bias.device!='CPU' or bias.dtype not in (dtypes.half,dtypes.float) or bias.shape!=(columns,)):
+     raise ValueError('INT8 QKV bias must be a matching CPU FP16/FP32 vector')
+   bias_values=(bias.contiguous(),) if bias is not None else ()
+@@ -215,7 +289,7 @@
+                     other[-1] if active else None,heads,kv_heads,dim,context,capacity,eps,start if isinstance(start,int) else 0,
+                     tuple(args[n:n*2]),args[n*2],tuple(sizes),count if isinstance(count,int) else None,
+                     normalize=normalize,balance_heads=bool(ONPU_PREFILL_CPU_TUNING),bias=args[n*2+4] if bias_values else None,
+-                    token_major=token_major)
++                    token_major=token_major,rope_dim=rope_dim)
+   result=Tensor.empty(*((1,capacity,heads,dim) if token_major else (1,heads,capacity,dim)),device='CPU',dtype=dtypes.float).custom_kernel(
+     cache,*raw,*sa,sw,qnorm.contiguous(),knorm.contiguous(),freqs.contiguous(),*bias_values,*position,*active,fxn=build)
+   full=result[0].transpose(1,2) if token_major else result[0]
+--- a/tinygrad/llm/kernels/rockchip.py
++++ b/tinygrad/llm/kernels/rockchip.py
+@@ -14,6 +14,11 @@
+ 
+ 
+ ONPU_CPU_RMS_ALL_ROWS = ContextVar('ONPU_CPU_RMS_ALL_ROWS',0)
++# One-token decode may reuse the prepared QKV graph (one host kernel for INT8
++# dequantize + rotary + KV-cache store) instead of the generic elementwise graph
++# that launches a separate dequantize, query-rotary and key/value-store kernel
++# per layer. Default off: it is an opt-in A/B switch, prefill is unaffected.
++ONPU_DECODE_FUSED_QKV_ROPE = ContextVar('ONPU_DECODE_FUSED_QKV_ROPE',0)
+ 
+ @functools.cache
+ def _matmul(out:UOp, lhs:UOp, rhs:UOp, m:int, n:int, k:int, cores:int, column_offset:int, row_offset:int=0,
+@@ -304,17 +309,76 @@
+ 
+ 
+ class RockchipPreparedQKV:
+-  def __init__(self, projections:RockchipProjections, heads:int, qnorm:Tensor|None, knorm:Tensor|None, eps:float):
++  def __init__(self, projections:RockchipProjections, heads:int, qnorm:Tensor|None, knorm:Tensor|None, eps:float,
++               rope_dim:int|None=None, decode:bool=False):
+     self.projections,self.heads,self.qnorm,self.knorm,self.eps = projections,heads,qnorm,knorm,eps
++    # `rope_dim=None` keeps the original full-head rotary. `decode=True` opts the
++    # one-token path into the prepared QKV graph (dequantize + rotary + cache store
++    # in a single host kernel); prefill stays on the generic elementwise graph.
++    self.rope_dim,self.decode = rope_dim,decode
++    # The prepared kernel takes a RESIDENT contiguous bias. Under
++    # --defer-weight-realization the fused INT8 QKV bias is a lazy gather over the
++    # fused GGUF tensors (`Tensor.cat(half_split(q_bias), half_split(k_bias), v.clone())`),
++    # so `prepare_qkv_int8`'s `bias.contiguous()` re-materialises it as a head-permuted
++    # scalar-lane kernel inside EVERY replayed decode token (measured:
++    # CPU:E_36_2_32_2, 28 calls x ~37 us = 1.04 ms/token, hoisted to the head of the
++    # graph because the bias is weight-only). Realize it once, here, instead.
++    joint = getattr(projections,'joint',None)
++    bias = getattr(joint,'bias',None)
++    if isinstance(bias,Tensor) and bias.device=='CPU':
++      joint.bias = bias.contiguous().realize()
+ 
+   def enabled(self, x:Tensor) -> bool:
+     phase = self.projections.layers[0].phase or ('decode' if resolve(math.prod(x.shape[:-1])==1,default=False) else 'prefill')
+-    return phase=='prefill' and x.device=='CPU' and x.dtype is dtypes.float and x.ndim==3 and x.shape[0]==1 and x.max_shape[1]>=16 \
++    if phase=='decode':
++      return self.decode and x.device=='CPU' and x.dtype is dtypes.float and x.ndim==3 and x.shape[0]==1 \
++        and x.max_shape[1]==1 and all(layer.decode=='on' for layer in self.projections.layers)
++    return not self.decode and x.device=='CPU' and x.dtype is dtypes.float and x.ndim==3 and x.shape[0]==1 and x.max_shape[1]>=16 \
+       and all(layer.prefill=='on' for layer in self.projections.layers)
+ 
+   def __call__(self, x:Tensor, start:int|UOp, cache:Tensor, freqs:Tensor) -> tuple[Tensor,Tensor]:
+     from tinygrad.llm.kernels.rockchip_qkv import prepare_qkv
+-    return prepare_qkv(self.projections.joint.npu(x),cache,self.qnorm,self.knorm,freqs,start,self.heads,self.eps)
++    return prepare_qkv(self.projections.joint.npu(x),cache,self.qnorm,self.knorm,freqs,start,self.heads,self.eps,
++                       rope_dim=self.rope_dim or 0)
++
++
++def install_prepared_qkv(block, config, *, fused_qkv:bool, fused_qkv_without_norm:bool, precision:str) -> bool:
++  """Install the prepared QKV hook on one decoder block. True when installed.
++
++  Prefill keeps the original full-head-rotary prepared graph. One-token decode can
++  additionally opt in (`ONPU_DECODE_FUSED_QKV_ROPE`) to a partial-rotary prepared graph
++  that fuses INT8 dequantize + rotary + KV-cache store into one host kernel.
++  """
++  attention_softcap = getattr(config,'attn_logit_softcap',0.0)
++  qkv_group = getattr(block,'attn_qkv',None)
++  query_weight,key_weight = getattr(getattr(block,'attn_q_norm',None),'weight',None),getattr(getattr(block,'attn_k_norm',None),'weight',None)
++  unnormalized = fused_qkv_without_norm and config.qk_norm==0 and query_weight is None and key_weight is None
++  full_rotary_prefill = config.head_dim==config.rope_dim and (unnormalized or config.qk_norm==config.head_dim)
++  decode_rotary = (bool(ONPU_DECODE_FUSED_QKV_ROPE) and config.qk_norm==0 and query_weight is None and key_weight is None
++                   and 0<config.rope_dim<=config.head_dim and config.rope_dim%8==0)
++  # The prefill graph may needs Q/K normalizer tensors. The decode-rotary graph is for
++  # models WITHOUT Q/K normalization, so it must not require them: requiring a Tensor
++  # whenever `full_rotary_prefill` is false contradicts `decode_rotary`'s own
++  # `query_weight is None` requirement and made the partial-rotary branch unreachable.
++  normalizers_ready = full_rotary_prefill or decode_rotary or (
++    isinstance(query_weight,Tensor) and isinstance(key_weight,Tensor)
++    and all(w.device=='CPU' and w.dtype in (dtypes.half,dtypes.float) for w in (query_weight,key_weight)))
++  if not (fused_qkv and not attention_softcap and getattr(block,'prepared_attention_compatible',True)
++          and not config.attn_output_gate and not config.attn_head_gate
++          and config.max_context<=4096 and isinstance(qkv_group,RockchipProjections)
++          and (full_rotary_prefill or decode_rotary)
++          and 8<=config.head_dim<=256 and config.head_dim%8==0 and 1<=config.n_kv_heads<=config.n_heads<=128
++          and normalizers_ready):
++    return False
++  prepared_type:type[RockchipPreparedQKV] = RockchipPreparedQKV
++  if (precision=='int8' and (len(qkv_group.joint.packed)==1 or len(getattr(qkv_group.joint,'k_parts',()))==1)
++      and (qkv_group.joint.bias is None or qkv_group.joint.bias.device=='CPU'
++           and qkv_group.joint.bias.dtype in (dtypes.half,dtypes.float))):
++    from tinygrad.llm.kernels.rockchip_int8 import RockchipInt8PreparedQKV
++    prepared_type = RockchipInt8PreparedQKV
++  setattr(block,'prepared_qkv',prepared_type(qkv_group,config.n_heads,query_weight,key_weight,config.norm_eps,
++                                             rope_dim=config.rope_dim,decode=decode_rotary and not full_rotary_prefill))
++  return True
+ 
+ 
+ class RockchipFeedForward:
+@@ -858,23 +922,8 @@
+           block.prefill_attention = packed_attention
+           block.decode_attention = functools.partial(packed_attention.decode,pool=pool,fast_softmax=cpu_fast_softmax)
+           packed_blocks += 1
+-        qkv_group = getattr(block,'attn_qkv',None)
+-        query_weight,key_weight = getattr(getattr(block,'attn_q_norm',None),'weight',None),getattr(getattr(block,'attn_k_norm',None),'weight',None)
+-        unnormalized = fused_qkv_without_norm and config.qk_norm==0 and query_weight is None and key_weight is None
+-        if (fused_qkv and not attention_softcap and getattr(block,'prepared_attention_compatible',True)
+-            and not config.attn_output_gate and not config.attn_head_gate
+-            and config.max_context<=4096 and isinstance(qkv_group,RockchipProjections)
+-            and config.head_dim==config.rope_dim and (unnormalized or config.qk_norm==config.head_dim)
+-            and 8<=config.head_dim<=256 and config.head_dim%8==0 and 1<=config.n_kv_heads<=config.n_heads<=128
+-            and (unnormalized or isinstance(query_weight,Tensor) and isinstance(key_weight,Tensor)
+-                 and all(w.device=='CPU' and w.dtype in (dtypes.half,dtypes.float) for w in (query_weight,key_weight)))):
+-          prepared_type:type[RockchipPreparedQKV] = RockchipPreparedQKV
+-          if (precision=='int8' and (len(qkv_group.joint.packed)==1 or len(getattr(qkv_group.joint,'k_parts',()))==1)
+-              and (qkv_group.joint.bias is None or qkv_group.joint.bias.device=='CPU'
+-                   and qkv_group.joint.bias.dtype in (dtypes.half,dtypes.float))):
+-            from tinygrad.llm.kernels.rockchip_int8 import RockchipInt8PreparedQKV
+-            prepared_type = RockchipInt8PreparedQKV
+-          setattr(block,'prepared_qkv',prepared_type(qkv_group,config.n_heads,query_weight,key_weight,config.norm_eps))
++        if install_prepared_qkv(block,config,fused_qkv=fused_qkv,fused_qkv_without_norm=fused_qkv_without_norm,
++                                precision=precision):
+           prepared_blocks += 1
+   head_gates=0
+   for block in getattr(model,'blk',[]):
+--- a/tinygrad/llm/kernels/rockchip_int8.py
++++ b/tinygrad/llm/kernels/rockchip_int8.py
+@@ -764,4 +764,5 @@
+     joint = self.projections.joint
+     assert isinstance(joint,RockchipInt8Linear)
+     raw,scales,counts = joint.raw_projection(x,defer_bias=True)
+-    return prepare_qkv_int8(raw,scales,joint.scales[0],counts,cache,self.qnorm,self.knorm,freqs,start,self.heads,self.eps,x.shape[1],bias=joint.bias)
++    return prepare_qkv_int8(raw,scales,joint.scales[0],counts,cache,self.qnorm,self.knorm,freqs,start,self.heads,self.eps,x.shape[1],
++                            bias=joint.bias,rope_dim=self.rope_dim or 0)
+--- a/tinygrad/llm/model.py
++++ b/tinygrad/llm/model.py
+@@ -321,9 +321,11 @@
+     if not self.config.attn_logit_softcap and not self.config.attn_head_gate and not self.config.attn_output_gate and \
+        (prepared:=getattr(self,'prepared_qkv',None)) is not None and prepared.enabled(x):
+       q,assigned_kv = prepared(x,start_pos,self.cache_kv,self.freqs_cis)
+-      attention = self.prefill_attention
+-      assert attention is not None
+       B,T,_ = x.shape
++      # The prepared graph also serves one-token decode, where the specialized
++      # decode attention kernel (worker pool + GQA head fusion) is required.
++      attention = self.decode_attention if resolve(T==1) else self.prefill_attention
++      assert attention is not None
+       return self.attn_output(attention(q,assigned_kv,start_pos+T).transpose(1,2).reshape(B,T,-1))
+     q,k,v = joint(x) if (joint:=getattr(self,'attn_qkv',None)) is not None else (self.attn_q(x),self.attn_k(x),self.attn_v(x))
+     if self.config.qk_norm and self.config.qk_norm != self.config.head_dim: q, k = self.attn_q_norm(q), self.attn_k_norm(k)
+--- /dev/null
++++ b/test/runtime/test_rockchip_qkv_decode_rope.py
+@@ -0,0 +1,308 @@
++"""Bit-exactness of the fused one-token QKV dequantize + partial-rotary + cache kernel.
++
++The one-token decode graph currently launches, per layer:
++  * one CPU dequantize kernel over the projected INT8 QKV row,
++  * one elementwise query-rotary kernel (E_32_32_2_2, serialized on 32 lanes),
++  * one elementwise key-rotary + value-store kernel (E_2_32_2_2_2).
++`prepare_qkv_int8(..., rope_dim=...)` replaces all three with a single host
++program. These tests compare that fused kernel bit-for-bit (`np.array_equal`,
++`max|diff| == 0`) against the generic graph it replaces, for ChatGLM-style
++partial rotary (rope_dim = head_dim/2), including token 0 and the last context
++slot.
++"""
++import os, re, shutil, subprocess, unittest
++import numpy as np
++from tinygrad import Tensor, TinyJit, UOp, dtypes, function
++from tinygrad.llm.kernels.rockchip_qkv import prepare_qkv, prepare_qkv_int8
++from tinygrad.llm.model import apply_rope, precompute_freqs_cis
++from tinygrad.helpers import ceildiv, round_up
++
++
++def clang_assembly(source:str) -> str:
++  """Compile emitted kernel C to assembly with the CPU backend's real clang flags."""
++  clang = shutil.which(os.getenv('CC','clang'))
++  if clang is None: raise unittest.SkipTest('clang not available')
++  from tinygrad.llm.kernels.rockchip_cpu import _renderer
++  renderer = _renderer()
++  arch = str(getattr(renderer.target,'arch','')).split(',')[0]
++  if not arch: raise unittest.SkipTest('CPU renderer has no arch')
++  flags = [clang,'-S','-x','c','-O2','-fPIC','-ffreestanding','-fno-math-errno','-nostdlib','-fno-ident',
++           f'--target={arch}-none-unknown-elf', *renderer.compiler.args, '-o','-','-']
++  return subprocess.check_output(flags,input=source.encode(),stderr=subprocess.PIPE).decode()
++
++
++def has_fused_multiply_add(text:str) -> bool:
++  """True when the compiler emitted a fused multiply-add for a product/sum chain."""
++  return bool(re.search(r'\b(fmla|fmls|fmadd|fmsub|vfmadd|vfnmadd|fnmadd)', text))
++
++
++def program_sources(tensor:Tensor) -> list[str]:
++  """Distinct emitted C sources of the host programs a tensor's graph lowers to."""
++  from tinygrad.engine.realize import compile_linear
++  from tinygrad.uop.ops import Ops
++  out:list[str] = []
++  for call in compile_linear(tensor.schedule_linear()).toposort():
++    if call.op.name!='CALL' or call.src[0].op.name!='PROGRAM': continue
++    src = next((u.arg for u in call.src[0].src if u.op is Ops.SOURCE), None)
++    if src and src not in out: out.append(src)
++  return out
++
++
++def reference_decode_qkv(projected:Tensor, cache:Tensor, freqs:Tensor, start:int, heads:int, kv_heads:int,
++                         dim:int, rope_dim:int) -> tuple[Tensor,Tensor]:
++  """The generic decode graph from `TransformerBlock._attention` (verbatim ops)."""
++  count = projected.shape[1]
++  qv = projected[:, :, :heads*dim].reshape(1, count, heads, dim).transpose(1, 2)
++  kvw = projected[:, :, heads*dim:(heads+kv_heads)*dim].reshape(1, count, kv_heads, dim).transpose(1, 2)
++  vv = projected[:, :, (heads+kv_heads)*dim:].reshape(1, count, kv_heads, dim).transpose(1, 2)
++  q = apply_rope(qv[..., :rope_dim], freqs[start:start+count]).cat(qv[..., rope_dim:], dim=-1)
++  k = apply_rope(kvw[..., :rope_dim], freqs[start:start+count]).cat(kvw[..., rope_dim:], dim=-1)
++  store = cache[:, :, :, start:start+count, :].uop.store(Tensor.stack(k, vv).cast(cache.dtype).uop)
++  return q, Tensor(cache.uop.after(store))
++
++
++def raw_3chunk(values:np.ndarray, columns:int) -> np.ndarray:
++  """Pack an int32 (rows, columns) matrix the way the 3-core NPU INT8 matmul emits it."""
++  rows = values.shape[0]
++  padded = round_up(columns, 32)
++  width = round_up(ceildiv(padded, 3), 32)
++  parts = [(first, min(width, padded-first)) for first in range(0, padded, width)]
++  if len(parts) != 3: parts = [(0, padded)]
++  out = np.zeros((rows*sum(size for _, size in parts),), dtype=np.int32)
++  offset = 0
++  for first, size in parts:
++    chunk = values[:, first:first+size]
++    out[offset:offset+rows*size] = chunk.reshape(-1)
++    offset += rows*size
++  return out
++
++
++class TestDecodeFusedQKVRope(unittest.TestCase):
++  heads, kv_heads, dim, rope_dim, context = 32, 2, 128, 64, 512
++  columns = (heads + 2*kv_heads)*dim
++
++  def _geometry(self):
++    return self.heads, self.kv_heads, self.dim, self.rope_dim, self.context, self.columns
++
++  def test_dense_partial_rotary_matches_generic_graph(self):
++    rng = np.random.default_rng(20261109)
++    heads, kv, dim, rope, context, columns = self._geometry()
++    freqs = precompute_freqs_cis(rope, context, device='CPU').realize()
++    for count, start in ((1, 0), (1, context-1), (4, 7), (17, 5), (16, context-16)):
++      data = rng.normal(0, 0.8, (1, count, columns)).astype(np.float32)
++      initial = rng.normal(0, 0.2, (2, 1, kv, context, dim)).astype(np.float16)
++      cache_ref = Tensor(initial.copy(), device='CPU').realize()
++      cache_got = Tensor(initial.copy(), device='CPU').realize()
++      projected = Tensor(data, device='CPU').realize()
++      expected = reference_decode_qkv(projected, cache_ref, freqs, start, heads, kv, dim, rope)
++      Tensor.realize(*expected)
++      got_q, got_kv = prepare_qkv(projected, cache_got, None, None, freqs, start, heads, 1e-6, rope_dim=rope)
++      Tensor.realize(got_q, got_kv)
++      # FP32 query rows: must be bit-identical, not merely close.
++      np.testing.assert_array_equal(got_q.numpy(), expected[0].numpy())
++      # Key/value FP16 cache slots: compare raw half bits.
++      np.testing.assert_array_equal(got_kv.numpy().view(np.uint16), expected[1].numpy().view(np.uint16))
++
++  def test_int8_fused_matches_generic_graph(self):
++    """End to end: mock NPU raw QKV -> fused kernel vs generic dequantize + rope + store."""
++    from tinygrad.llm.kernels.rockchip_int8 import dequantize_tiles
++    rng = np.random.default_rng(20261110)
++    heads, kv, dim, rope, context, columns = self._geometry()
++    freqs = precompute_freqs_cis(rope, context, device='CPU').realize()
++    sw = rng.uniform(.0005, .002, columns).astype(np.float32)
++    for count, start in ((1, 0), (1, context-1), (1, 300)):
++      values = rng.integers(-120000, 120000, (count, columns), dtype=np.int32)
++      sa = rng.uniform(.001, .002, count).astype(np.float32)
++      raw = Tensor(raw_3chunk(values, columns), device='CPU').realize()
++      scale = Tensor(sa, device='CPU').realize()
++      sw_t = Tensor(sw, device='CPU').realize()
++      # Generic graph: the real CPU dequantize kernel, then the model's movements.
++      dense = dequantize_tiles([raw], [scale], sw_t, [count], columns)
++      dense = dense.reshape(1, count, columns)
++      initial = rng.normal(0, 0.2, (2, 1, kv, context, dim)).astype(np.float16)
++      cache_ref = Tensor(initial.copy(), device='CPU').realize()
++      cache_got = Tensor(initial.copy(), device='CPU').realize()
++      expected = reference_decode_qkv(dense, cache_ref, freqs, start, heads, kv, dim, rope)
++      Tensor.realize(*expected)
++      got_q, got_kv = prepare_qkv_int8([raw], [scale], sw_t, [count], cache_got, None, None, freqs, start, heads, 1e-6,
++                                       count, rope_dim=rope)
++      Tensor.realize(got_q, got_kv)
++      np.testing.assert_array_equal(got_q.numpy(), expected[0].numpy())
++      np.testing.assert_array_equal(got_kv.numpy().view(np.uint16), expected[1].numpy().view(np.uint16))
++
++  def test_int8_fused_matches_dense_prepare(self):
++    """Both prepared paths must agree without normalization (the ChatGLM case)."""
++    rng = np.random.default_rng(20261111)
++    heads, kv, dim, rope, context, columns = self._geometry()
++    freqs = precompute_freqs_cis(rope, context, device='CPU').realize()
++    for count, start in ((1, 0), (7, 3)):
++      values = rng.integers(-120000, 120000, (count, columns), dtype=np.int32)
++      sa = rng.uniform(.001, .002, count).astype(np.float32)
++      sw = rng.uniform(.0005, .002, columns).astype(np.float32)
++      raw = Tensor(raw_3chunk(values, columns), device='CPU').realize()
++      dense = Tensor((values.astype(np.float32)*sa[:, None]*sw[None, :])[None], device='CPU').realize()
++      initial = rng.normal(0, .2, (2, 1, kv, context, dim)).astype(np.float16)
++      cache_a, cache_b = (Tensor(initial.copy(), device='CPU').realize() for _ in range(2))
++      expected = prepare_qkv(dense, cache_a, None, None, freqs, start, heads, 1e-6, rope_dim=rope)
++      actual = prepare_qkv_int8([raw], [Tensor(sa, device='CPU')], Tensor(sw, device='CPU'), [count], cache_b,
++                                None, None, freqs, start, heads, 1e-6, count, rope_dim=rope)
++      np.testing.assert_array_equal(actual[0].numpy(), expected[0].numpy())
++      np.testing.assert_array_equal(actual[1].numpy().view(np.uint16), expected[1].numpy().view(np.uint16))
++
++  def test_symbolic_start_and_count_rebinding(self):
++    """JIT replay passes start/rows as device pointers, not immediates."""
++    rng = np.random.default_rng(20261112)
++    heads, kv, dim, rope, context, columns = self._geometry()
++    freqs = precompute_freqs_cis(rope, context, device='CPU').realize()
++    values = rng.integers(-120000, 120000, (1, columns), dtype=np.int32)
++    sa = np.array([0.0015], dtype=np.float32)
++    sw = rng.uniform(.0005, .002, columns).astype(np.float32)
++    raw = Tensor(raw_3chunk(values, columns), device='CPU').realize()
++    initial = rng.normal(0, .2, (2, 1, kv, context, dim)).astype(np.float16)
++
++    @function(precompile=True)
++    def prepare(raw:UOp, scale:UOp, sw:UOp, cache:UOp, freqs:UOp, start:UOp):
++      return prepare_qkv_int8([raw], [scale], sw, [1], cache, None, None, freqs, start, heads, 1e-6, 1, rope_dim=rope)
++
++    @TinyJit
++    def run(raw:Tensor, scale:Tensor, sw:Tensor, cache:Tensor, freqs:Tensor, start:UOp):
++      # start is symbolic inside the traced graph, so binding it exercises the pointer ABI.
++      result = prepare(raw, scale, sw, cache, freqs, start)
++      Tensor.realize(*result)
++      return result
++
++    for start in (0, context-1, 271):
++      cache_got = Tensor(initial.copy(), device='CPU').realize()
++      cache_ref = Tensor(initial.copy(), device='CPU').realize()
++      got_q, got_kv = run(raw, Tensor(sa, device='CPU'), Tensor(sw, device='CPU'), cache_got, freqs,
++                          UOp.variable('start', 0, context-1).bind(start))
++      dense = Tensor((values.astype(np.float32)*sa[:, None]*sw[None, :])[None], device='CPU')
++      expected = reference_decode_qkv(dense, cache_ref, freqs, start, heads, kv, dim, rope)
++      Tensor.realize(*expected)
++      np.testing.assert_array_equal(got_q.numpy()[:, :, :1], expected[0].numpy())
++      np.testing.assert_array_equal(got_kv.numpy().view(np.uint16), expected[1].numpy().view(np.uint16))
++
++  def test_full_rotary_default_is_unchanged(self):
++    """rope_dim=0 (default) must reproduce the original full-head rotary bytes."""
++    rng = np.random.default_rng(20261113)
++    heads, kv, dim, context = 16, 8, 128, 64
++    columns = (heads + 2*kv)*dim
++    freqs = precompute_freqs_cis(dim, context, device='CPU').realize()
++    data = rng.normal(0, .8, (1, 5, columns)).astype(np.float32)
++    initial = rng.normal(0, .2, (2, 1, kv, context, dim)).astype(np.float16)
++    cache_a, cache_b = (Tensor(initial.copy(), device='CPU').realize() for _ in range(2))
++    projected = Tensor(data, device='CPU').realize()
++    default = prepare_qkv(projected, cache_a, None, None, freqs, 9, heads, 1e-6)
++    explicit = prepare_qkv(projected, cache_b, None, None, freqs, 9, heads, 1e-6, rope_dim=dim)
++    np.testing.assert_array_equal(default[0].numpy(), explicit[0].numpy())
++    np.testing.assert_array_equal(default[1].numpy().view(np.uint16), explicit[1].numpy().view(np.uint16))
++
++  def test_partial_rotary_rejects_bad_geometry(self):
++    heads, kv, dim, rope, context = self.heads, self.kv_heads, self.dim, self.rope_dim, self.context
++    columns = self.columns
++    projected = Tensor.zeros(1, 1, columns, device='CPU').realize()
++    cache = Tensor.zeros(2, 1, kv, context, dim, device='CPU', dtype=dtypes.half).realize()
++    full_freqs = Tensor.zeros(context, dim, device='CPU').realize()
++    short_freqs = Tensor.zeros(context, rope, device='CPU').realize()
++    with self.assertRaises(ValueError): prepare_qkv(projected, cache, None, None, short_freqs, 0, heads, 1e-6, rope_dim=rope+1)
++    with self.assertRaises(ValueError): prepare_qkv(projected, cache, None, None, short_freqs, 0, heads, 1e-6, rope_dim=dim+1)
++    with self.assertRaises(ValueError): prepare_qkv(projected, cache, None, None, full_freqs, 0, heads, 1e-6, rope_dim=rope)
++
++
++  # ---------------------------------------------------------------- audit item 2
++  def test_partial_rotary_t1_q_and_cache_match_model_apply_rope(self):
++    """rope_dim=64 / head_dim=128 / T=1: Q must equal model.apply_rope exactly and the
++    KV cache FP16 bytes must equal the generic stack(k,v).cast(half) store."""
++    rng = np.random.default_rng(20261114)
++    heads, kv, dim, rope, context = 32, 2, 128, 64, 512
++    columns = (heads + 2*kv)*dim
++    freqs = precompute_freqs_cis(rope, context, device='CPU').realize()
++    for start in (0, 1, 200, context-1):
++      # Random Q/K/V for one token (T=1), laid out as the fused QKV projection output.
++      q_raw = rng.normal(0, 1.3, (1, 1, heads, dim)).astype(np.float32)
++      k_raw = rng.normal(0, 1.1, (1, 1, kv, dim)).astype(np.float32)
++      v_raw = rng.normal(0, 1.0, (1, 1, kv, dim)).astype(np.float32)
++      projected = np.concatenate([q_raw.reshape(1, 1, heads*dim), k_raw.reshape(1, 1, kv*dim),
++                                  v_raw.reshape(1, 1, kv*dim)], axis=-1).astype(np.float32)
++      # Reference = model.apply_rope + cat + stack + fp16 store, exactly as _attention does it.
++      q4 = Tensor(q_raw, device='CPU').transpose(1, 2)
++      k4 = Tensor(k_raw, device='CPU').transpose(1, 2)
++      v4 = Tensor(v_raw, device='CPU').transpose(1, 2)
++      q_ref = apply_rope(q4[..., :rope], freqs[start:start+1]).cat(q4[..., rope:], dim=-1)
++      k_ref = apply_rope(k4[..., :rope], freqs[start:start+1]).cat(k4[..., rope:], dim=-1)
++      initial = rng.normal(0, 0.2, (2, 1, kv, context, dim)).astype(np.float16)
++      cache_ref = Tensor(initial.copy(), device='CPU').realize()
++      cache_got = Tensor(initial.copy(), device='CPU').realize()
++      store = cache_ref[:, :, :, start:start+1, :].uop.store(Tensor.stack(k_ref, v4).cast(cache_ref.dtype).uop)
++      Tensor.realize(q_ref, Tensor(cache_ref.uop.after(store)))
++      got_q, got_kv = prepare_qkv(Tensor(projected, device='CPU'), cache_got, None, None, freqs, start, heads, 1e-6,
++                                  rope_dim=rope)
++      Tensor.realize(got_q, got_kv)
++      np.testing.assert_array_equal(got_q.numpy(), q_ref.numpy())                       # FP32 query bytes
++      np.testing.assert_array_equal(got_kv.numpy().view(np.uint16),
++                                    cache_ref.numpy().view(np.uint16))                  # FP16 cache bytes
++
++  def test_full_rotary_matches_generic_graph(self):
++    """rope_dim=0 (full-head rotary) must also match the generic path bit-for-bit."""
++    rng = np.random.default_rng(20261115)
++    for heads, kv, dim, context, count, start in ((16, 8, 128, 64, 1, 9), (16, 8, 128, 64, 5, 3), (4, 2, 64, 32, 1, 0)):
++      columns = (heads + 2*kv)*dim
++      freqs = precompute_freqs_cis(dim, context, device='CPU').realize()   # full rotary: rope tables are head-wide
++      data = rng.normal(0, .8, (1, count, columns)).astype(np.float32)
++      initial = rng.normal(0, .2, (2, 1, kv, context, dim)).astype(np.float16)
++      cache_ref = Tensor(initial.copy(), device='CPU').realize()
++      cache_got = Tensor(initial.copy(), device='CPU').realize()
++      projected = Tensor(data, device='CPU').realize()
++      expected = reference_decode_qkv(projected, cache_ref, freqs, start, heads, kv, dim, dim)
++      Tensor.realize(*expected)
++      got_q, got_kv = prepare_qkv(projected, cache_got, None, None, freqs, start, heads, 1e-6)
++      Tensor.realize(got_q, got_kv)
++      np.testing.assert_array_equal(got_q.numpy(), expected[0].numpy())
++      np.testing.assert_array_equal(got_kv.numpy().view(np.uint16), expected[1].numpy().view(np.uint16))
++
++  # ---------------------------------------------------------------- audit item 1
++  def test_rope_fma_rounding_matches_generic_kernel(self):
++    """The fused rope must use the SAME fused rounding as the generic tinygrad kernel.
++
++    Compile both kernels with the CPU backend's real clang flags and require a fused
++    multiply-add in both. tinygrad lowers `(x1*cos)-(x2*sin)` with C's default
++    -ffp-contract=on to FMLA, so an unfused kernel is 1 ulp off: the fused kernel must
++    not rely on the contraction heuristic, it emits the FMA explicitly and keeps the
++    two standalone products under `#pragma clang fp contract(off)`.
++    """
++    heads, kv, dim, rope, context = 32, 2, 128, 64, 512
++    columns = (heads + 2*kv)*dim
++    freqs = precompute_freqs_cis(rope, context, device='CPU').realize()
++    rng = np.random.default_rng(20261116)
++    raw = Tensor(raw_3chunk(rng.integers(-120000, 120000, (1, columns), dtype=np.int32), columns), device='CPU').realize()
++    sa = Tensor(np.array([0.0015], dtype=np.float32), device='CPU').realize()
++    sw = Tensor(rng.uniform(.0005, .002, columns).astype(np.float32), device='CPU').realize()
++    cache = Tensor.zeros(2, 1, kv, context, dim, device='CPU', dtype=dtypes.half).realize()
++    fused_q, _ = prepare_qkv_int8([raw], [sa], sw, [1], cache, None, None, freqs, 0, heads, 1e-6, 1, rope_dim=rope)
++    fused_src = [s for s in program_sources(fused_q) if 'rockchip_prepare_qkv' in s]
++    self.assertTrue(fused_src, 'no fused QKV program found')
++    # The generic decode rope graph: the exact q/k rope+cat from TransformerBlock._attention.
++    columns = (heads + 2*kv)*dim
++    dense = Tensor.rand(1, 1, columns, device='CPU')
++    qv = dense[:, :, :heads*dim].reshape(1, 1, heads, dim).transpose(1, 2)
++    kvw = dense[:, :, heads*dim:(heads+kv)*dim].reshape(1, 1, kv, dim).transpose(1, 2)
++    vv = dense[:, :, (heads+kv)*dim:].reshape(1, 1, kv, dim).transpose(1, 2)
++    q_ref = apply_rope(qv[..., :rope], freqs[0:1]).cat(qv[..., rope:], dim=-1)
++    k_ref = apply_rope(kvw[..., :rope], freqs[0:1]).cat(kvw[..., rope:], dim=-1)
++    store = cache[:, :, :, 0:1, :].uop.store(Tensor.stack(k_ref, vv).cast(cache.dtype).uop)
++    generic_sources = program_sources(q_ref) + program_sources(Tensor(cache.uop.after(store)))
++    generic_src = [s for s in generic_sources if re.search(r'E_(?:2_)?32_32_2(?:_2)?\(', s)]
++    self.assertTrue(generic_src, f'no generic rope program found among {[s[:40] for s in generic_sources]}')
++    fused_src, generic_src = fused_src[0], generic_src[0]
++    # The emitted C must contain the explicit fused rounding, not a bare product/sum chain.
++    self.assertIn('fmla', fused_src)
++    self.assertIn('contract(off)', fused_src)
++    fused_asm = clang_assembly(fused_src)
++    generic_asm = clang_assembly(generic_src)
++    self.assertTrue(has_fused_multiply_add(fused_asm), 'fused kernel assembly has no fused multiply-add')
++    self.assertTrue(has_fused_multiply_add(generic_asm),
++                    'generic tinygrad rope kernel did not contract: re-derive the rounding before trusting bit-exactness')
++
++
++if __name__ == '__main__':
++  unittest.main()
+--- /dev/null
++++ b/test/runtime/test_rockchip_prepared_qkv_install.py
+@@ -0,0 +1,189 @@
++"""Placement gate for the prepared QKV graph (ChatGLM3 partial-rotary decode path).
++
++Regression for: `prepared_qkv_blocks == 0` on ChatGLM3-6B even with
++`ONPU_DECODE_FUSED_QKV_ROPE=1`. The final predicate of the gate demanded
++`isinstance(query_weight,Tensor)` unless the model was a full-rotary prefill model,
++which contradicts `decode_rotary`'s own requirement `query_weight is None and
++key_weight is None`: ChatGLM3-6B has head_dim=128, rope_dim=64 (partial rotary) and no
++Q/K normalization tensors, so the partial-rotary branch could never be installed.
++"""
++import unittest
++from types import SimpleNamespace
++import numpy as np
++from tinygrad import Tensor, dtypes
++from tinygrad.engine.realize import compile_linear
++from tinygrad.helpers import Context
++from tinygrad.llm.kernels.rockchip import RockchipProjections, install_prepared_qkv
++from tinygrad.llm.kernels.rockchip_int8 import RockchipInt8PreparedQKV
++
++# ChatGLM3-6B GGUF geometry: head_count=32, head_count_kv=2, embedding 4096 ->
++# head_dim 128, rope.dimension_count=64 (half the head), no attn_q_norm/attn_k_norm.
++CHATGLM3 = dict(n_heads=32, n_kv_heads=2, head_dim=128, rope_dim=64, qk_norm=0, max_context=512,
++                norm_eps=1e-5, attn_output_gate=False, attn_head_gate=False)
++
++
++def config(**overrides):
++  values = dict(CHATGLM3)
++  values.update(overrides)
++  return SimpleNamespace(**values)
++
++
++def qkv_group():
++  """A RockchipProjections-shaped group without building real weights."""
++  group = object.__new__(RockchipProjections)
++  # ChatGLM3 QKV joint: one packed INT8 tile and no bias.
++  group.joint = SimpleNamespace(packed=[object()], bias=None)
++  return group
++
++
++def block(*, group=True, norm_weights:bool=False, head_dim:int=128, **attrs):
++  values = {'attn_qkv': qkv_group() if group else None}
++  if norm_weights:
++    weight = Tensor.ones(head_dim, device='CPU')   # never realized: only device/dtype/shape are read
++    values.update(attn_q_norm=SimpleNamespace(weight=weight), attn_k_norm=SimpleNamespace(weight=weight))
++  values.update(attrs)
++  return SimpleNamespace(**values)
++
++
++def kernel_names(tensor:Tensor) -> list[str]:
++  names:list[str] = []
++  for call in compile_linear(tensor.schedule_linear()).toposort():
++    if call.op.name=='CALL' and call.src[0].op.name=='PROGRAM': names.append(call.src[0].src[0].arg.function_name)
++  return names
++
++
++def lazy_qkv_bias(columns:int=4608) -> Tensor:
++  """A weight-only fp16 QKV bias that still needs a gather/cast to become contiguous.
++
++  ChatGLM's bias is `cat(half_split(q_bias), half_split(k_bias), v.clone())` over
++  deferred GGUF bytes; this strided fp16 view reproduces the same "materialise on
++  `.contiguous()`" behaviour without needing the checkpoint.
++  """
++  return Tensor(np.zeros((columns, 2), dtype=np.float16), device='CPU')[:, 0]
++
++
++def install(blk, cfg, *, fused_qkv=True, fused_qkv_without_norm=False, precision='int8'):
++  return install_prepared_qkv(blk, cfg, fused_qkv=fused_qkv, fused_qkv_without_norm=fused_qkv_without_norm,
++                              precision=precision)
++
++
++class TestPreparedQKVInstall(unittest.TestCase):
++  def test_chatglm3_geometry_installs_partial_rotary_decode(self):
++    """The regression: flag on + ChatGLM3 geometry must install 28/28 prepared hooks."""
++    prepared = 0
++    for _ in range(28):
++      blk = block()
++      with Context(ONPU_DECODE_FUSED_QKV_ROPE=1):
++        installed = install(blk, config())
++      self.assertTrue(installed, 'ChatGLM3-shaped block did not install the prepared QKV graph')
++      prepared += int(installed)
++      hook = blk.prepared_qkv
++      self.assertIsInstance(hook, RockchipInt8PreparedQKV)
++      self.assertEqual(hook.rope_dim, 64, 'partial rotary width must come from config.rope_dim')
++      self.assertTrue(hook.decode, 'decode-only opt-in must be recorded on the hook')
++    self.assertEqual(prepared, 28, 'placement.prepared_qkv_blocks must be 28 for ChatGLM3-6B')
++
++  def test_default_off_keeps_generic_decode(self):
++    blk = block()
++    with Context(ONPU_DECODE_FUSED_QKV_ROPE=0):
++      self.assertFalse(install(blk, config()))
++    self.assertFalse(hasattr(blk, 'prepared_qkv'))
++
++  def test_full_rotary_prefill_path_unchanged_with_and_without_flag(self):
++    """Existing full-rotary prefill models keep installing with decode=False, flag or not."""
++    for flag in (0, 1):
++      blk = block(norm_weights=True)
++      with Context(ONPU_DECODE_FUSED_QKV_ROPE=flag):
++        self.assertTrue(install(blk, config(rope_dim=128, qk_norm=128)))
++      hook = blk.prepared_qkv
++      self.assertEqual(hook.rope_dim, 128)
++      self.assertFalse(hook.decode, 'prefill-only prepared path must not opt into decode')
++
++  def test_unnormalized_full_rotary_prefill_path_unchanged(self):
++    blk = block()
++    with Context(ONPU_DECODE_FUSED_QKV_ROPE=0):
++      self.assertTrue(install(blk, config(rope_dim=128, qk_norm=0), fused_qkv_without_norm=True))
++
++  def test_guards_still_block(self):
++    """With the flag ON and ChatGLM3 geometry, each unrelated guard must still exclude."""
++    cases = [
++      ('no fused projections group', block(group=False), config(), dict(fused_qkv=False)),
++      ('fused projections off', block(), config(), dict(fused_qkv=False)),
++      ('attn_output_gate', block(), config(attn_output_gate=True), dict()),
++      ('attn_head_gate', block(), config(attn_head_gate=True), dict()),
++      ('softcap', block(), config(attn_logit_softcap=50.0), dict()),
++      ('context over 4096', block(), config(max_context=8192), dict()),
++      ('incompatible block', block(prepared_attention_compatible=False), config(), dict()),
++      ('rope width not a multiple of 8', block(), config(rope_dim=60), dict()),
++    ]
++    for name, blk, cfg, kwargs in cases:
++      with Context(ONPU_DECODE_FUSED_QKV_ROPE=1):
++        self.assertFalse(install(blk, cfg, **kwargs), name)
++      self.assertFalse(hasattr(blk, 'prepared_qkv'), name)
++
++  def test_partial_rotary_requires_absent_norm_weights(self):
++    """With Q/K normalizer tensors present the generic decode path must stay in charge."""
++    blk = block(norm_weights=True)
++    with Context(ONPU_DECODE_FUSED_QKV_ROPE=1):
++      self.assertFalse(install(blk, config(qk_norm=128)))
++
++  def test_non_int8_precision_uses_dense_hook(self):
++    from tinygrad.llm.kernels.rockchip import RockchipPreparedQKV
++    blk = block()
++    with Context(ONPU_DECODE_FUSED_QKV_ROPE=1):
++      self.assertTrue(install(blk, config(), precision='fp16'))
++    self.assertIs(type(blk.prepared_qkv), RockchipPreparedQKV)
++
++
++  def test_lazy_qkv_bias_materialises_a_kernel_per_call(self):
++    """Mechanism: the deferred bias costs one kernel every time it is made contiguous."""
++    bias = lazy_qkv_bias()
++    self.assertTrue(kernel_names(bias.contiguous()), 'strided bias should need a materialisation kernel')
++    resident = bias.contiguous().realize()
++    self.assertEqual(kernel_names(resident.contiguous()), [], 'a realised bias must be free to reuse')
++
++  def test_install_realizes_qkv_bias_once(self):
++    """The regression: installing the hook must leave a resident, contiguous bias."""
++    blk = block()
++    blk.attn_qkv.joint.bias = lazy_qkv_bias()
++    with Context(ONPU_DECODE_FUSED_QKV_ROPE=1):
++      self.assertTrue(install(blk, config()))
++    bias = blk.attn_qkv.joint.bias
++    self.assertIsInstance(bias, Tensor)
++    self.assertEqual(bias.shape, (4608,))
++    self.assertIs(bias.dtype, dtypes.half)
++    self.assertEqual(kernel_names(bias.contiguous()), [],
++                     'per-token bias materialisation kernel must be gone')
++
++  def test_prepare_graph_bit_exact_with_realized_bias_and_no_extra_kernel(self):
++    """A realised bias removes the 4608-element materialisation kernel and changes no bits."""
++    heads, kv, dim, rope, context = 32, 2, 128, 64, 512
++    columns = (heads + 2*kv)*dim
++    freqs = Tensor(np.zeros((context, rope), dtype=np.float32), device='CPU').realize()
++    raw = Tensor(np.random.default_rng(3).integers(-1000, 1000, (1, columns), dtype=np.int32), device='CPU').realize()
++    sa = Tensor(np.array([0.0015], dtype=np.float32), device='CPU').realize()
++    sw = Tensor(np.full(columns, 0.001, dtype=np.float32), device='CPU').realize()
++    bias = lazy_qkv_bias()
++    resident = lazy_qkv_bias().contiguous().realize()   # independent source: never touches `bias`
++    cache_a = Tensor(np.zeros((2, 1, kv, context, dim), dtype=np.float16), device='CPU').realize()
++    cache_b = Tensor(np.zeros((2, 1, kv, context, dim), dtype=np.float16), device='CPU').realize()
++    from tinygrad.llm.kernels.rockchip_qkv import prepare_qkv_int8
++    lazy_q, _ = prepare_qkv_int8([raw], [sa], sw, [1], cache_a, None, None, freqs, 0, heads, 1e-6, 1, rope_dim=rope,
++                                 bias=bias)
++    fixed_q, _ = prepare_qkv_int8([raw], [sa], sw, [1], cache_b, None, None, freqs, 0, heads, 1e-6, 1, rope_dim=rope,
++                                  bias=resident)
++    lazy_names, fixed_names = kernel_names(lazy_q), kernel_names(fixed_q)
++    extra = [name for name in lazy_names if name not in fixed_names]
++    self.assertEqual([name for name in fixed_names if name not in lazy_names], [],
++                     f'realizing the bias must not add kernels: {fixed_names}')
++    self.assertEqual(len(extra), 1, f'lazy bias must add exactly one kernel: {lazy_names} vs {fixed_names}')
++    self.assertTrue(extra[0].startswith('E_'), f'expected an elementwise materialisation kernel, got {extra[0]}')
++    # The operand itself is unchanged: the realised bias is byte-identical to what the
++    # in-graph materialisation produces, so the fused kernel sees the same values and
++    # only the *timing* of the cast differs (the fused kernel's own arithmetic is
++    # covered bit-for-bit by test_rockchip_qkv_decode_rope.py).
++    np.testing.assert_array_equal(bias.contiguous().numpy(), resident.numpy())
++
++
++if __name__ == '__main__':
++  unittest.main()

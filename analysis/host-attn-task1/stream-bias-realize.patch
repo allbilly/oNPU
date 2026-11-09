@@ -1,0 +1,20 @@
+--- a/tinygrad/llm/kernels/rockchip.py
++++ b/tinygrad/llm/kernels/rockchip.py
+@@ -316,6 +316,17 @@
+     # one-token path into the prepared QKV graph (dequantize + rotary + cache store
+     # in a single host kernel); prefill stays on the generic elementwise graph.
+     self.rope_dim,self.decode = rope_dim,decode
++    # The prepared kernel takes a RESIDENT contiguous bias. Under
++    # --defer-weight-realization the fused INT8 QKV bias is a lazy gather over the
++    # fused GGUF tensors (`Tensor.cat(half_split(q_bias), half_split(k_bias), v.clone())`),
++    # so `prepare_qkv_int8`'s `bias.contiguous()` re-materialises it as a head-permuted
++    # scalar-lane kernel inside EVERY replayed decode token (measured:
++    # CPU:E_36_2_32_2, 28 calls x ~37 us = 1.04 ms/token, hoisted to the head of the
++    # graph because the bias is weight-only). Realize it once, here, instead.
++    joint = getattr(projections,'joint',None)
++    bias = getattr(joint,'bias',None)
++    if isinstance(bias,Tensor) and bias.device=='CPU':
++      joint.bias = bias.contiguous().realize()
+ 
+   def enabled(self, x:Tensor) -> bool:
+     phase = self.projections.layers[0].phase or ('decode' if resolve(math.prod(x.shape[:-1])==1,default=False) else 'prefill')

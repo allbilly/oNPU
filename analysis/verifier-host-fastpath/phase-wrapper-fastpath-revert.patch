@@ -1,0 +1,95 @@
+--- a/tinygrad/llm/kernels/rockchip.py	2026-11-10 01:53:17.111220187 +0800
++++ b/tinygrad/llm/kernels/rockchip.py	2026-11-10 01:53:17.114553477 +0800
+@@ -14,13 +14,6 @@
+ 
+ 
+ ONPU_CPU_RMS_ALL_ROWS = ContextVar('ONPU_CPU_RMS_ALL_ROWS',0)
+-# Opt-in fast path for the per-token phase wrapper (`in_phase.run`). The wrapper
+-# currently rescans all decoder blocks for NPU MLA projection hooks on EVERY
+-# launched phase and builds a contextlib.ExitStack per token. Nothing can change
+-# those hooks while the wrapper exists (a re-`configure()` installs a new wrapper),
+-# so cache the resolved list and skip the ExitStack when there is nothing to enter.
+-# Default off: output-identical either way, kept switchable for A/B measurement.
+-ONPU_HOST_PHASE_WRAPPER_FAST = ContextVar('ONPU_HOST_PHASE_WRAPPER_FAST',0)
+ # One-token decode may reuse the prepared QKV graph (one host kernel for INT8
+ # dequantize + rotary + KV-cache store) instead of the generic elementwise graph
+ # that launches a separate dequantize, query-rotary and key/value-store kernel
+@@ -805,11 +798,6 @@
+     if previous is not None:
+       jit = TinyJit(previous.fxn,prune=previous.prune) if isinstance(previous,_TinyJit) and previous.fxn is not None else previous
+     variants:dict[tuple,_TinyJit] = {}
+-    layers_seq:tuple = tuple(layers)
+-    # The hook list is immutable for the lifetime of this wrapper: `configure()`
+-    # installs a fresh wrapper whenever hooks change. Resolve it lazily (hooks may be
+-    # assigned later in configure) and from then on reuse it per call.
+-    projection_cache:list = []
+     def run(*args, **kwargs):
+       selected = jit
+       if phase=='prefill' and native_replay and isinstance(jit,_TinyJit) and jit.fxn is not None:
+@@ -818,46 +806,19 @@
+           variants[key] = jit if not variants else TinyJit(jit.fxn,prune=jit.prune)
+           if len(variants)>8: variants.pop(next(iter(variants)))
+         selected = variants[key]
+-      for layer in layers_seq: layer.phase = phase
+-      fast = bool(ONPU_HOST_PHASE_WRAPPER_FAST)
+-      if fast:
+-        if not projection_cache:
+-          projection_cache.extend(p for block in getattr(model,'blk',[]) if (p:=getattr(block,'npu_mla_projections',None)) is not None)
+-        current_projections = projection_cache
+-      else:
+-        # Resolve current hooks per call so earlier wrappers cannot retain retired
+-        # packed weights when configuration changes before captures are created.
+-        current_projections=[p for block in getattr(model,'blk',[]) if (p:=getattr(block,'npu_mla_projections',None)) is not None]
++      for layer in layers: layer.phase = phase
++      # Resolve current hooks per call so earlier wrappers cannot retain retired
++      # packed weights when configuration changes before captures are created.
++      current_projections=[p for block in getattr(model,'blk',[]) if (p:=getattr(block,'npu_mla_projections',None)) is not None]
+       for projection in current_projections:projection.phase=phase
+       try:
+-        if fast:
+-          # One pool/shared scope and at most one helper: the nesting is bounded, so
+-          # the general ExitStack is unnecessary on the hot path.
+-          shared_cm = shared_state.scope() if phase=='prefill' and shared_state is not None else None
+-          pool_cm = (pool if phase=='decode' else pool.prefill()) if (shared_cm is None and pool is not None and not pool.active
+-             and (phase=='decode' or cpu_prefill_pool or recurrent_pool or mla_pool or expert_pool)) else None
+-          helper_cm = helper if (helper is not None and getattr(getattr(selected,'captured',None),'warmed',False)) else None
+-          if helper_cm is not None:
+-            # The wake helper is prefill-only; keep the general nesting there.
+-            with contextlib.ExitStack() as scope:
+-              if shared_cm is not None: scope.enter_context(shared_cm)
+-              elif pool_cm is not None: scope.enter_context(pool_cm)
+-              scope.enter_context(helper_cm)
+-              result = selected(*args, **kwargs)
+-          elif shared_cm is not None:
+-            with shared_cm: result = selected(*args, **kwargs)
+-          elif pool_cm is not None:
+-            with pool_cm: result = selected(*args, **kwargs)
+-          else:
+-            result = selected(*args, **kwargs)
+-        else:
+-          with contextlib.ExitStack() as scope:
+-            if phase=='prefill' and shared_state is not None:
+-              scope.enter_context(shared_state.scope())
+-            elif pool is not None and not pool.active and (phase=='decode' or cpu_prefill_pool or recurrent_pool or mla_pool or expert_pool):
+-              scope.enter_context(pool if phase=='decode' else pool.prefill())
+-            if helper is not None and getattr(getattr(selected,'captured',None),'warmed',False): scope.enter_context(helper)
+-            result = selected(*args, **kwargs)
++        with contextlib.ExitStack() as scope:
++          if phase=='prefill' and shared_state is not None:
++            scope.enter_context(shared_state.scope())
++          elif pool is not None and not pool.active and (phase=='decode' or cpu_prefill_pool or recurrent_pool or mla_pool or expert_pool):
++            scope.enter_context(pool if phase=='decode' else pool.prefill())
++          if helper is not None and getattr(getattr(selected,'captured',None),'warmed',False): scope.enter_context(helper)
++          result = selected(*args, **kwargs)
+         if native_replay and getattr(selected,'captured',None) is not None:
+           from tinygrad.llm.kernels.rockchip_replay import RockchipCapturedJit
+           if not isinstance(selected.captured,RockchipCapturedJit):
+@@ -879,7 +840,7 @@
+             selected.captured = RockchipCapturedJit(selected.captured,cleaner,program_transform=transform)
+         return result
+       finally:
+-        for layer in layers_seq: layer.phase = None
++        for layer in layers: layer.phase = None
+         for projection in current_projections:projection.phase=None
+     # Parameter discovery traverses function attributes, but not weak handles.
+     setattr(run,'_rockchip_base_jit',weakref.ref(jit))

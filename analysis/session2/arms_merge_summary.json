@@ -1,0 +1,43 @@
+{
+ "arms": {
+  "base": [
+   {
+    "decode_tps": 4.936974402906544,
+    "trials": [
+     4.915098303231408,
+     4.958850502581679
+    ],
+    "temp_start_c": 78,
+    "labels": {},
+    "profile_tokens": 0
+   },
+   {
+    "decode_tps": 4.933363466279214,
+    "trials": [
+     4.941499182269179,
+     4.92522775028925
+    ],
+    "temp_start_c": 79,
+    "labels": {},
+    "profile_tokens": 0
+   }
+  ]
+ },
+ "median_tps": {
+  "base": 4.935168934592879
+ },
+ "tree": "/home/orangepi/tg-exp-stream",
+ "tokens": 64,
+ "rounds": 2,
+ "runs": 2,
+ "arm_env": {
+  "merge": {
+   "ONPU_GROUPED_DECODE_DOWN": "1",
+   "ONPU_CPU_RMS_ALL_ROWS": "1",
+   "ONPU_INT8_REUSE_ACTIVATION": "1",
+   "ONPU_INT8_DECODE_NARROW_CBUF": "1",
+   "ONPU_MERGE_SUBMITS": "2"
+  }
+ },
+ "profiling": false
+}

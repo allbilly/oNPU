@@ -1,0 +1,100 @@
+{
+ "run_seconds": 161.4,
+ "tree": "/home/orangepi/tg-exp-stream",
+ "profiling": false,
+ "tokens_measured": 121,
+ "per_token_ms": {
+  "wall": 198.5819,
+  "jit_total": 197.9022,
+  "replay_c": 197.2341,
+  "valid": 0.425,
+  "native_total": 197.3014,
+  "sym_infer": 0.0018,
+  "buffer_ops_native": 0.0049,
+  "buffer_ops_jit": 0.0305,
+  "input_copies": 0.1146,
+  "symbolic_subst": 0.0,
+  "jit_pre": 0.0612,
+  "native_pre": 0.0607,
+  "external_model_generate": 0.6797
+ },
+ "per_token_p10_p90_ms": {
+  "jit_total": [
+   197.3064,
+   198.0434
+  ],
+  "valid": [
+   0.4206,
+   0.4305
+  ],
+  "native_total": [
+   196.7114,
+   197.4423
+  ],
+  "replay_c": [
+   196.6443,
+   197.3761
+  ],
+  "sym_infer": [
+   0.0015,
+   0.002
+  ],
+  "symbolic_subst": [
+   0.0,
+   0.0
+  ],
+  "buffer_ops_native": [
+   0.0044,
+   0.005
+  ],
+  "buffer_ops_jit": [
+   0.03,
+   0.0324
+  ],
+  "input_copies": [
+   0.114,
+   0.121
+  ]
+ },
+ "accounted_sum_ms": 198.5819,
+ "benchmark": {
+  "decode_tps_median": 5.0304,
+  "wall_from_decode_tps_ms": 198.7901,
+  "decode_submits_per_token": 113.0,
+  "ids_first_token": 6181,
+  "clocks_before_npu_hz": "1000000000",
+  "clocks_after_npu_hz": "1000000000"
+ },
+ "check_sums": {
+  "intervals_vs_decode_tps_pct_diff": -0.105,
+  "delta_sum_vs_wall_ms": -0.1146
+ },
+ "per_generate_call_mean_ms": {
+  "1": {
+   "wall": 198.524,
+   "replay_c": 197.165,
+   "external": 0.683
+  },
+  "2": {
+   "wall": 198.218,
+   "replay_c": 196.87,
+   "external": 0.68
+  },
+  "3": {
+   "wall": 198.716,
+   "replay_c": 197.373,
+   "external": 0.679
+  },
+  "4": {
+   "wall": 198.864,
+   "replay_c": 197.521,
+   "external": 0.677
+  }
+ },
+ "outlier_and_fallback": {
+  "decode_tokens_total": 124,
+  "outlier_tokens_gt_2x_median": 0,
+  "executor_fallback_tokens": 3
+ },
+ "reducible_guide": "jit_pre and native_pre are Python; external_model_generate is model.generate/benchmark loop; replay_c is NPU+CPU kernels and is NOT reducible from here."
+}
