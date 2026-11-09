@@ -45,10 +45,16 @@ ONPU_ENV = {
     "ONPU_WIDE_RAW_SWIGLU": "1", "ONPU_NPU_DOMAINS": "3",
     "ONPU_NPU_DOMAIN_BYTES": "3221225472", "ONPU_VECTOR_SIGMOID": "1",
     "ONPU_CPU_DECODE_POOL": "1", "ONPU_HOST_POOL_WFE": "1",
-    "ONPU_EXP2_FAST_PATH": "1", "DEV": "CPU", "HALF": "1", "JIT": "1",
+    "ONPU_EXP2_FAST_PATH": "1",
+    "DEV": "CPU", "HALF": "1", "JIT": "1",
     "CAPTURING": "1", "PARALLEL": "0", "DEBUG": "0", "PROFILE": "0",
     "VIZ": "0", "PYTHONPATH": str(TREE), "PYTHONDONTWRITEBYTECODE": "1",
 }
+
+
+# Only set when calibrating, so the default path is untouched.
+if os.environ.get("CORES"):
+    ONPU_ENV["ONPU_INT8_DECODE_CORES"] = os.environ["CORES"]
 
 
 def npu_interrupts() -> int:

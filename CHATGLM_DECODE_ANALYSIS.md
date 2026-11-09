@@ -184,7 +184,48 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-## MEASURED AT LAST: RKLLM uses 1.74× fewer NPU tasks per token (2026-11-09)
+## Calibration REFUTES the task-count mechanism: fewer/bigger tasks is slower (2026-11-09)
+
+Last turn's measurement showed RKLLM uses 405 tasks/token against oNPU's 705, and I concluded the mechanism was "RKLLM merges more work per submission". The instrument existed, so I calibrated it against a known single-core configuration — and **that conclusion does not hold.**
+
+### Three configs, same instrument
+
+| config | tasks/token | MB/task | tok/s | effective stream rate |
+|---|---:|---:|---:|---:|
+| oNPU cores=3 (default) | **704.62** | 8.49 | 4.8936 | **29.27 GB/s** |
+| oNPU cores=1 | **305.62** | 19.57 | 2.6929 | **16.11 GB/s** |
+| RKLLM | **405.31** | 14.76 | 5.0495 | **30.20 GB/s** |
+
+### The refutation
+
+**cores=1 issues FEWER tasks than RKLLM (305 vs 405) and moves MORE bytes per task (19.6 vs 14.8 MB) — and is 47% slower.**
+
+So "fewer, bigger submissions" is not what makes RKLLM fast. If it were, cores=1 would beat the default; it is the worst of the three.
+
+### What the numbers actually say
+
+- cores=1's 16.11 GB/s is roughly one third of a 3-core stream — its tasks are genuinely single-core, so it has 1/3 the memory parallelism. Fewer/bigger tasks bought nothing because parallelism, not submission count, is the binding resource.
+- RKLLM at **30.20 GB/s** is *above* oNPU's 3-core 29.27. So RKLLM is also multi-core, and marginally more efficient per byte.
+- **30.20 / 29.27 = +3.18%** — the entire 3.03% decode deficit, expressed as stream rate.
+- At the same 3-core granularity, RKLLM uses **405 tasks where oNPU uses 705**: oNPU has ~300 extra tasks for the same 5.98 GB.
+
+### Corrected mechanism
+
+| claim | status |
+|---|---|
+| "RKLLM merges more work per submission, and that is why it wins" | **refuted** — cores=1 proves merging alone loses |
+| "RKLLM's advantage is stream rate: 30.20 vs 29.27 GB/s" | **supported** by these three numbers |
+| "per-task overhead is the loss" | **plausible but not sufficient** — 300 extra tasks at ~0.013 ms each would cost ~3.9 ms; the gap is 6.20 ms |
+
+The honest statement is now narrower: oNPU carries ~300 more tasks than RKLLM at equal core-count and runs 3.2% slower in stream rate, but task count alone does not explain the gap — the single-core calibration shows that removing *tasks* while losing *parallelism* is strongly negative.
+
+**This is the fifth mechanism claim I have had to withdraw this session.** Each was refuted by a measurement I could have made earlier: host-absorbed, submission-merge as lever, RKLLM k=13696, "same row" batching, and now task count.
+
+### State
+
+Fallback reverted, tree verified: decode **4.8364 / 4.8577**, `generated_ids` matching.
+
+## MEASURED AT LAST: RKLLM uses 1.74× fewer NPU tasks per token (2026-11-09)## MEASURED AT LAST: RKLLM uses 1.74× fewer NPU tasks per token (2026-11-09)
 
 For many turns I could not capture RKLLM's submissions: gdb saw no `DRM_IOCTL_RKNPU_SUBMIT` from that process, `catch syscall ioctl` showed only termios, and debugfs needs root. The answer was simpler — **every RKNPU task completion raises an interrupt, and `/proc/interrupts` is world-readable**.
 
