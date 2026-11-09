@@ -1,5 +1,18 @@
 # oNPU performance plan
 
+## Future work: make the fast path the default (plan)
+
+A separate plan documents how to turn this session's manual levers into defaults
+for future models, and where search/autotuning can soundly help:
+[docs/plan-fast-defaults-and-search-20261110.md](docs/plan-fast-defaults-and-search-20261110.md).
+Short version: make the model-agnostic runtime levers (driver-cost
+instrumentation, domain-affinity placement, automatic submit merging, fast valid)
+and a parameterised host-fusion library the default (Tracks A/B), then add an
+offline autotune mode + surrogate/racing (C1/C2) and only then extend the
+compiler action space for search (C3). Plain beam search cannot find the
+session-3 class of wins; NPU prefill tiling for unqualified k stays specialist
+work.
+
 ## MiniCPM3 decode: parity reached — prefill is the structural blocker (November 10)
 
 The decode levers landed: **438 -> 312 submits/token** (merge, measured -3.4 ms),
