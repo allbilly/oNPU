@@ -1,5 +1,22 @@
 # oNPU performance plan
 
+## MiniCPM3 decode: parity reached — prefill is the structural blocker (November 10)
+
+The decode levers landed: **438 -> 312 submits/token** (merge, measured -3.4 ms),
+fast replay validation, five MiniCPM3 host fusions (norm+quant at 2560, norm
+weight hoist, 2-part FFN down merge, K-group pool split, RMS-width routing) and
+the MLA-projection retile. soak-minicpm3-v1 (55 °C, n=3, 5 trials, 64 tokens,
+ids bit-exact, gate PASS): oNPU 5.7024 vs RKLLM 5.7880 tok/s, paired median
+**0.9979 (-0.21%)**; within clock buckets oNPU is ahead (1 GHz +0.10%, 800 MHz
++1.90%). Trajectory vs the recorded Nov-6 baseline: 5.3807 -> 5.87 at 1 GHz
+(+9.1%). Block-order was tried and dropped for this model (semi-block-major
+already; ambiguous/negative).
+**Remaining MiniCPM3 gap is prefill (-29.4% TTFT)**: host-only work cannot close
+it (NPU phase 1486.3 ms >= RKLLM's whole 1461.6), so it needs SDK M128/A16-C4
+register tiling for k=2560/4096/2304 (multi-week). Optional safe margin already
+built: `ONPU_MLA_PROJ_BLOCKED=1` (projection -35.5%, TTFT -165..-180 ms,
+bit-exact, default OFF).
+
 ## November 10, 2026 — ChatGLM3 decode qualified; MiniCPM3-4B is the remaining target
 
 ChatGLM3-6B decode now **beats local RKLLM bit-exactly**: soak-v18 (55 °C

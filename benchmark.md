@@ -1,5 +1,36 @@
 # Model Performance Benchmark
 
+## MiniCPM3-4B: decode reaches PARITY; prefill remains structurally behind — November 10, 2026
+
+After the session levers (submit merging 438 -> 312 ioctls/token, fast replay
+validation, the five MiniCPM3 host fusions + normative-width routing, and the
+MLA-projection retile), MiniCPM3 decode is at **parity with local RKLLM**:
+soak-minicpm3-v1 (55 °C cold start, n=3 pairs, 5 trials, 64 tokens, W8A8, all 64
+`generated_ids` bit-exact on every trial, gate checker PASS): oNPU **5.7024 tok/s
+/ 175.37 ms** vs RKLLM **5.7880 / 172.77 ms** — paired median ratio **0.9979
+(-0.21%)**, pairs 0.9849 / 0.9979 / 0.9988 (sd 0.0078). Within clock buckets oNPU
+is ahead in both: **1 GHz +0.10%** (n=4 vs 3) and **800 MHz +1.90%** (n=11 vs 12);
+the mixed-clock median is dragged down because oNPU's arm spends more trials in
+the throttled bucket (oNPU does more CPU host work per token).
+
+Trajectory: the recorded Nov-6 baseline was 5.3807 tok/s (2407 ms TTFT cohort);
+the current stack with the same recipe measures 5.65-5.72, and the full lever set
+**5.87 tok/s at 1 GHz (+9.1% vs recorded)**. Decode is no longer the deficit.
+
+**Prefill is the honest remaining gap: -29.4%** (oNPU/RKLLM TTFT ratio 0.7059 in
+the same soak; 2300-2413 ms vs 1461.6). The budget proves host-only work cannot
+close it: measured NPU prefill phase 1486.3 ms alone >= RKLLM's whole 1461.6 ms,
+so the only route is SDK-style M128/A16-C4 tiling (qualified for
+k in {512,896,1024,1536,2048}; MiniCPM3 needs 2560/4096/2304) — multi-week
+register work, not a quick win. See `analysis/minicpm3/prefill/PREFILL_BUDGET.md`
+§6 for the accepted NO-GO. A safe prefill margin exists meanwhile
+(`ONPU_MLA_PROJ_BLOCKED=1`: projection kernel -35.5%, projected TTFT -165..-180
+ms; default OFF, bit-exact).
+
+Artifacts: `analysis/minicpm3/` (recipe, decode decomposition, copy census, jit,
+prefill, host-fuse drop), `analysis/session3/minicpm3-soak/`, tree snapshot
+`patches/tg-exp-stream-minicpm3-20261110/`.
+
 ## ChatGLM3-6B decode now wins; one model remains — November 10, 2026
 
 **Status: 2 of the 3 tracked RKLLM target models are qualified in every phase

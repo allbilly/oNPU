@@ -1,0 +1,138 @@
+{
+ "reference_ids": [
+  59320,
+  0,
+  1345,
+  28191,
+  1377,
+  1358,
+  2017,
+  59320,
+  0,
+  1345,
+  59342,
+  1697,
+  1523,
+  5361,
+  1510,
+  1358,
+  59320,
+  59349,
+  59344,
+  59344,
+  59384,
+  26835,
+  12163,
+  2861,
+  23288,
+  12163,
+  59320,
+  72,
+  59320,
+  0,
+  1345,
+  17529,
+  9184,
+  1377,
+  1358,
+  59320,
+  59349,
+  59344,
+  59344,
+  59384,
+  2017,
+  59320,
+  0,
+  1345,
+  59342,
+  1697,
+  1523,
+  5361,
+  1510,
+  1358,
+  59320,
+  59349,
+  59344,
+  59344,
+  59384,
+  26835,
+  12163,
+  2861,
+  23288,
+  12163,
+  59320,
+  72,
+  59320,
+  0
+ ],
+ "recorded": {
+  "clean_cohort": {
+   "dir": "runs/clean-minicpm-onpu-20261106",
+   "median_decode_tps": 5.380740220098418,
+   "median_first_token_ms": 2407.172897947021,
+   "decode_submits_total_per_trial": 27594,
+   "decode_steps_per_trial": 63,
+   "submits_per_token": 438.0,
+   "trials": [
+    {
+     "index": 0,
+     "warmup": true,
+     "decode_tps": 1.6642349988021787,
+     "first_token_ms": 23153.042163001373
+    },
+    {
+     "index": 1,
+     "warmup": true,
+     "decode_tps": 5.536016966708824,
+     "first_token_ms": 15153.611573041417
+    },
+    {
+     "index": 2,
+     "warmup": true,
+     "decode_tps": 5.655258092329353,
+     "first_token_ms": 69985.2657369338
+    },
+    {
+     "index": 3,
+     "warmup": false,
+     "decode_tps": 4.446557749188441,
+     "first_token_ms": 2317.6077279495075
+    },
+    {
+     "index": 4,
+     "warmup": false,
+     "decode_tps": 5.430177005383923,
+     "first_token_ms": 2494.130018982105
+    },
+    {
+     "index": 5,
+     "warmup": false,
+     "decode_tps": 5.380740220098418,
+     "first_token_ms": 2407.172897947021
+    }
+   ]
+  },
+  "qsplit_cohort": {
+   "dirs": [
+    "runs/abba-minicpm-qsplit-A1",
+    "runs/abba-minicpm-qsplit-B1"
+   ],
+   "decode_tps_measured_arms": {
+    "A1": [
+     5.3066,
+     5.2974,
+     5.2784
+    ],
+    "B1": [
+     5.4113,
+     4.2997,
+     5.3396
+    ]
+   },
+   "pooled_medians_reported": {
+    "ttft_ms": 2300.373,
+    "decode_tps": 5.3089
+   }
+  }
+ }
+}

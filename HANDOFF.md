@@ -5,6 +5,27 @@ operational facts that are not in the code and not in `progress.md`.
 
 ## 0. Status in one paragraph
 
+**MiniCPM3-4B (2026-11-10).** Decode is now at PARITY: soak-minicpm3-v1 (55 °C
+cold start, n=3 pairs, 5 trials, 64 tokens, all ids bit-exact, gate checker PASS)
+oNPU **5.7024 tok/s / 175.37 ms** vs RKLLM **5.7880 / 172.77 ms**, paired median
+**0.9979 (-0.21%, sd 0.0078)**; within clock buckets oNPU leads (1 GHz +0.10%,
+800 MHz +1.90%). Path: recorded 5.3807 -> 5.87 tok/s at 1 GHz (+9.1%) via submit
+merging (438 -> 312 ioctls), fast replay validation, five host fusions + norm
+width routing, and the MLA-projection retile. **Prefill remains -29.4%** and is
+structurally blocked (host-only floor: measured NPU phase 1486.3 ms >= RKLLM's
+whole 1461.6 ms; needs SDK M128/A16-C4 tiling for k=2560/4096/2304). Evidence:
+`analysis/minicpm3/`, `analysis/session3/minicpm3-soak/`, snapshot
+`patches/tg-exp-stream-minicpm3-20261110/`.
+
+**Session-3 commits prepared (2026-11-10).** The oNPU series and the main-tree
+review branch `codex/decode-parity-20261110` (worktree `/home/orangepi/tg-commit`,
+base `3a1b2e1c9`) are ready; the 10-patch series is exported to
+`patches/tg-main-tree-20261110-commits/` and replay-validated. Nothing pushed;
+the dirty main working tree is untouched. Full map:
+`analysis/session3/GIT-COMMITS.md`.
+
+
+
 **2026-11-10 UPDATE — OBJECTIVE MET: oNPU IS FASTER THAN RKLLM.** soak-v17
 (55 °C cold start, n=3 pairs, 5 trials, 64 tokens, every id bit-exact): oNPU
 **5.1240–5.1275 tok/s (195.0–195.2 ms/token)** vs RKLLM **5.0350–5.0520
