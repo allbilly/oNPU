@@ -1,0 +1,75 @@
+{
+ "k": 4096,
+ "iters": 8,
+ "shapes": {
+  "2752": {
+   "n": 2752,
+   "k": 4096,
+   "MB_pair": 22.54,
+   "rounds": 4,
+   "pair_deltas_us": [
+    23.6,
+    22.9,
+    22.9,
+    19.4
+   ],
+   "two_submits_med_ms": 0.8798,
+   "one_submit_med_ms": 0.8579,
+   "two_submits_min_ms": 0.8783,
+   "one_submit_min_ms": 0.8556,
+   "delta_us": 22.9,
+   "merged_outputs_match_separate": true,
+   "A_match": true,
+   "B_match": true,
+   "predicted_per_submit_us": 34.6,
+   "per_task_prediction_us": 0.0,
+   "output_correct_vs_library": true
+  },
+  "8192": {
+   "n": 8192,
+   "k": 4096,
+   "MB_pair": 67.11,
+   "rounds": 4,
+   "pair_deltas_us": [
+    29.2,
+    22.3,
+    28.0,
+    21.9
+   ],
+   "two_submits_med_ms": 2.1476,
+   "one_submit_med_ms": 2.1214,
+   "two_submits_min_ms": 2.1431,
+   "one_submit_min_ms": 2.1208,
+   "delta_us": 25.2,
+   "merged_outputs_match_separate": true,
+   "A_match": true,
+   "B_match": true,
+   "predicted_per_submit_us": 34.6,
+   "per_task_prediction_us": 0.0,
+   "output_correct_vs_library": true
+  },
+  "24576": {
+   "n": 24576,
+   "k": 4096,
+   "MB_pair": 201.33,
+   "rounds": 4,
+   "pair_deltas_us": [
+    30.5,
+    34.3,
+    43.3,
+    38.1
+   ],
+   "two_submits_med_ms": 6.3297,
+   "one_submit_med_ms": 6.2936,
+   "two_submits_min_ms": 6.3291,
+   "one_submit_min_ms": 6.2903,
+   "delta_us": 36.2,
+   "merged_outputs_match_separate": true,
+   "A_match": true,
+   "B_match": true,
+   "predicted_per_submit_us": 34.6,
+   "per_task_prediction_us": 0.0,
+   "output_correct_vs_library": true
+  }
+ }
+}

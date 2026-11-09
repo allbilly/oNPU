@@ -1,0 +1,61 @@
+{
+ "engine": "onpu",
+ "tree": "/home/orangepi/tg-decode-all",
+ "tokens": 32,
+ "out": "/home/orangepi/oNPU/analysis/probes/domswitch-1",
+ "sampler": {
+  "samples": 10794,
+  "freq_share": {
+   "1000000000": 1.0
+  },
+  "load_mean": 100.0,
+  "load_nonzero_share": 1.0,
+  "load_max": 100
+ },
+ "env_over": {},
+ "extra_cli": [],
+ "trial_tps": [
+  4.678748831399715,
+  4.85344822241792
+ ],
+ "ids_match": true,
+ "ids": [
+  6181,
+  290,
+  267,
+  1603,
+  5611,
+  2116,
+  1580,
+  906,
+  3013,
+  30994,
+  918,
+  2,
+  353,
+  30910,
+  30943,
+  30940,
+  30940,
+  30969,
+  1930,
+  906,
+  3013,
+  30994,
+  1580,
+  6974,
+  422,
+  906,
+  3013,
+  30994,
+  906,
+  3013,
+  30994,
+  293
+ ],
+ "fused_blocks": 28,
+ "decode_submits": [
+  5301,
+  5301
+ ]
+}

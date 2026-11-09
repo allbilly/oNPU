@@ -1,0 +1,65 @@
+{
+ "engine": "onpu",
+ "tree": "/home/orangepi/tg-exp-stream",
+ "tokens": 32,
+ "out": "/home/orangepi/oNPU/analysis/probes/stack-func-1",
+ "sampler": {
+  "samples": 10083,
+  "freq_share": {
+   "1000000000": 1.0
+  },
+  "load_mean": 100.0,
+  "load_nonzero_share": 1.0,
+  "load_max": 100
+ },
+ "env_over": {
+  "ONPU_MERGE_SUBMITS": "2",
+  "ONPU_WIDE_RAW_SWIGLU_DECODE": "1",
+  "ONPU_DECODE_FUSED_QKV_ROPE": "1"
+ },
+ "extra_cli": [],
+ "trial_tps": [
+  4.998512338714113,
+  5.0456574560613925
+ ],
+ "ids_match": true,
+ "ids": [
+  6181,
+  290,
+  267,
+  1603,
+  5611,
+  2116,
+  1580,
+  906,
+  3013,
+  30994,
+  918,
+  2,
+  353,
+  30910,
+  30943,
+  30940,
+  30940,
+  30969,
+  1930,
+  906,
+  3013,
+  30994,
+  1580,
+  6974,
+  422,
+  906,
+  3013,
+  30994,
+  906,
+  3013,
+  30994,
+  293
+ ],
+ "fused_blocks": 28,
+ "decode_submits": [
+  3503,
+  3503
+ ]
+}

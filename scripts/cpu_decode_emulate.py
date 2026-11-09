@@ -159,18 +159,15 @@ def _emul_program_cached(out, payload, weight, rows: int, n: int, k: int, column
   name = f"rockchip_emul_int8_{rows}_{n}_{k}_{column_offset}_{payload_offset}"
   body = _MATMUL_BODY % {"nb": nb, "kb": kb, "n": n, "padded": padded}
   units = rows * nb
-  threads = min(4, max(1, units))
-  source = _THREAD_DECL + body + f"""typedef struct {{int *out;const signed char *act;const signed char *w;}} Work;
-typedef struct {{int begin,end;}} Range;
-static Work emul_work;static Range emul_range[4];
-static void *emul_worker(void *p) {{
-  Range *r=(Range*)p;emul_part(emul_work.out,emul_work.act,emul_work.w,r->begin,r->end);return (void*)0;
-}}
-void {name}(int *out,const unsigned char *payload,const signed char *weight) {{
-  const signed char *act=(const signed char*)(payload+{payload_offset}+{header});
-  const signed char *w=weight+((size_t){column_offset // 32}*{kb}*1024);
-  emul_work.out=out;emul_work.act=act;emul_work.w=w;
-  if({units}<64){{emul_part(out,act,w,0,{units});return;}}
+  # CPU_EMUL_SERIAL=1 runs the emulated matmuls single-threaded. The prefill graph
+  # makes hundreds of these calls while the tree's own parallel kernels also
+  # spawn/join threads; serial removes that interaction (diagnostic, default 0).
+  serial = bool(os.getenv("CPU_EMUL_SERIAL"))
+  if serial:
+    dispatch = f"emul_part(out,act,w,0,{units});"
+    decl = ""
+  else:
+    dispatch = f"""if({units}<64){{emul_part(out,act,w,0,{units});return;}}
   thread_t t[3];int created[3];
   for(int i=0;i<4;i++){{emul_range[i].begin={units}*i/4;emul_range[i].end={units}*(i+1)/4;}}
   for(int i=0;i<3;i++){{
@@ -178,7 +175,19 @@ void {name}(int *out,const unsigned char *payload,const signed char *weight) {{
     if(!created[i])emul_part(out,act,w,emul_range[i].begin,emul_range[i].end);
   }}
   emul_part(out,act,w,emul_range[3].begin,emul_range[3].end);
-  for(int i=0;i<3;i++)if(created[i])pthread_join(t[i],(void**)0);
+  for(int i=0;i<3;i++)if(created[i])pthread_join(t[i],(void**)0);"""
+    decl = """typedef struct {int *out;const signed char *act;const signed char *w;} Work;
+typedef struct {int begin,end;} Range;
+static Work emul_work;static Range emul_range[4];
+static void *emul_worker(void *p) {
+  Range *r=(Range*)p;emul_part(emul_work.out,emul_work.act,emul_work.w,r->begin,r->end);return (void*)0;
+}"""
+  source = (_THREAD_DECL if not serial else "typedef unsigned long size_t;") + body + decl + f"""
+void {name}(int *out,const unsigned char *payload,const signed char *weight) {{
+  const signed char *act=(const signed char*)(payload+{payload_offset}+{header});
+  const signed char *w=weight+((size_t){column_offset // 32}*{kb}*1024);
+  {("emul_work.out=out;emul_work.act=act;emul_work.w=w;" if not serial else "")}
+  {dispatch}
 }}"""
   inputs = (out, payload, weight)
   sink = UOp.sink(*inputs, arg=KernelInfo(name))
