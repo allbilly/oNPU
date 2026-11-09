@@ -19,6 +19,12 @@ ONPU_CPU_RMS_ALL_ROWS = ContextVar('ONPU_CPU_RMS_ALL_ROWS',0)
 # that launches a separate dequantize, query-rotary and key/value-store kernel
 # per layer. Default off: it is an opt-in A/B switch, prefill is unaffected.
 ONPU_DECODE_FUSED_QKV_ROPE = ContextVar('ONPU_DECODE_FUSED_QKV_ROPE',0)
+# One-token decode may fuse the activation quantisation of the attention output into the
+# attention kernel itself: the epilogue emits the INT8 payload + row scale that the output
+# projection would otherwise produce with a separate `rockchip_quantize` launch (and the
+# FP32 intermediate copy). Bit-exact: same attention arithmetic, same quantise source
+# order and scale. Default off: opt-in A/B switch.
+ONPU_CPU_ATTN_FUSE_Q8 = ContextVar('ONPU_CPU_ATTN_FUSE_Q8',0)
 
 @functools.cache
 def _matmul(out:UOp, lhs:UOp, rhs:UOp, m:int, n:int, k:int, cores:int, column_offset:int, row_offset:int=0,
@@ -340,6 +346,39 @@ class RockchipPreparedQKV:
     from tinygrad.llm.kernels.rockchip_qkv import prepare_qkv
     return prepare_qkv(self.projections.joint.npu(x),cache,self.qnorm,self.knorm,freqs,start,self.heads,self.eps,
                        rope_dim=self.rope_dim or 0)
+
+
+def install_attention_q8(block, config, *, pool, cpu_fast_softmax:bool) -> bool:
+  """Install the fused attention->INT8-activation hook on one decoder block. True when set.
+
+  One-token decode only: the attention kernel emits the activation payload + row scale of
+  its own output, so the output projection's `rockchip_quantize` launch (and the FP32
+  intermediate copy) disappears. The quantised bytes are identical to what that launch
+  would produce, so the projection output is bit-exact.
+  """
+  from tinygrad.llm.model import TransformerBlock
+  from tinygrad.llm.kernels.rockchip_int8 import RockchipInt8Linear
+  from tinygrad.runtime.support.rockchip_int8 import padded_depth
+  layer = getattr(block,'attn_output',None)
+  if (not isinstance(block,TransformerBlock) or config is None
+      or getattr(block,'decode_attention',None) is None
+      or not isinstance(layer,RockchipInt8Linear) or layer.shared_projection is not None
+      or getattr(layer,'k_parts',()) or getattr(layer,'_grouped_chunks',())
+      or len(layer.packed)!=1 or layer.decode_tile_columns!=layer.tile_columns
+      or layer.input_scale is not None or not 1<=layer.columns<=12288
+      or config.attn_head_gate or config.attn_output_gate):
+    return False
+  width = config.n_heads*config.head_dim
+  if layer.columns!=width or layer.depth!=width or padded_depth(layer.depth)!=width:
+    return False
+  from tinygrad.llm.kernels.rockchip_cpu import decode_attention_quant
+  from tinygrad.llm.kernels.rockchip_int8 import npu_from_quantized
+  block.decode_attention_quant = functools.partial(decode_attention_quant,pool=pool,fast_softmax=cpu_fast_softmax,
+                                                   score_scale=getattr(block,'attention_score_scale',None),
+                                                   window=config.sliding_window,
+                                                   softcap=getattr(config,'attn_logit_softcap',0.0))
+  layer.npu_from_quantized = functools.partial(npu_from_quantized,layer)
+  return True
 
 
 def install_prepared_qkv(block, config, *, fused_qkv:bool, fused_qkv_without_norm:bool, precision:str) -> bool:
@@ -925,6 +964,11 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
         if install_prepared_qkv(block,config,fused_qkv=fused_qkv,fused_qkv_without_norm=fused_qkv_without_norm,
                                 precision=precision):
           prepared_blocks += 1
+  attention_q8_blocks = 0
+  if cpu_attention and bool(ONPU_CPU_ATTN_FUSE_Q8):
+    for block in getattr(model,'blk',[]):
+      if install_attention_q8(block,getattr(block,'config',None),pool=pool,cpu_fast_softmax=cpu_fast_softmax):
+        attention_q8_blocks += 1
   head_gates=0
   for block in getattr(model,'blk',[]):
     if hasattr(block,'cpu_head_gate'):delattr(block,'cpu_head_gate')
@@ -1032,7 +1076,7 @@ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096,
           'k_split_layers':sum(bool(getattr(layer,'k_parts',())) for layer in layers),
           'grouped_split_layers':sum(getattr(layer,'grouped_weight',None) is not None for layer in layers),
           'batch_prefill':batch_prefill,
-          'cpu_attention_blocks':attention_blocks,'cpu_head_gate_blocks':head_gates,
+          'cpu_attention_blocks':attention_blocks,'cpu_attention_q8_blocks':attention_q8_blocks,'cpu_head_gate_blocks':head_gates,
           'npu_prefill_attention_blocks':npu_attention_blocks,
           'cpu_recurrent_scan':recurrent_blocks>0,'cpu_recurrent_blocks':recurrent_blocks,
           'cpu_gdn_direct_decode':bool(recurrent_blocks and ONPU_GDN_DIRECT_DECODE),

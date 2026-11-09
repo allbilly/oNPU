@@ -322,6 +322,12 @@ class TransformerBlock(FFNBlock):
        (prepared:=getattr(self,'prepared_qkv',None)) is not None and prepared.enabled(x):
       q,assigned_kv = prepared(x,start_pos,self.cache_kv,self.freqs_cis)
       B,T,_ = x.shape
+      # Optional: the decode attention kernel can emit the INT8 activation payload of its
+      # own output, letting the output projection skip its quantise launch (bit-exact).
+      if resolve(T==1) and (quantize_attn:=getattr(self,'decode_attention_quant',None)) is not None \
+         and (prequant:=getattr(self.attn_output,'npu_from_quantized',None)) is not None:
+        payload,activation_scales = quantize_attn(q,assigned_kv,start_pos+T)
+        return prequant(payload,activation_scales,batch=B,tokens=T)
       # The prepared graph also serves one-token decode, where the specialized
       # decode attention kernel (worker pool + GQA head fusion) is required.
       attention = self.decode_attention if resolve(T==1) else self.prefill_attention
@@ -347,6 +353,11 @@ class TransformerBlock(FFNBlock):
     assigned_kv = Tensor(self.cache_kv.uop.after(store))
     if (not self.config.attn_logit_softcap or self.attention_logit_softcap==self.config.attn_logit_softcap) and B==1 and \
        (attention:=(self.decode_attention if resolve(T==1) else self.prefill_attention)) is not None:
+      if resolve(T==1) and (quantize_attn:=getattr(self,'decode_attention_quant',None)) is not None \
+         and (prequant:=getattr(self.attn_output,'npu_from_quantized',None)) is not None \
+         and not self.config.attn_head_gate and not self.config.attn_output_gate:
+        payload,activation_scales = quantize_attn(q,assigned_kv,start_pos+T)
+        return prequant(payload,activation_scales,batch=B,tokens=T)
       attn = attention(q,assigned_kv,start_pos+T)
       if self.config.attn_head_gate:attn = self._apply_head_gate(attn,x)
       attn = attn.transpose(1,2).reshape(B,T,-1)

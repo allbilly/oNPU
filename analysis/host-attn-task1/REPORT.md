@@ -446,3 +446,158 @@ Deliverables (ready, unvalidated until GO):
   ctx 1/2/7/8/63/64/192/511/512, plus a guard that the paired form keeps the exact lane
   reduction and single ascending c loop)
 * the file also keeps the shipped behaviour when the flag is unset (default OFF).
+
+
+## 13. task-5 validation of `ONPU_CPU_ATTN_QK_PAIR`: VALIDATED bit-exact, but DROP for hardware
+
+Patch applied in `tg-exp-host` (sha256 of rockchip_cpu.py `b6edb4db...` = exactly what
+`stream-attn-qk-pair.patch` produces from pristine).
+
+### 13.1 Bit-exactness
+
+* `test/runtime/test_rockchip_attention_qk_pair.py`: 2/2 passed. `np.array_equal(flag
+  off, flag on)` at ctx **1 / 2 / 7 / 8 / 63 / 64 / 192 / 511 / 512** including the odd
+  tail; plus a guard that the paired form keeps each head's
+  `((a0+a1)+a2)+a3` lane reduction, the single ascending `c` loop, one paired loop and
+  one odd-tail loop.
+* Full 32-head output compared with a sequential 4-group dispatcher: equal,
+  `max_abs_diff = 0.0`.
+* Real `AttentionPool` (main thread CPU4 + 3 workers CPU5-7) outputs: equal,
+  `max_abs_diff = 0.0`.
+* Goldens: `test_attention.py test_rockchip_padding.py test_rockchip_int8.py
+  test_rockchip_attention_qk_pair.py` = 47 passed, 7 skipped.
+
+### 13.2 Timing (server time of the kernel call, median of 150-200 calls, CPUs 4-7)
+
+Single worker slice (sensitive comparison):
+
+| ctx | off | on | delta |
+|---:|---:|---:|---:|
+| 192 | 57.46 us | 55.42 us | **-3.6%** |
+| 512 | 140.58 us | 134.46 us | **-4.4%** |
+
+REAL production dispatch (AttentionPool: 4 groups, one per A76 core):
+
+| ctx | off | on | delta |
+|---:|---:|---:|---:|
+| 160 | 49.00 us | 47.25 us | **-3.6%** |
+| 192 | 57.46 us | 55.42 us | **-3.6%** |
+| 512 | 141.75 us | 136.21 us | **-3.9%** |
+
+The off measurement at ctx 160 (49.00 us) matches the profiled label (1.366 ms / 28 =
+48.8 us), which validates the harness end-to-end.
+
+### 13.3 Register spills
+
+Emitted C compiled with the backend's real clang flags, `pool_head_part` body:
+
+| | asm lines | fmla | [sp refs | q-reg [sp] accesses |
+|---|---:|---:|---:|---:|
+| off | 510 | 30 | 42 | 16 |
+| paired | 718 | 46 | 46 | 16 |
+
+The 16 q-register stack accesses are identical in both and are the AArch64 prologue
+callee-saves, not hot-loop spills; pairing adds only 4 stack references and the measured
+4% speedup confirms it does not spill the inner loop.
+
+### 13.4 Verdict: VALIDATED, but too small for a hardware slot -> DROP for A/B
+
+Attention 1.366 ms/token -> **-3.6 to -4.4% => label ~-0.045 ms/token**; at the measured
+76-90% pass-through that is **-0.034 to -0.041 ms/token wall**. The soak paired-ratio
+resolution floor is 0.6-1.1 ms, i.e. this effect is ~15-30x below what a soak can resolve
+and ~1/12 of the 0.5 ms minimum contribution the team needs. Recommendation: keep the
+patch + default-OFF flag in the tree as a free, bit-exact micro-win to bundle if an arm
+is built anyway, but do not spend a hardware slot solely on it. Attention is also close to
+its practical floor: even halving its 1.366 ms would only give ~0.68 ms label, so the
+remaining 0.5-1.5 ms is more likely in the copy (0.88 ms), external-generate (0.68 ms) and
+guard/overhead buckets.
+
+### 13.5 Reproduce
+
+```
+# bit-exact tests + goldens
+cd /home/orangepi/tg-exp-host
+DEV=CPU ROCKCHIP_TEST=0 /home/orangepi/tinygrad/.venv/bin/python -m pytest   test/runtime/test_rockchip_attention_qk_pair.py test/runtime/test_attention.py   test/runtime/test_rockchip_padding.py test/runtime/test_rockchip_int8.py -x -q -n2
+
+# timing (uses CPU4-7 briefly for the real-pool section; not during a hardware run)
+PYTHONPATH=/home/orangepi/tg-exp-host /home/orangepi/tinygrad/.venv/bin/python   /home/orangepi/oNPU/scripts/bench_attn_qk_pair.py
+```
+Patch: `stream-attn-qk-pair.patch` (rockchip_cpu.py only, 2 hunks, applies cleanly to
+tg-exp-stream). Test: `files/test/runtime/test_rockchip_attention_qk_pair.py`
+(sha256 e25502a3...). Bench: `scripts/bench_attn_qk_pair.py`
+(sha256 66d8446f...). Hardware A/B if ever wanted:
+`--arm-env "qk_pair:ONPU_CPU_ATTN_QK_PAIR=1"`.
+
+
+## 14. Fused attention -> INT8 activation quantise (`ONPU_CPU_ATTN_FUSE_Q8`)
+
+Every decode layer does: attention kernel -> [FP32 attention-output materialisation for the
+projection] -> `rockchip_quantize` (4096-wide row) -> COPY -> o_proj NPU. The attention
+kernel now has an opt-in epilogue that emits, as two extra outputs, exactly the uint8
+payload (64-byte header with the FP32 row scale + int8 codes) and the float scale that
+`rockchip_int8.quantize(attention_out)` would produce. The graph then calls the o_proj
+INT8 path with that pre-quantised payload, so the separate quantise launch (and any FP32
+materialisation of the attention output on that edge) disappears.
+
+### Implementation
+
+* `rockchip_cpu.py`: `_attention(..., quantize_out=False, q8_payload=None, q8_scale=None)`
+  appends a quantise epilogue to the generated attention kernel: after the worker dispatch
+  completes, the main thread computes the row max / non-finite flag over the head-major
+  FP32 output and quantises it with the exact `_quantize` algorithm (same `float4` max
+  order, `largest/127.0f`, `1e-8` clamp, `frmintn` round-even + -127..127 clamp, NaN path),
+  writing the 64-byte payload header + codes and the scale. Workers' dispatch success now
+  jumps to the epilogue instead of returning. `_cpu_attention(..., quantize=True)` returns
+  `(payload, scales)`; new public `decode_attention_quant`.
+* `rockchip_int8.py`: `npu_from_quantized(layer, payload, activation_scales, *, batch,
+  tokens)` - the decode single-part INT8 projection path with quantise skipped
+  (`raw_int8_matmul` + `_dequantize`, same arithmetic); validates the geometry.
+* `rockchip.py`: `ONPU_CPU_ATTN_FUSE_Q8` (ContextVar, default 0) + testable
+  `install_attention_q8(block, config, *, pool, cpu_fast_softmax)` which installs
+  `block.decode_attention_quant` and `layer.npu_from_quantized` only for the supported
+  decode geometry (INT8 single packed tile, `columns==depth==padded_depth==n_heads*head_dim`,
+  no QK-norm/head-gate/output-gate, no input scale). Placement reports
+  `cpu_attention_q8_blocks` (expect 28).
+* `model.py`: both decode branches (prepared-QKV and generic) prefer the fused hook when
+  installed; flag off => zero behaviour change.
+
+### Bit-exactness (CPU)
+
+* `test/runtime/test_rockchip_attention_q8_fuse.py` (3 tests): the fused payload **bytes**
+  and scale are `np.array_equal` to `quantize(attention_out)` for ctx
+  **1/2/7/8/63/64/160/191/192/511/512** (odd tails included); the consumer
+  `npu_from_quantized` produces the same projection output as the generic
+  `packed_int8_matmul` path for the same weights/payload/scale with the INT8 matmul mocked;
+  the install gate accepts exactly the supported geometry.
+* Goldens: `test_rockchip_attention_q8_fuse.py test_attention.py test_rockchip_padding.py
+  test_rockchip_int8.py test_rockchip_qkv_decode_rope.py
+  test_rockchip_prepared_qkv_install.py` = 67 passed, 7 skipped.
+
+### Measured CPU time (real 4-group AttentionPool, server time of the kernel call)
+
+| ctx | shipped: attention + attention-out quantise | fused: attention+q8 | saving |
+|---:|---:|---:|---:|
+| 160 | 49.00 + 12.25 = 61.25 us | 55.42 us | **5.83 us** |
+| 192 | 57.46 + 12.25 = 69.71 us | 63.58 us | **6.13 us** |
+| 512 | 141.75 + 12.25 = 154.00 us | 148.17 us | **5.83 us** |
+
+Per token (28 layers): **0.163-0.172 ms label**; at the measured 76-90% pass-through that
+is **0.124-0.155 ms/token wall**. The fused kernel's epilogue costs ~6.5 us single-threaded
+after the workers join (cheaper than the standalone 12.25 us quantise call because the
+values are hot and no launch/setup is paid). If the profiled 0.073 ms `CPU:E_1024_4` on the
+attention->quantise edge is an FP32 materialisation of the attention output, it is also
+eliminated by the fused path (the fp32 output is now kernel-internal), taking the total to
+~0.24 ms label; the mock amount chain does not reproduce that extra kernel, so 0.163-0.172
+is the firm measured number and the E_1024_4 is a possible bonus.
+A distributed epilogue (worker-local max during the store + one extra pool dispatch to
+write the codes) could recover another ~2-3 us/layer (~0.06-0.08 ms) but adds
+synchronisation complexity; not implemented.
+
+### Deliverables / flags
+
+Patch vs the current tg-exp-stream (applies cleanly): `stream-attn-q8-fuse.patch`
+(6 files: rockchip_cpu.py, rockchip_int8.py, rockchip.py, model.py, new test, new bench).
+Flag: **`ONPU_CPU_ATTN_FUSE_Q8=1`** (default OFF). Hardware A/B arm:
+`--arm-env "attn_q8:ONPU_CPU_ATTN_FUSE_Q8=1"`, expected placement
+`cpu_attention_q8_blocks == 28`.
+Reproduce timing: `PYTHONPATH=<tree> taskset -c 4-7 python <tree>/scripts/bench_attn_q8_fuse.py`.

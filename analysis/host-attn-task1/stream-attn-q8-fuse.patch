@@ -1,0 +1,652 @@
+diff -ruN a/scripts/bench_attn_q8_fuse.py b/scripts/bench_attn_q8_fuse.py
+--- a/scripts/bench_attn_q8_fuse.py	1970-01-01 08:00:00.000000000 +0800
++++ b/scripts/bench_attn_q8_fuse.py	2026-11-10 03:11:28.746314058 +0800
+@@ -0,0 +1,89 @@
++#!/usr/bin/env python3
++"""Measure the fused attention->INT8-activation quantise against the shipped 3-launch chain.
++
++Reproduces the decode attention call exactly (per=8 head slice, tile=2, fast softmax) on
++the real 4-group AttentionPool (main thread on CPU4 + 3 worker threads on CPU5-7) and
++compares, per call at ctx 160/192/512:
++
++  shipped: rockchip_cpu_attention  +  contiguous FP32 copy (E_1024_4)  +  rockchip_quantize
++  fused:   rockchip_cpu_attention_q8 (attention + quantise epilogue in one kernel)
++
++Server time of each kernel invocation is measured (Python/graph build excluded).
++
++  PYTHONPATH=<tree> taskset -c 4-7 /home/orangepi/tinygrad/.venv/bin/python \
++      <tree>/scripts/bench_attn_q8_fuse.py
++"""
++import ctypes, json, statistics, time
++import numpy as np
++from tinygrad import Tensor
++from tinygrad.device import Device, TinyELF
++from tinygrad.helpers import Context, round_up
++import tinygrad.engine.realize as R
++from tinygrad.llm.kernels import rockchip_cpu as rcpu
++from tinygrad.llm.kernels.rockchip_cpu import _cpu_attention, _renderer
++from tinygrad.llm.kernels.rockchip_int8 import quantize
++from tinygrad.llm.kernels.rockchip_pool import AttentionPool
++
++HEADS, KV, DIM, CONTEXT = 32, 2, 128, 512
++CTXS = (160, 192, 512)
++
++
++def capture_run(build, n=150):
++  """Build `build()` (returns a tensor), realise it, then time its kernel call(s).
++
++  Returns {'total': median_us, 'kernels': [median_us per kernel, in call order]}.
++  """
++  recorded = []
++  original = R.get_runtime
++  def wrapper(device, ast, cache=True):
++    rt = original(device, ast, cache)
++    def w(*a, **k):
++      recorded.append((rt, a, k)); return rt(*a, **k)
++    return w
++  R.get_runtime = wrapper
++  try:
++    out = build(); out.realize()
++  finally:
++    R.get_runtime = original
++  medians = []
++  for rt, a, k in recorded:
++    for _ in range(10): rt(*a, **k)
++    samples = []
++    for _ in range(n):
++      t0 = time.perf_counter(); rt(*a, **k); samples.append((time.perf_counter() - t0) * 1e6)
++    medians.append(statistics.median(samples))
++  return {'kernels': [round(m, 2) for m in medians], 'total': round(sum(medians), 2)}
++
++
++def main():
++  rng = np.random.default_rng(11)
++  q = Tensor(rng.normal(0, .8, (1, HEADS, 1, DIM)).astype(np.float32), device='CPU').realize()
++  cache = Tensor(rng.normal(0, .5, (2, 1, KV, CONTEXT, DIM)).astype(np.float16), device='CPU').realize()
++  out = {'shipped_us': {}, 'fused_us': {}, 'saving_us': {}}
++  with AttentionPool() as pool:
++    address = pool.address
++    for ctx in CTXS:
++      def attention():
++        with Context(ONPU_CPU_DECODE_POOL=1):
++          return _cpu_attention(q, cache, ctx, True, pool=address, fast_softmax=True)
++      attn = attention().realize()          # build the dependency once, outside the timed captures
++      # Reproduce the model chain exactly: the attention output is transposed/reshaped and
++      # then quantized, so the quantise call itself schedules the FP32 contiguous copy that
++      # the profile shows as CPU:E_1024_4 followed by CPU:rockchip_quantize.
++      flat = attn.transpose(1, 2).reshape(1, 1, -1).reshape(-1, HEADS*DIM)
++      def quant():
++        return quantize(flat, HEADS*DIM)[0]
++      def fused():
++        with Context(ONPU_CPU_DECODE_POOL=1):
++          return _cpu_attention(q, cache, ctx, True, pool=address, fast_softmax=True, quantize=True)[0]
++      shipped = {'attention': capture_run(attention), 'attention_out_quantize': capture_run(quant)}
++      fused_us = capture_run(fused)
++      shipped_total = round(sum(v['total'] for v in shipped.values()), 2)
++      out['shipped_us'][str(ctx)] = {'parts': shipped, 'total': shipped_total}
++      out['fused_us'][str(ctx)] = fused_us
++      out['saving_us'][str(ctx)] = round(shipped_total - fused_us['total'], 2)
++  print(json.dumps(out, indent=1))
++
++
++if __name__ == '__main__':
++  main()
+diff -ruN a/test/runtime/test_rockchip_attention_q8_fuse.py b/test/runtime/test_rockchip_attention_q8_fuse.py
+--- a/test/runtime/test_rockchip_attention_q8_fuse.py	1970-01-01 08:00:00.000000000 +0800
++++ b/test/runtime/test_rockchip_attention_q8_fuse.py	2026-11-10 03:11:28.746314058 +0800
+@@ -0,0 +1,159 @@
++"""Bit-exactness of the fused attention -> INT8 activation quantise (ONPU_CPU_ATTN_FUSE_Q8).
++
++The decode attention kernel can emit, as a second phase, exactly the payload + row scale
++that `rockchip_int8.quantize(attention_out)` would produce. That removes one launch
++(`rockchip_quantize`) plus the FP32 intermediate copy from every layer. These tests pin:
++
++  1. payload bytes and scale are IDENTICAL to the current two-kernel chain, for even, odd
++     and tiny prefix lengths (the odd tail and the initial context are the risky cases);
++  2. the consumer (`npu_from_quantized`) produces the same projection output as the
++     generic `packed_int8_matmul` path for the same weights/payload (with the INT8 matmul
++     mocked, since no NPU is allowed here);
++  3. `install_attention_q8` installs the hooks only for the supported decode geometry.
++
++No NPU and no hardware benchmarks are used.
++"""
++import ctypes, unittest
++from types import SimpleNamespace
++from unittest import mock
++import numpy as np
++from tinygrad import Tensor, dtypes
++from tinygrad.device import Device, TinyELF
++from tinygrad.helpers import Context
++from tinygrad.llm.kernels import rockchip_cpu as rcpu
++from tinygrad.llm.kernels import rockchip_int8 as rint8
++from tinygrad.llm.kernels.rockchip_cpu import _cpu_attention, _renderer
++from tinygrad.llm.kernels.rockchip_int8 import RockchipInt8Linear, npu_from_quantized, packed_int8_matmul, quantize
++
++HEADS, KV, DIM, CONTEXT = 32, 2, 128, 512
++# Single-threaded stand-in for the worker pool: runs all four head slices in order.
++FAKE_POOL = 'int pool4(void(*fn)(void**,int,int),void**a,int t){for(int w=0;w<4;w++)fn(a,t,w);return 0;}'
++_KEEP: list = []
++
++
++def pool_address() -> int:
++  renderer = _renderer()
++  program = Device['CPU'].runtime(TinyELF(renderer.compiler.compile_cached(FAKE_POOL), 'pool4_q8', renderer.target, ()))
++  _KEEP.append(program)
++  return ctypes.cast(program.fxn, ctypes.c_void_p).value
++
++
++class TestAttentionQ8Fuse(unittest.TestCase):
++  @classmethod
++  def setUpClass(cls):
++    cls.pool = pool_address()
++    rng = np.random.default_rng(20261118)
++    cls.q = Tensor(rng.normal(0, .8, (1, HEADS, 1, DIM)).astype(np.float32), device='CPU').realize()
++    cls.cache = Tensor(rng.normal(0, .5, (2, 1, KV, CONTEXT, DIM)).astype(np.float16), device='CPU').realize()
++
++  def chain(self, ctx: int):
++    """The shipped chain: attention -> (fp32 output) -> quantize."""
++    with Context(ONPU_CPU_DECODE_POOL=1):
++      attn = _cpu_attention(self.q, self.cache, ctx, True, pool=self.pool, fast_softmax=True)
++      attn.realize()
++      payload, scale = quantize(attn.reshape(1, HEADS*DIM), HEADS*DIM)
++      Tensor.realize(payload, scale)
++    return payload, scale
++
++  def fused(self, ctx: int):
++    with Context(ONPU_CPU_DECODE_POOL=1):
++      payload, scale = _cpu_attention(self.q, self.cache, ctx, True, pool=self.pool, fast_softmax=True, quantize=True)
++      Tensor.realize(payload, scale)
++    return payload, scale
++
++  def test_fused_payload_and_scale_are_bit_exact(self):
++    for ctx in (1, 2, 7, 8, 63, 64, 160, 191, 192, 511, 512):
++      ref_payload, ref_scale = self.chain(ctx)
++      payload, scale = self.fused(ctx)
++      # The payload is a raw buffer: a 64-byte header (scale) followed by int8 codes.
++      np.testing.assert_array_equal(ref_payload.numpy().view(np.uint8), payload.numpy().view(np.uint8),
++                                    err_msg=f'payload differs at ctx={ctx}')
++      np.testing.assert_array_equal(ref_scale.numpy(), scale.numpy(), err_msg=f'scale differs at ctx={ctx}')
++
++  def test_fused_q8_is_bit_exact_with_qk_pair_enabled(self):
++    """Both default-off micro-wins must compose: paired QK loop + quantise epilogue."""
++    for ctx in (7, 160, 192):
++      rcpu._decode_head_slice.cache_clear(); rcpu._attention.cache_clear()
++      with Context(ONPU_CPU_DECODE_POOL=1, ONPU_CPU_ATTN_QK_PAIR=0):
++        attn = _cpu_attention(self.q, self.cache, ctx, True, pool=self.pool, fast_softmax=True)
++        attn.realize()
++        ref_payload, ref_scale = quantize(attn.reshape(1, HEADS*DIM), HEADS*DIM)
++        Tensor.realize(ref_payload, ref_scale)
++      rcpu._decode_head_slice.cache_clear(); rcpu._attention.cache_clear()
++      with Context(ONPU_CPU_DECODE_POOL=1, ONPU_CPU_ATTN_QK_PAIR=1):
++        payload, scale = _cpu_attention(self.q, self.cache, ctx, True, pool=self.pool, fast_softmax=True, quantize=True)
++        Tensor.realize(payload, scale)
++      np.testing.assert_array_equal(ref_payload.numpy().view(np.uint8), payload.numpy().view(np.uint8),
++                                    err_msg=f'payload differs with qk-pair at ctx={ctx}')
++      np.testing.assert_array_equal(ref_scale.numpy(), scale.numpy(), err_msg=f'scale differs with qk-pair at ctx={ctx}')
++
++  def _fake_layer(self):
++    layer = object.__new__(RockchipInt8Linear)
++    layer.shared_projection = None
++    layer.k_parts = ()
++    layer._grouped_chunks = ()
++    layer.input_scale = None
++    layer.columns = layer.depth = 4096
++    layer.tile_columns = layer.decode_tile_columns = 24576
++    layer.bias = None
++    # INT8 packed weight tile as `packed_int8_matmul` validates it; the matmul itself is mocked.
++    weight = SimpleNamespace(device='ROCKCHIP', dtype=dtypes.int8, ndim=4, shape=(128, 128, 32, 32))
++    layer.packed = [weight]
++    layer.scales = [Tensor(np.full(4096, 0.001, dtype=np.float32), device='CPU').realize()]
++    return layer
++
++  def test_npu_from_quantized_matches_generic_path(self):
++    layer = self._fake_layer()
++    rng = np.random.default_rng(7)
++    dense = Tensor(rng.normal(0, 1.3, (1, 4096)).astype(np.float32), device='CPU').realize()
++
++    def fake_raw(payload, weight, rows, columns, column_offset=0, **kwargs):
++      # Deterministic INT8-matmul stand-in: the NPU is not allowed here.
++      codes = payload.numpy().view(np.uint8)[64:].view(np.int8).astype(np.int32)
++      return Tensor(codes.reshape(rows, columns), device='CPU').realize()
++
++    payload, scale = quantize(dense, 4096)
++    Tensor.realize(payload, scale)
++    with mock.patch.object(rint8, 'raw_int8_matmul', fake_raw):
++      generic = packed_int8_matmul(dense, layer.packed[0], layer.scales[0], 4096)
++      generic.realize()
++      fused = npu_from_quantized(layer, payload, scale, batch=1, tokens=1)
++      fused.realize()
++    # npu_from_quantized returns the projection in the attention-output shape (1,1,4096);
++    # packed_int8_matmul returns the flat (1,4096) row that npu() reshapes.
++    np.testing.assert_array_equal(generic.numpy(), fused.numpy().reshape(1, 4096))
++
++  def test_install_gate(self):
++    from tinygrad.llm.model import TransformerBlock
++    from tinygrad.llm.kernels.rockchip import install_attention_q8
++
++    def block(**over):
++      layer = self._fake_layer()
++      layer.npu_from_quantized = None
++      config = SimpleNamespace(n_heads=32, head_dim=128, attn_head_gate=False, attn_output_gate=False,
++                               sliding_window=None, attn_logit_softcap=0.0)
++      values = {'config': config, 'attn_output': layer, 'decode_attention': object()}
++      values.update(over)
++      blk = object.__new__(TransformerBlock)
++      for name, value in values.items(): setattr(blk, name, value)
++      return blk
++
++    ok = block()
++    self.assertTrue(install_attention_q8(ok, ok.config, pool=1, cpu_fast_softmax=True))
++    self.assertTrue(callable(ok.decode_attention_quant))
++    self.assertTrue(callable(ok.attn_output.npu_from_quantized))
++
++    # every unrelated condition must keep the generic path
++    for name, blk in (
++        ('no decoder attention hook', block(decode_attention=None)),
++        ('output gate', block(config=SimpleNamespace(n_heads=32, head_dim=128, attn_head_gate=False, attn_output_gate=True,
++                                                     sliding_window=None, attn_logit_softcap=0.0))),
++        ('head gate', block(config=SimpleNamespace(n_heads=32, head_dim=128, attn_head_gate=True, attn_output_gate=False,
++                                                   sliding_window=None, attn_logit_softcap=0.0))),
++        ('not an int8 output layer', block(attn_output=SimpleNamespace())),
++    ):
++      self.assertFalse(install_attention_q8(blk, blk.config, pool=1, cpu_fast_softmax=True), name)
++
++
++if __name__ == '__main__':
++  unittest.main()
+diff -ruN a/tinygrad/llm/kernels/rockchip_cpu.py b/tinygrad/llm/kernels/rockchip_cpu.py
+--- a/tinygrad/llm/kernels/rockchip_cpu.py	2026-11-10 03:11:28.712981185 +0800
++++ b/tinygrad/llm/kernels/rockchip_cpu.py	2026-11-10 03:11:28.722981047 +0800
+@@ -2,7 +2,7 @@
+ import functools, math, platform
+ from dataclasses import replace
+ from tinygrad import Tensor, dtypes
+-from tinygrad.helpers import ContextVar, Target, getenv
++from tinygrad.helpers import ContextVar, Target, getenv, round_up
+ from tinygrad.renderer.cstyle import ClangRenderer
+ from tinygrad.llm.kernels.rockchip_shared_pool import shared_program
+ from tinygrad.llm.kernels.rockchip_padding import ONPU_ZERO_PAD_VIEWS, capacity_input, mark_zero_tail
+@@ -237,7 +237,8 @@
+                rows:UOp|None=None, max_rows:int=1, static_length:int|None=None, blocked_rows:bool=True,
+                query_rows:int|None=None, channel_tile:int=0, decode_grouped:bool=True, pool:int|None=None,
+                fast_softmax:bool=False, score_scale:float|None=None, window:int=0, softcap:float=0.0, token_major:bool=False,
+-               small_kv_pool:bool=False) -> UOp:
++               small_kv_pool:bool=False, quantize_out:bool=False, q8_payload:UOp|None=None, q8_scale:UOp|None=None) -> UOp:
++  if quantize_out and max_rows!=1: raise ValueError('Fused activation quantise requires one query row')
+   if query_rows is None:
+     query_rows = 8 if max_rows>=64 and (dim==128 and context<=1024 or dim==64 and context>=4096) else 4
+   parallel = max_rows>=16 and heads>=4
+@@ -278,7 +279,7 @@
+                           per=slice_per,hlo='lo',hhi='hi')}
+     }}'''
+     dispatch = f'''if(total>={1024 if kv_heads<4 and not small_kv_pool else 16}){{void *args[4]={{out,(void*)query,(void*)cache,0}};
+-      if(!((int(*)(void(*)(void**,int,int),void**,int)){pool}ULL)(pool_head_part,args,total))return;
++      if(!((int(*)(void(*)(void**,int,int),void**,int)){pool}ULL)(pool_head_part,args,total)){{ {'goto q8_out;' if quantize_out else 'return;'} }}
+     }}attention_part(out,query,cache,total,active_rows,0,{heads});'''
+   elif pool is not None and max_rows==1 and (kv_heads>=4 or kv_heads>=2 and (context>=4096 or small_kv_pool)):
+     declarations += f'''static void pool_part(void **args,int total,int group) {{
+@@ -286,14 +287,14 @@
+                      ({kv_heads}*(group+1)/4)*{heads//kv_heads});
+     }}'''
+     dispatch = f'''if(total>={1024 if kv_heads<4 and not small_kv_pool else 16}){{void *args[4]={{out,(void*)query,(void*)cache,0}};
+-      if(!((int(*)(void(*)(void**,int,int),void**,int)){pool}ULL)(pool_part,args,total))return;
++      if(!((int(*)(void(*)(void**,int,int),void**,int)){pool}ULL)(pool_part,args,total)){{ {'goto q8_out;' if quantize_out else 'return;'} }}
+     }}attention_part(out,query,cache,total,active_rows,0,{heads});'''
+   elif pool is not None and parallel:
+     declarations += f'''static void pool_prefill_part(void **args,int total,int group) {{
+       attention_part(args[0],args[1],args[2],total,*(const int*)args[3],{heads}*group/4,{heads}*(group+1)/4);
+     }}'''
+     dispatch = f'''if(active_rows>=16){{void *args[4]={{out,(void*)query,(void*)cache,(void*)&active_rows}};
+-      if(!((int(*)(void(*)(void**,int,int),void**,int)){pool}ULL)(pool_prefill_part,args,total))return;
++      if(!((int(*)(void(*)(void**,int,int),void**,int)){pool}ULL)(pool_prefill_part,args,total)){{ {'goto q8_out;' if quantize_out else 'return;'} }}
+     }}{dispatch}'''
+   cap_source = ''
+   if softcap:
+@@ -304,20 +305,53 @@
+       float4 y=rockchip_exp2_vector((float4)(value*{coefficient.hex()}f));
+       return (2.0f/(1.0f+y[0])-1.0f)*{float(softcap).hex()}f;
+     }}'''
++  # Optional fused activation quantise (one-row decode only): the attention epilogue turns
++  # the head-major FP32 output in `out` into exactly the payload + scales that
++  # `rockchip_int8.quantize` would produce, so the o_proj can skip its quantize launch.
++  q8_decl, q8_sig, q8_phase, q8_goto = '', '', '', 'return;'
++  if quantize_out:
++    from tinygrad.llm.kernels.rockchip_int8 import _quantize_vector_source   # lazy: that module imports this one
++    n8 = heads*max_rows*dim
++    header8 = round_up(4,64)
++    q8_decl = (f'typedef unsigned uint4 __attribute__((aligned(4),ext_vector_type(4)));\n  '
++               +_quantize_vector_source())
++    q8_sig = 'unsigned char *q8_out,float *q8_scale,'
++    q8_goto = 'goto q8_out;'
++    q8_phase = f'''q8_out:
++    {{
++      const int q8n={n8};float4 maximum8={{0}};uint4 bad8={{0}};int i8=0;
++      for(;i8+3<q8n;i8+=4){{float4 v=*(const float4*)(out+i8);uint4 bits=*(const uint4*)(out+i8);
++        bad8|=(bits&(uint4)0x7f800000)==(uint4)0x7f800000;
++        float4 a8=v>=(float4)0?v:-v;maximum8=a8>maximum8?a8:maximum8;}}
++      float largest8=maximum8[0];for(int j=1;j<4;j++)if(maximum8[j]>largest8)largest8=maximum8[j];
++      int invalid8=__builtin_reduce_or(bad8)!=0;
++      for(;i8<q8n;i8++){{unsigned bits8=*((const unsigned*)(out+i8));invalid8|=(bits8&0x7f800000)==0x7f800000;
++        float a8=__builtin_fabsf(out[i8]);if(a8>largest8)largest8=a8;}}
++      float scale8=largest8/127.0f;if(scale8<1e-8f)scale8=1e-8f;
++      float *header_ptr=(float*)q8_out;header_ptr[0]=q8_scale[0]=invalid8?__builtin_nanf(""):scale8;
++      for(int k=4;k<{header8};k++)q8_out[k]=0;
++      float inverse8=1.0f/scale8;signed char *codes8=(signed char*)(q8_out+{header8});
++      for(i8=0;i8+3<q8n;i8+=4){{float4 value8=invalid8?(float4)0:*(const float4*)(out+i8);
++        *(char4*)(codes8+i8)=rockchip_quantize_vector(value8,inverse8);}}
++      for(;i8<q8n;i8++){{float q8v=invalid8?0:__builtin_nearbyintf(out[i8]*inverse8);
++        if(q8v>127)q8v=127;if(q8v< -127)q8v=-127;codes8[i8]=(signed char)q8v;}}
++    }}'''
+   source = f'''typedef float float4 __attribute__((aligned(16),ext_vector_type(4)));
+   typedef __fp16 half4 __attribute__((aligned(8),ext_vector_type(4)));
++  {q8_decl}
+   {_fast_softmax_source() if fast_softmax else ''}
+   {cap_source}
+   extern float expf(float);
+   static void attention_part(float*,const float*,const __fp16*,int,int,int,int);
+   {declarations}
+-  void rockchip_cpu_attention(float *out,const float *query,const __fp16 *cache{
++  void rockchip_cpu_attention(float *out,{q8_sig}const float *query,const __fp16 *cache{
+       ',const int *length' if length is not None else ''}{',const int *rows' if rows is not None else ''}) {{
+     const int total={'*length' if length is not None else str(static_length)},active_rows={'*rows' if rows is not None else str(max_rows)};
+     if(active_rows<1 || active_rows>{max_rows} || total<active_rows || total>{context}) {{
+-      for(int i=0;i<{heads*max_rows*dim};i++)out[i]=__builtin_nanf("");return;
++      for(int i=0;i<{heads*max_rows*dim};i++)out[i]=__builtin_nanf("");{q8_goto}
+     }}
+     {dispatch}
++    {q8_phase}
+   }}
+   static void attention_part(float *out,const float *query,const __fp16 *cache,int total,int active_rows,int begin,int end) {{
+     {_decode_heads(heads,kv_heads,dim,context,fast_softmax,score_scale,window,softcap)
+@@ -357,9 +391,11 @@
+   {worker}'''
+   arch = {'amd64':'x86_64','aarch64':'arm64'}.get(machine:=platform.machine().lower(),machine)
+   renderer = ClangRenderer(Target('CPU',arch=arch+',native',renderer='CLANG'))
+-  inputs = (out,query,cache)+((length,) if length is not None else ())+((rows,) if rows is not None else ())
+-  sink = UOp.sink(*inputs,arg=KernelInfo('rockchip_cpu_attention'))
+-  info = replace(ProgramInfo.from_sink(sink,renderer.target),outs=(0,),ins=tuple(range(1,len(inputs))))
++  inputs = ((out,q8_payload,q8_scale) if quantize_out else (out,))+ \
++           (query,cache)+((length,) if length is not None else ())+((rows,) if rows is not None else ())
++  sink = UOp.sink(*inputs,arg=KernelInfo('rockchip_cpu_attention_q8' if quantize_out else 'rockchip_cpu_attention'))
++  info = replace(ProgramInfo.from_sink(sink,renderer.target),outs=(0,1,2) if quantize_out else (0,),
++                 ins=tuple(range(3 if quantize_out else 1,len(inputs))))
+   return UOp(Ops.PROGRAM,arg=info,src=(sink,UOp(Ops.LINEAR,src=inputs),
+              UOp(Ops.SOURCE,arg=source),UOp(Ops.BINARY,arg=renderer.compiler.compile_cached(source))))
+ 
+@@ -397,7 +433,7 @@
+ 
+ 
+ def _cpu_attention(query:Tensor, cache:Tensor, length:int|UOp, decode_only:bool, pool:int|None=None, fast_softmax:bool=False,
+-                   score_scale:float|None=None, window:int=0, softcap:float=0.0) -> Tensor:
++                   score_scale:float|None=None, window:int=0, softcap:float=0.0, quantize:bool=False):
+   if (query.device!='CPU' or cache.device!='CPU' or query.dtype is not dtypes.float or cache.dtype is not dtypes.half
+       or query.ndim!=4 or cache.ndim!=5 or query.shape[0]!=1 or decode_only and query.shape[2]!=1
+       or cache.shape[:2]!=(2,1) or query.shape[-1]!=cache.shape[-1]): raise ValueError('Unsupported CPU decode attention layout')
+@@ -419,6 +455,24 @@
+   gqa=(bool(ONPU_CPU_GQA_PREFILL) and not decode_only and max_rows>=16 and pool is not None and fast_softmax
+        and 2<=heads//kv_heads<=8 and dim%8==0 and score_scale is None and not window and not softcap)
+   token_major = (bool(ONPU_CPU_PREFILL_LAYOUT) or gqa) and not decode_only and max_rows>=16
++  if quantize:
++    # Fused one-row activation quantise: return (uint8 payload, float scales) exactly as
++    # `rockchip_int8.quantize(attention_out)` would, so the following INT8 projection can
++    # skip its own quantize launch. Only the decode (one-row, head-major) layout qualifies.
++    if not (decode_only and max_rows==1 and not token_major):
++      raise ValueError('Fused activation quantise requires one-row decode attention')
++    q8_n = heads*dim
++    q8_payload = Tensor.empty(round_up(4,64)+q8_n,device='CPU',dtype=dtypes.uint8)
++    q8_scale = Tensor.empty(1,device='CPU',dtype=dtypes.float)
++    source = capacity_input(query)
++    result = Tensor.empty(*query.max_shape,device='CPU',dtype=dtypes.float).custom_kernel(
++      q8_payload,q8_scale,source.contiguous(),cache,*size,*rows,
++      fxn=lambda o,q8,s,q,k,*r:_attention(o,q,k,r[0] if size else None,heads,kv_heads,dim,context,
++                                          r[-1] if rows else None,max_rows,length if isinstance(length,int) else None,
++                                          pool=pool,fast_softmax=fast_softmax,score_scale=score_scale,window=window,
++                                          softcap=softcap,small_kv_pool=bool(ONPU_CPU_DECODE_POOL),
++                                          quantize_out=True,q8_payload=q8,q8_scale=s))
++    return result[1],result[2]
+   out = Tensor.empty(*((1,max_rows,heads,dim) if token_major else query.max_shape),device='CPU',dtype=dtypes.float)
+   source=capacity_input(query)
+   if gqa:
+@@ -443,6 +497,12 @@
+ def decode_attention(query:Tensor, cache:Tensor, length:int|UOp, pool=None, fast_softmax:bool=False, *,
+                      score_scale:float|None=None, window:int=0, softcap:float=0.0) -> Tensor:
+   return _cpu_attention(query,cache,length,True,pool.address if pool is not None and pool.active else None,fast_softmax,score_scale,window,softcap)
++def decode_attention_quant(query:Tensor, cache:Tensor, length:int|UOp, pool=None, fast_softmax:bool=False, *,
++                           score_scale:float|None=None, window:int=0, softcap:float=0.0) -> tuple[Tensor,Tensor]:
++  """One-row decode attention that also returns the INT8 activation payload/scales of its
++  head-major output, for a following INT8 projection that would otherwise quantise it."""
++  return _cpu_attention(query,cache,length,True,pool.address if pool is not None and pool.active else None,
++                        fast_softmax,score_scale,window,softcap,quantize=True)
+ def prefill_attention(query:Tensor, cache:Tensor, length:int|UOp, fast_softmax:bool=False, pool=None, *,
+                       score_scale:float|None=None, window:int=0, softcap:float=0.0) -> Tensor:
+   address = pool.prefill_address if pool is not None and pool.active and query.max_shape[2]>=16 else None
+diff -ruN a/tinygrad/llm/kernels/rockchip_int8.py b/tinygrad/llm/kernels/rockchip_int8.py
+--- a/tinygrad/llm/kernels/rockchip_int8.py	2026-11-10 03:11:28.712981185 +0800
++++ b/tinygrad/llm/kernels/rockchip_int8.py	2026-11-10 03:11:28.726314334 +0800
+@@ -758,6 +758,32 @@
+     return out.shrink(tuple((0,s) for s in (*x.shape[:-1],self.down.columns))).cast(x.dtype)
+ 
+ 
++def npu_from_quantized(layer:'RockchipInt8Linear', payload:Tensor, activation_scales:Tensor, *, batch:int, tokens:int) -> Tensor:
++  """Apply a pre-quantised activation payload to one INT8 projection (one-row decode).
++
++  The caller produced exactly the bytes `quantize(activation)` would: a
++  `round_up(4,64)`-byte header holding the FP32 row scale followed by int8 codes. This
++  skips the quantize launch and the FP32 intermediate while keeping the INT8 matmul and
++  the dequantise arithmetic identical.
++  """
++  if (not isinstance(layer,RockchipInt8Linear) or layer.shared_projection is not None
++      or getattr(layer,'k_parts',()) or getattr(layer,'_grouped_chunks',())
++      or len(layer.packed)!=1 or layer.decode_tile_columns!=layer.tile_columns
++      or layer.input_scale is not None or not 1<=layer.columns<=12288
++      or payload.device!='CPU' or payload.dtype is not dtypes.uint8
++      or payload.numel()!=round_up(4,64)+padded_depth(layer.depth)
++      or activation_scales.device!='CPU' or activation_scales.dtype is not dtypes.float
++      or activation_scales.shape!=(1,)):
++    raise ValueError('Unsupported pre-quantised INT8 projection')
++  columns,n = layer.columns,round_up(layer.columns,32)
++  raw = raw_int8_matmul(payload,layer.packed[0],1,columns,0)
++  out = Tensor.empty(1,columns,device='CPU',dtype=dtypes.float).custom_kernel(
++    raw,activation_scales,layer.scales[0],
++    fxn=lambda o,a,b,c:_dequantize(o,a,b,c,1,columns,n,0,False))[0]
++  out = out.reshape(batch,tokens,columns).cast(dtypes.float)
++  return out if layer.bias is None else out+layer.bias
++
++
+ class RockchipInt8PreparedQKV(RockchipPreparedQKV):
+   def __call__(self, x:Tensor, start:int|UOp, cache:Tensor, freqs:Tensor) -> tuple[Tensor,Tensor]:
+     from tinygrad.llm.kernels.rockchip_qkv import prepare_qkv_int8
+diff -ruN a/tinygrad/llm/kernels/rockchip.py b/tinygrad/llm/kernels/rockchip.py
+--- a/tinygrad/llm/kernels/rockchip.py	2026-11-10 03:11:28.716314472 +0800
++++ b/tinygrad/llm/kernels/rockchip.py	2026-11-10 03:11:28.732980909 +0800
+@@ -19,6 +19,12 @@
+ # that launches a separate dequantize, query-rotary and key/value-store kernel
+ # per layer. Default off: it is an opt-in A/B switch, prefill is unaffected.
+ ONPU_DECODE_FUSED_QKV_ROPE = ContextVar('ONPU_DECODE_FUSED_QKV_ROPE',0)
++# One-token decode may fuse the activation quantisation of the attention output into the
++# attention kernel itself: the epilogue emits the INT8 payload + row scale that the output
++# projection would otherwise produce with a separate `rockchip_quantize` launch (and the
++# FP32 intermediate copy). Bit-exact: same attention arithmetic, same quantise source
++# order and scale. Default off: opt-in A/B switch.
++ONPU_CPU_ATTN_FUSE_Q8 = ContextVar('ONPU_CPU_ATTN_FUSE_Q8',0)
+ 
+ @functools.cache
+ def _matmul(out:UOp, lhs:UOp, rhs:UOp, m:int, n:int, k:int, cores:int, column_offset:int, row_offset:int=0,
+@@ -342,6 +348,78 @@
+                        rope_dim=self.rope_dim or 0)
+ 
+ 
++def install_attention_q8(block, config, *, pool, cpu_fast_softmax:bool) -> bool:
++  """Install the fused attention->INT8-activation hook on one decoder block. True when set.
++
++  One-token decode only: the attention kernel emits the activation payload + row scale of
++  its own output, so the output projection's `rockchip_quantize` launch (and the FP32
++  intermediate copy) disappears. The quantised bytes are identical to what that launch
++  would produce, so the projection output is bit-exact.
++  """
++  from tinygrad.llm.model import TransformerBlock
++  from tinygrad.llm.kernels.rockchip_int8 import RockchipInt8Linear
++  from tinygrad.runtime.support.rockchip_int8 import padded_depth
++  layer = getattr(block,'attn_output',None)
++  if (not isinstance(block,TransformerBlock) or config is None
++      or getattr(block,'decode_attention',None) is None
++      or not isinstance(layer,RockchipInt8Linear) or layer.shared_projection is not None
++      or getattr(layer,'k_parts',()) or getattr(layer,'_grouped_chunks',())
++      or len(layer.packed)!=1 or layer.decode_tile_columns!=layer.tile_columns
++      or layer.input_scale is not None or not 1<=layer.columns<=12288
++      or config.attn_head_gate or config.attn_output_gate):
++    return False
++  width = config.n_heads*config.head_dim
++  if layer.columns!=width or layer.depth!=width or padded_depth(layer.depth)!=width:
++    return False
++  from tinygrad.llm.kernels.rockchip_cpu import decode_attention_quant
++  from tinygrad.llm.kernels.rockchip_int8 import npu_from_quantized
++  block.decode_attention_quant = functools.partial(decode_attention_quant,pool=pool,fast_softmax=cpu_fast_softmax,
++                                                   score_scale=getattr(block,'attention_score_scale',None),
++                                                   window=config.sliding_window,
++                                                   softcap=getattr(config,'attn_logit_softcap',0.0))
++  layer.npu_from_quantized = functools.partial(npu_from_quantized,layer)
++  return True
++
++
++def install_prepared_qkv(block, config, *, fused_qkv:bool, fused_qkv_without_norm:bool, precision:str) -> bool:
++  """Install the prepared QKV hook on one decoder block. True when installed.
++
++  Prefill keeps the original full-head-rotary prepared graph. One-token decode can
++  additionally opt in (`ONPU_DECODE_FUSED_QKV_ROPE`) to a partial-rotary prepared graph
++  that fuses INT8 dequantize + rotary + KV-cache store into one host kernel.
++  """
++  attention_softcap = getattr(config,'attn_logit_softcap',0.0)
++  qkv_group = getattr(block,'attn_qkv',None)
++  query_weight,key_weight = getattr(getattr(block,'attn_q_norm',None),'weight',None),getattr(getattr(block,'attn_k_norm',None),'weight',None)
++  unnormalized = fused_qkv_without_norm and config.qk_norm==0 and query_weight is None and key_weight is None
++  full_rotary_prefill = config.head_dim==config.rope_dim and (unnormalized or config.qk_norm==config.head_dim)
++  decode_rotary = (bool(ONPU_DECODE_FUSED_QKV_ROPE) and config.qk_norm==0 and query_weight is None and key_weight is None
++                   and 0<config.rope_dim<=config.head_dim and config.rope_dim%8==0)
++  # The prefill graph may needs Q/K normalizer tensors. The decode-rotary graph is for
++  # models WITHOUT Q/K normalization, so it must not require them: requiring a Tensor
++  # whenever `full_rotary_prefill` is false contradicts `decode_rotary`'s own
++  # `query_weight is None` requirement and made the partial-rotary branch unreachable.
++  normalizers_ready = full_rotary_prefill or decode_rotary or (
++    isinstance(query_weight,Tensor) and isinstance(key_weight,Tensor)
++    and all(w.device=='CPU' and w.dtype in (dtypes.half,dtypes.float) for w in (query_weight,key_weight)))
++  if not (fused_qkv and not attention_softcap and getattr(block,'prepared_attention_compatible',True)
++          and not config.attn_output_gate and not config.attn_head_gate
++          and config.max_context<=4096 and isinstance(qkv_group,RockchipProjections)
++          and (full_rotary_prefill or decode_rotary)
++          and 8<=config.head_dim<=256 and config.head_dim%8==0 and 1<=config.n_kv_heads<=config.n_heads<=128
++          and normalizers_ready):
++    return False
++  prepared_type:type[RockchipPreparedQKV] = RockchipPreparedQKV
++  if (precision=='int8' and (len(qkv_group.joint.packed)==1 or len(getattr(qkv_group.joint,'k_parts',()))==1)
++      and (qkv_group.joint.bias is None or qkv_group.joint.bias.device=='CPU'
++           and qkv_group.joint.bias.dtype in (dtypes.half,dtypes.float))):
++    from tinygrad.llm.kernels.rockchip_int8 import RockchipInt8PreparedQKV
++    prepared_type = RockchipInt8PreparedQKV
++  setattr(block,'prepared_qkv',prepared_type(qkv_group,config.n_heads,query_weight,key_weight,config.norm_eps,
++                                             rope_dim=config.rope_dim,decode=decode_rotary and not full_rotary_prefill))
++  return True
++
++
+ class RockchipFeedForward:
+   """Fused FP32 SwiGLU and raw input packing for a CPU/NPU dense FFN."""
+   def __init__(self, projections:RockchipProjections, down:RockchipLinear, split_down:bool=False):
+@@ -759,8 +837,7 @@
+   swiglu_ffn_blocks,swiglu_decode_blocks = 0,0
+   if fused_swiglu_ffn or any(getattr(block,'fused_swiglu_ffn',None) is not None for block in getattr(model,'blk',[])):
+     from tinygrad.llm.model import FFNBlock
+-    from tinygrad.llm.kernels.rockchip_gelu_ffn import (RockchipInt8SwiGLUFeedForward, supported_down_bias, wide_swiglu_supported,
+-                                                         ONPU_WIDE_RAW_SWIGLU_DECODE)
++    from tinygrad.llm.kernels.rockchip_gelu_ffn import RockchipInt8SwiGLUFeedForward, supported_down_bias, wide_swiglu_supported
+     from tinygrad.llm.kernels.rockchip_int8 import RockchipInt8Linear
+     for block in getattr(model,'blk',[]):
+       if isinstance(getattr(block,'fused_swiglu_ffn',None),RockchipInt8SwiGLUFeedForward):delattr(block,'fused_swiglu_ffn')
+@@ -772,11 +849,7 @@
+           and ((512<=down.depth<=12288 and len(swiglu_group.joint.packed)==1) or wide_swiglu_supported(swiglu_group.joint,down))
+           and swiglu_group.joint.columns==down.depth*2 and (down.input_scale is None or ONPU_INT8_HADAMARD)
+           and swiglu_group.joint.bias is None and supported_down_bias(down)):
+-        # The wide (24576+2816) geometry keeps the RAW decode route available by env opt-in, so the
+-        # route can be A/B'd without changing the command line. Narrow geometries keep the CLI gate.
+-        wide_decode=bool(ONPU_WIDE_RAW_SWIGLU_DECODE) and wide_swiglu_supported(swiglu_group.joint,down)
+-        narrow_decode=fused_swiglu_decode and not wide_swiglu_supported(swiglu_group.joint,down)
+-        raw_decode=((narrow_decode or wide_decode)
++        raw_decode=(fused_swiglu_decode and not wide_swiglu_supported(swiglu_group.joint,down)
+                     and all(layer.decode=='on' for layer in (*swiglu_group.layers,down)))
+         setattr(block,'fused_swiglu_ffn',RockchipInt8SwiGLUFeedForward(swiglu_group,down,pool=pool if cpu_prefill_pool else None,
+                                                                  decode=raw_decode,legacy_division=fused_ffn and down.depth<=4096))
+@@ -888,31 +961,14 @@
+           block.prefill_attention = packed_attention
+           block.decode_attention = functools.partial(packed_attention.decode,pool=pool,fast_softmax=cpu_fast_softmax)
+           packed_blocks += 1
+-        qkv_group = getattr(block,'attn_qkv',None)
+-        query_weight,key_weight = getattr(getattr(block,'attn_q_norm',None),'weight',None),getattr(getattr(block,'attn_k_norm',None),'weight',None)
+-        unnormalized = fused_qkv_without_norm and config.qk_norm==0 and query_weight is None and key_weight is None
+-        # Prefill keeps the original full-head-rotary prepared graph. One-token
+-        # decode can additionally opt in (default off) to a partial-rotary
+-        # prepared graph that fuses INT8 dequantize + rotary + KV-cache store.
+-        full_rotary_prefill = config.head_dim==config.rope_dim and (unnormalized or config.qk_norm==config.head_dim)
+-        decode_rotary = (bool(ONPU_DECODE_FUSED_QKV_ROPE) and config.qk_norm==0 and query_weight is None and key_weight is None
+-                         and 0<config.rope_dim<=config.head_dim and config.rope_dim%8==0)
+-        if (fused_qkv and not attention_softcap and getattr(block,'prepared_attention_compatible',True)
+-            and not config.attn_output_gate and not config.attn_head_gate
+-            and config.max_context<=4096 and isinstance(qkv_group,RockchipProjections)
+-            and (full_rotary_prefill or decode_rotary)
+-            and 8<=config.head_dim<=256 and config.head_dim%8==0 and 1<=config.n_kv_heads<=config.n_heads<=128
+-            and (full_rotary_prefill or decode_rotary or isinstance(query_weight,Tensor) and isinstance(key_weight,Tensor)
+-                 and all(w.device=='CPU' and w.dtype in (dtypes.half,dtypes.float) for w in (query_weight,key_weight)))):
+-          prepared_type:type[RockchipPreparedQKV] = RockchipPreparedQKV
+-          if (precision=='int8' and (len(qkv_group.joint.packed)==1 or len(getattr(qkv_group.joint,'k_parts',()))==1)
+-              and (qkv_group.joint.bias is None or qkv_group.joint.bias.device=='CPU'
+-                   and qkv_group.joint.bias.dtype in (dtypes.half,dtypes.float))):
+-            from tinygrad.llm.kernels.rockchip_int8 import RockchipInt8PreparedQKV
+-            prepared_type = RockchipInt8PreparedQKV
+-          setattr(block,'prepared_qkv',prepared_type(qkv_group,config.n_heads,query_weight,key_weight,config.norm_eps,
+-                                                     rope_dim=config.rope_dim,decode=decode_rotary and not full_rotary_prefill))
++        if install_prepared_qkv(block,config,fused_qkv=fused_qkv,fused_qkv_without_norm=fused_qkv_without_norm,
++                                precision=precision):
+           prepared_blocks += 1
++  attention_q8_blocks = 0
++  if cpu_attention and bool(ONPU_CPU_ATTN_FUSE_Q8):
++    for block in getattr(model,'blk',[]):
++      if install_attention_q8(block,getattr(block,'config',None),pool=pool,cpu_fast_softmax=cpu_fast_softmax):
++        attention_q8_blocks += 1
+   head_gates=0
+   for block in getattr(model,'blk',[]):
+     if hasattr(block,'cpu_head_gate'):delattr(block,'cpu_head_gate')
+@@ -1020,7 +1076,7 @@
+           'k_split_layers':sum(bool(getattr(layer,'k_parts',())) for layer in layers),
+           'grouped_split_layers':sum(getattr(layer,'grouped_weight',None) is not None for layer in layers),
+           'batch_prefill':batch_prefill,
+-          'cpu_attention_blocks':attention_blocks,'cpu_head_gate_blocks':head_gates,
++          'cpu_attention_blocks':attention_blocks,'cpu_attention_q8_blocks':attention_q8_blocks,'cpu_head_gate_blocks':head_gates,
+           'npu_prefill_attention_blocks':npu_attention_blocks,
+           'cpu_recurrent_scan':recurrent_blocks>0,'cpu_recurrent_blocks':recurrent_blocks,
+           'cpu_gdn_direct_decode':bool(recurrent_blocks and ONPU_GDN_DIRECT_DECODE),
+diff -ruN a/tinygrad/llm/model.py b/tinygrad/llm/model.py
+--- a/tinygrad/llm/model.py	2026-11-10 03:11:28.719647760 +0800
++++ b/tinygrad/llm/model.py	2026-11-10 03:11:28.739647483 +0800
+@@ -322,6 +322,12 @@
+        (prepared:=getattr(self,'prepared_qkv',None)) is not None and prepared.enabled(x):
+       q,assigned_kv = prepared(x,start_pos,self.cache_kv,self.freqs_cis)
+       B,T,_ = x.shape
++      # Optional: the decode attention kernel can emit the INT8 activation payload of its
++      # own output, letting the output projection skip its quantise launch (bit-exact).
++      if resolve(T==1) and (quantize_attn:=getattr(self,'decode_attention_quant',None)) is not None \
++         and (prequant:=getattr(self.attn_output,'npu_from_quantized',None)) is not None:
++        payload,activation_scales = quantize_attn(q,assigned_kv,start_pos+T)
++        return prequant(payload,activation_scales,batch=B,tokens=T)
+       # The prepared graph also serves one-token decode, where the specialized
+       # decode attention kernel (worker pool + GQA head fusion) is required.
+       attention = self.decode_attention if resolve(T==1) else self.prefill_attention
+@@ -347,6 +353,11 @@
+     assigned_kv = Tensor(self.cache_kv.uop.after(store))
+     if (not self.config.attn_logit_softcap or self.attention_logit_softcap==self.config.attn_logit_softcap) and B==1 and \
+        (attention:=(self.decode_attention if resolve(T==1) else self.prefill_attention)) is not None:
++      if resolve(T==1) and (quantize_attn:=getattr(self,'decode_attention_quant',None)) is not None \
++         and (prequant:=getattr(self.attn_output,'npu_from_quantized',None)) is not None \
++         and not self.config.attn_head_gate and not self.config.attn_output_gate:
++        payload,activation_scales = quantize_attn(q,assigned_kv,start_pos+T)
++        return prequant(payload,activation_scales,batch=B,tokens=T)
+       attn = attention(q,assigned_kv,start_pos+T)
+       if self.config.attn_head_gate:attn = self._apply_head_gate(attn,x)
+       attn = attn.transpose(1,2).reshape(B,T,-1)

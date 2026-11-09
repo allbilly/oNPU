@@ -758,6 +758,32 @@ class RockchipInt8FeedForward(RockchipFeedForward):
     return out.shrink(tuple((0,s) for s in (*x.shape[:-1],self.down.columns))).cast(x.dtype)
 
 
+def npu_from_quantized(layer:'RockchipInt8Linear', payload:Tensor, activation_scales:Tensor, *, batch:int, tokens:int) -> Tensor:
+  """Apply a pre-quantised activation payload to one INT8 projection (one-row decode).
+
+  The caller produced exactly the bytes `quantize(activation)` would: a
+  `round_up(4,64)`-byte header holding the FP32 row scale followed by int8 codes. This
+  skips the quantize launch and the FP32 intermediate while keeping the INT8 matmul and
+  the dequantise arithmetic identical.
+  """
+  if (not isinstance(layer,RockchipInt8Linear) or layer.shared_projection is not None
+      or getattr(layer,'k_parts',()) or getattr(layer,'_grouped_chunks',())
+      or len(layer.packed)!=1 or layer.decode_tile_columns!=layer.tile_columns
+      or layer.input_scale is not None or not 1<=layer.columns<=12288
+      or payload.device!='CPU' or payload.dtype is not dtypes.uint8
+      or payload.numel()!=round_up(4,64)+padded_depth(layer.depth)
+      or activation_scales.device!='CPU' or activation_scales.dtype is not dtypes.float
+      or activation_scales.shape!=(1,)):
+    raise ValueError('Unsupported pre-quantised INT8 projection')
+  columns,n = layer.columns,round_up(layer.columns,32)
+  raw = raw_int8_matmul(payload,layer.packed[0],1,columns,0)
+  out = Tensor.empty(1,columns,device='CPU',dtype=dtypes.float).custom_kernel(
+    raw,activation_scales,layer.scales[0],
+    fxn=lambda o,a,b,c:_dequantize(o,a,b,c,1,columns,n,0,False))[0]
+  out = out.reshape(batch,tokens,columns).cast(dtypes.float)
+  return out if layer.bias is None else out+layer.bias
+
+
 class RockchipInt8PreparedQKV(RockchipPreparedQKV):
   def __call__(self, x:Tensor, start:int|UOp, cache:Tensor, freqs:Tensor) -> tuple[Tensor,Tensor]:
     from tinygrad.llm.kernels.rockchip_qkv import prepare_qkv_int8

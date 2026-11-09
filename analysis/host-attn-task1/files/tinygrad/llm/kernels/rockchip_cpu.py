@@ -2,7 +2,7 @@
 import functools, math, platform
 from dataclasses import replace
 from tinygrad import Tensor, dtypes
-from tinygrad.helpers import ContextVar, Target, getenv
+from tinygrad.helpers import ContextVar, Target, getenv, round_up
 from tinygrad.renderer.cstyle import ClangRenderer
 from tinygrad.llm.kernels.rockchip_shared_pool import shared_program
 from tinygrad.llm.kernels.rockchip_padding import ONPU_ZERO_PAD_VIEWS, capacity_input, mark_zero_tail
@@ -237,7 +237,8 @@ def _attention(out:UOp, query:UOp, cache:UOp, length:UOp|None, heads:int, kv_hea
                rows:UOp|None=None, max_rows:int=1, static_length:int|None=None, blocked_rows:bool=True,
                query_rows:int|None=None, channel_tile:int=0, decode_grouped:bool=True, pool:int|None=None,
                fast_softmax:bool=False, score_scale:float|None=None, window:int=0, softcap:float=0.0, token_major:bool=False,
-               small_kv_pool:bool=False) -> UOp:
+               small_kv_pool:bool=False, quantize_out:bool=False, q8_payload:UOp|None=None, q8_scale:UOp|None=None) -> UOp:
+  if quantize_out and max_rows!=1: raise ValueError('Fused activation quantise requires one query row')
   if query_rows is None:
     query_rows = 8 if max_rows>=64 and (dim==128 and context<=1024 or dim==64 and context>=4096) else 4
   parallel = max_rows>=16 and heads>=4
@@ -278,7 +279,7 @@ def _attention(out:UOp, query:UOp, cache:UOp, length:UOp|None, heads:int, kv_hea
                           per=slice_per,hlo='lo',hhi='hi')}
     }}'''
     dispatch = f'''if(total>={1024 if kv_heads<4 and not small_kv_pool else 16}){{void *args[4]={{out,(void*)query,(void*)cache,0}};
-      if(!((int(*)(void(*)(void**,int,int),void**,int)){pool}ULL)(pool_head_part,args,total))return;
+      if(!((int(*)(void(*)(void**,int,int),void**,int)){pool}ULL)(pool_head_part,args,total)){{ {'goto q8_out;' if quantize_out else 'return;'} }}
     }}attention_part(out,query,cache,total,active_rows,0,{heads});'''
   elif pool is not None and max_rows==1 and (kv_heads>=4 or kv_heads>=2 and (context>=4096 or small_kv_pool)):
     declarations += f'''static void pool_part(void **args,int total,int group) {{
@@ -286,14 +287,14 @@ def _attention(out:UOp, query:UOp, cache:UOp, length:UOp|None, heads:int, kv_hea
                      ({kv_heads}*(group+1)/4)*{heads//kv_heads});
     }}'''
     dispatch = f'''if(total>={1024 if kv_heads<4 and not small_kv_pool else 16}){{void *args[4]={{out,(void*)query,(void*)cache,0}};
-      if(!((int(*)(void(*)(void**,int,int),void**,int)){pool}ULL)(pool_part,args,total))return;
+      if(!((int(*)(void(*)(void**,int,int),void**,int)){pool}ULL)(pool_part,args,total)){{ {'goto q8_out;' if quantize_out else 'return;'} }}
     }}attention_part(out,query,cache,total,active_rows,0,{heads});'''
   elif pool is not None and parallel:
     declarations += f'''static void pool_prefill_part(void **args,int total,int group) {{
       attention_part(args[0],args[1],args[2],total,*(const int*)args[3],{heads}*group/4,{heads}*(group+1)/4);
     }}'''
     dispatch = f'''if(active_rows>=16){{void *args[4]={{out,(void*)query,(void*)cache,(void*)&active_rows}};
-      if(!((int(*)(void(*)(void**,int,int),void**,int)){pool}ULL)(pool_prefill_part,args,total))return;
+      if(!((int(*)(void(*)(void**,int,int),void**,int)){pool}ULL)(pool_prefill_part,args,total)){{ {'goto q8_out;' if quantize_out else 'return;'} }}
     }}{dispatch}'''
   cap_source = ''
   if softcap:
@@ -304,20 +305,53 @@ def _attention(out:UOp, query:UOp, cache:UOp, length:UOp|None, heads:int, kv_hea
       float4 y=rockchip_exp2_vector((float4)(value*{coefficient.hex()}f));
       return (2.0f/(1.0f+y[0])-1.0f)*{float(softcap).hex()}f;
     }}'''
+  # Optional fused activation quantise (one-row decode only): the attention epilogue turns
+  # the head-major FP32 output in `out` into exactly the payload + scales that
+  # `rockchip_int8.quantize` would produce, so the o_proj can skip its quantize launch.
+  q8_decl, q8_sig, q8_phase, q8_goto = '', '', '', 'return;'
+  if quantize_out:
+    from tinygrad.llm.kernels.rockchip_int8 import _quantize_vector_source   # lazy: that module imports this one
+    n8 = heads*max_rows*dim
+    header8 = round_up(4,64)
+    q8_decl = (f'typedef unsigned uint4 __attribute__((aligned(4),ext_vector_type(4)));\n  '
+               +_quantize_vector_source())
+    q8_sig = 'unsigned char *q8_out,float *q8_scale,'
+    q8_goto = 'goto q8_out;'
+    q8_phase = f'''q8_out:
+    {{
+      const int q8n={n8};float4 maximum8={{0}};uint4 bad8={{0}};int i8=0;
+      for(;i8+3<q8n;i8+=4){{float4 v=*(const float4*)(out+i8);uint4 bits=*(const uint4*)(out+i8);
+        bad8|=(bits&(uint4)0x7f800000)==(uint4)0x7f800000;
+        float4 a8=v>=(float4)0?v:-v;maximum8=a8>maximum8?a8:maximum8;}}
+      float largest8=maximum8[0];for(int j=1;j<4;j++)if(maximum8[j]>largest8)largest8=maximum8[j];
+      int invalid8=__builtin_reduce_or(bad8)!=0;
+      for(;i8<q8n;i8++){{unsigned bits8=*((const unsigned*)(out+i8));invalid8|=(bits8&0x7f800000)==0x7f800000;
+        float a8=__builtin_fabsf(out[i8]);if(a8>largest8)largest8=a8;}}
+      float scale8=largest8/127.0f;if(scale8<1e-8f)scale8=1e-8f;
+      float *header_ptr=(float*)q8_out;header_ptr[0]=q8_scale[0]=invalid8?__builtin_nanf(""):scale8;
+      for(int k=4;k<{header8};k++)q8_out[k]=0;
+      float inverse8=1.0f/scale8;signed char *codes8=(signed char*)(q8_out+{header8});
+      for(i8=0;i8+3<q8n;i8+=4){{float4 value8=invalid8?(float4)0:*(const float4*)(out+i8);
+        *(char4*)(codes8+i8)=rockchip_quantize_vector(value8,inverse8);}}
+      for(;i8<q8n;i8++){{float q8v=invalid8?0:__builtin_nearbyintf(out[i8]*inverse8);
+        if(q8v>127)q8v=127;if(q8v< -127)q8v=-127;codes8[i8]=(signed char)q8v;}}
+    }}'''
   source = f'''typedef float float4 __attribute__((aligned(16),ext_vector_type(4)));
   typedef __fp16 half4 __attribute__((aligned(8),ext_vector_type(4)));
+  {q8_decl}
   {_fast_softmax_source() if fast_softmax else ''}
   {cap_source}
   extern float expf(float);
   static void attention_part(float*,const float*,const __fp16*,int,int,int,int);
   {declarations}
-  void rockchip_cpu_attention(float *out,const float *query,const __fp16 *cache{
+  void rockchip_cpu_attention(float *out,{q8_sig}const float *query,const __fp16 *cache{
       ',const int *length' if length is not None else ''}{',const int *rows' if rows is not None else ''}) {{
     const int total={'*length' if length is not None else str(static_length)},active_rows={'*rows' if rows is not None else str(max_rows)};
     if(active_rows<1 || active_rows>{max_rows} || total<active_rows || total>{context}) {{
-      for(int i=0;i<{heads*max_rows*dim};i++)out[i]=__builtin_nanf("");return;
+      for(int i=0;i<{heads*max_rows*dim};i++)out[i]=__builtin_nanf("");{q8_goto}
     }}
     {dispatch}
+    {q8_phase}
   }}
   static void attention_part(float *out,const float *query,const __fp16 *cache,int total,int active_rows,int begin,int end) {{
     {_decode_heads(heads,kv_heads,dim,context,fast_softmax,score_scale,window,softcap)
@@ -357,9 +391,11 @@ def _attention(out:UOp, query:UOp, cache:UOp, length:UOp|None, heads:int, kv_hea
   {worker}'''
   arch = {'amd64':'x86_64','aarch64':'arm64'}.get(machine:=platform.machine().lower(),machine)
   renderer = ClangRenderer(Target('CPU',arch=arch+',native',renderer='CLANG'))
-  inputs = (out,query,cache)+((length,) if length is not None else ())+((rows,) if rows is not None else ())
-  sink = UOp.sink(*inputs,arg=KernelInfo('rockchip_cpu_attention'))
-  info = replace(ProgramInfo.from_sink(sink,renderer.target),outs=(0,),ins=tuple(range(1,len(inputs))))
+  inputs = ((out,q8_payload,q8_scale) if quantize_out else (out,))+ \
+           (query,cache)+((length,) if length is not None else ())+((rows,) if rows is not None else ())
+  sink = UOp.sink(*inputs,arg=KernelInfo('rockchip_cpu_attention_q8' if quantize_out else 'rockchip_cpu_attention'))
+  info = replace(ProgramInfo.from_sink(sink,renderer.target),outs=(0,1,2) if quantize_out else (0,),
+                 ins=tuple(range(3 if quantize_out else 1,len(inputs))))
   return UOp(Ops.PROGRAM,arg=info,src=(sink,UOp(Ops.LINEAR,src=inputs),
              UOp(Ops.SOURCE,arg=source),UOp(Ops.BINARY,arg=renderer.compiler.compile_cached(source))))
 
@@ -397,7 +433,7 @@ def _gqa_prefill(out:UOp, query:UOp, cache:UOp, length:UOp|None, rows:UOp|None, 
 
 
 def _cpu_attention(query:Tensor, cache:Tensor, length:int|UOp, decode_only:bool, pool:int|None=None, fast_softmax:bool=False,
-                   score_scale:float|None=None, window:int=0, softcap:float=0.0) -> Tensor:
+                   score_scale:float|None=None, window:int=0, softcap:float=0.0, quantize:bool=False):
   if (query.device!='CPU' or cache.device!='CPU' or query.dtype is not dtypes.float or cache.dtype is not dtypes.half
       or query.ndim!=4 or cache.ndim!=5 or query.shape[0]!=1 or decode_only and query.shape[2]!=1
       or cache.shape[:2]!=(2,1) or query.shape[-1]!=cache.shape[-1]): raise ValueError('Unsupported CPU decode attention layout')
@@ -419,6 +455,24 @@ def _cpu_attention(query:Tensor, cache:Tensor, length:int|UOp, decode_only:bool,
   gqa=(bool(ONPU_CPU_GQA_PREFILL) and not decode_only and max_rows>=16 and pool is not None and fast_softmax
        and 2<=heads//kv_heads<=8 and dim%8==0 and score_scale is None and not window and not softcap)
   token_major = (bool(ONPU_CPU_PREFILL_LAYOUT) or gqa) and not decode_only and max_rows>=16
+  if quantize:
+    # Fused one-row activation quantise: return (uint8 payload, float scales) exactly as
+    # `rockchip_int8.quantize(attention_out)` would, so the following INT8 projection can
+    # skip its own quantize launch. Only the decode (one-row, head-major) layout qualifies.
+    if not (decode_only and max_rows==1 and not token_major):
+      raise ValueError('Fused activation quantise requires one-row decode attention')
+    q8_n = heads*dim
+    q8_payload = Tensor.empty(round_up(4,64)+q8_n,device='CPU',dtype=dtypes.uint8)
+    q8_scale = Tensor.empty(1,device='CPU',dtype=dtypes.float)
+    source = capacity_input(query)
+    result = Tensor.empty(*query.max_shape,device='CPU',dtype=dtypes.float).custom_kernel(
+      q8_payload,q8_scale,source.contiguous(),cache,*size,*rows,
+      fxn=lambda o,q8,s,q,k,*r:_attention(o,q,k,r[0] if size else None,heads,kv_heads,dim,context,
+                                          r[-1] if rows else None,max_rows,length if isinstance(length,int) else None,
+                                          pool=pool,fast_softmax=fast_softmax,score_scale=score_scale,window=window,
+                                          softcap=softcap,small_kv_pool=bool(ONPU_CPU_DECODE_POOL),
+                                          quantize_out=True,q8_payload=q8,q8_scale=s))
+    return result[1],result[2]
   out = Tensor.empty(*((1,max_rows,heads,dim) if token_major else query.max_shape),device='CPU',dtype=dtypes.float)
   source=capacity_input(query)
   if gqa:
@@ -443,6 +497,12 @@ def _cpu_attention(query:Tensor, cache:Tensor, length:int|UOp, decode_only:bool,
 def decode_attention(query:Tensor, cache:Tensor, length:int|UOp, pool=None, fast_softmax:bool=False, *,
                      score_scale:float|None=None, window:int=0, softcap:float=0.0) -> Tensor:
   return _cpu_attention(query,cache,length,True,pool.address if pool is not None and pool.active else None,fast_softmax,score_scale,window,softcap)
+def decode_attention_quant(query:Tensor, cache:Tensor, length:int|UOp, pool=None, fast_softmax:bool=False, *,
+                           score_scale:float|None=None, window:int=0, softcap:float=0.0) -> tuple[Tensor,Tensor]:
+  """One-row decode attention that also returns the INT8 activation payload/scales of its
+  head-major output, for a following INT8 projection that would otherwise quantise it."""
+  return _cpu_attention(query,cache,length,True,pool.address if pool is not None and pool.active else None,
+                        fast_softmax,score_scale,window,softcap,quantize=True)
 def prefill_attention(query:Tensor, cache:Tensor, length:int|UOp, fast_softmax:bool=False, pool=None, *,
                       score_scale:float|None=None, window:int=0, softcap:float=0.0) -> Tensor:
   address = pool.prefill_address if pool is not None and pool.active and query.max_shape[2]>=16 else None

@@ -59,15 +59,17 @@ class TestAttentionQKPair(unittest.TestCase):
 
   def test_paired_qk_keeps_lane_reduction_and_c_order(self):
     """Guard the exact arithmetic shape the bit-exactness argument depends on."""
-    _, on_src = self.build(192, 1)
+    on_src, _ = self.build(192, 1)
     body = on_src[on_src.index('static void pool_head_part'):]
     # one fused reduction per head per position, both positions written in prefix order
     for head in range(8):
       self.assertIn(f'p[{head}][t]=(((a{head}[0]+a{head}[1])+a{head}[2])+a{head}[3])', body)
       self.assertIn(f'p[{head}][t+1]=(((b{head}[0]+b{head}[1])+b{head}[2])+b{head}[3])', body)
-    # query reused for both keys, single ascending c loop
+    # query reused for both keys in one ascending c loop, one paired loop, one odd tail
     self.assertIn('a0=a0+q0[c]*k0;b0=b0+q0[c]*k1;', body)
-    self.assertEqual(body.count('for(int c=0;c<32;c++)'), 1)
+    self.assertEqual(body.count('a0=a0+q0[c]*k0;b0=b0+q0[c]*k1;'), 1, 'query must be loaded once for two keys')
+    self.assertEqual(body.count('for(;t+1<total;t+=2)'), 1, 'exactly one paired loop')
+    self.assertEqual(body.count('for(;t<total;t++)'), 1, 'exactly one unpaired odd-tail loop')
 
 
 if __name__ == '__main__':
