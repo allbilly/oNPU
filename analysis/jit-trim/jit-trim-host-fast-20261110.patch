@@ -1,0 +1,1653 @@
+--- a/tinygrad/engine/jit.py
++++ b/tinygrad/engine/jit.py
+@@ -1,7 +1,7 @@
+ from typing import TypeVar, Generic, Callable, Any, overload
+ import functools
+ from tinygrad.tensor import Tensor, all_tensors
+-from tinygrad.helpers import flatten, merge_dicts, DEBUG, Context, BEAM, getenv, JIT, pluralize, VIZ, disable_gc
++from tinygrad.helpers import flatten, merge_dicts, DEBUG, Context, BEAM, getenv, JIT, pluralize, VIZ, disable_gc, ContextVar, unwrap
+ from tinygrad.device import Buffer, MultiBuffer
+ from tinygrad.dtype import DType
+ from tinygrad.uop.ops import UOp, PatternMatcher, Variable, Ops, rewrite_group, graph_rewrite
+@@ -83,6 +83,14 @@
+     self.__dict__.pop("linear", None) # should be relinked
+ 
+ def _prepare_jit_inputs(args, kwargs):
++  return _prepare_jit_inputs_full(args, kwargs)[:4]
++
++def _prepare_jit_inputs_full(args, kwargs):
++  """Full per-call input preparation. Returns (buf_uops, var_vals, names, expected_input_info, input_vars).
++
++  `input_vars` holds only the vars baked into the input tensors' UOp graphs; those are
++  stable while the input UOp identity is stable and are the only part the JIT input
++  template cache reuses (see `_prepare_jit_inputs_cached`)."""
+   input_tensors: list[tuple[int|str, Tensor]] = [(name,t) for name,t in list(enumerate(args))+sorted(kwargs.items()) if t.__class__ is Tensor]
+   names, tensors = [name for name,_ in input_tensors], [t for _,t in input_tensors]
+   # extract tensors from containers (shallow, not recursive to avoid grabbing model weights)
+@@ -97,10 +105,61 @@
+   input_buf_uops: list[UOp] = [u.base for u in input_uops if u.base.realized is not None]
+   if len(set(input_buf_uops)) != len(input_buf_uops): raise JitError("duplicate inputs to JIT")
+   inputs = [(*(u.substitute({u.base:UOp(Ops.NOOP)}, extra_pm=mop_cleanup).unbind_all()), u.dtype, u.device) for u in input_uops]
+-  _var_vals = merge_dicts([x[1] for x in inputs] + [dict(v.unbind() for v in (args + tuple(kwargs.values())) if isinstance(v, UOp))])
++  input_vars = merge_dicts([x[1] for x in inputs])
++  _var_vals = merge_dicts([input_vars, dict(v.unbind() for v in (args + tuple(kwargs.values())) if isinstance(v, UOp))])
+   var_vals = {k.expr:v for k,v in _var_vals.items()}
+   expected_input_info = [(x[0], tuple(sorted(x[1].keys(), key=lambda v: v.expr)), x[2], x[3]) for x in inputs]
+-  return input_buf_uops, var_vals, names, expected_input_info
++  return input_buf_uops, var_vals, names, expected_input_info, input_vars
++
++# ONPU_JIT_INPUT_CACHE: per-JIT template cache for _prepare_jit_inputs (default off; enabled by
++# ONPU_DECODE_HOST_FAST). The template (buffer UOps + names + expected metadata) is reused while
++# every Tensor argument and its UOp keep their identity; only var_vals are rebuilt per call.
++# Any structural change, new capture, or unusual argument falls back to the full path, so the
++# observable behavior (including JitError raising) is identical with the flag on or off.
++ONPU_JIT_INPUT_CACHE = ContextVar('ONPU_JIT_INPUT_CACHE', 1 if getenv('ONPU_DECODE_HOST_FAST',0) else 0)
++
++def _jit_input_key(args, kwargs):
++  # The key holds the actual input UOps (identity-hashed and hash-consed) so a cached entry
++  # keeps them alive: no id reuse can produce a false hit. Tensor identity is not used because
++  # only its UOp affects the prepared inputs; UOp __eq__ is identity and UOps are hash-consed,
++  # so the same structural input is the same object and rebuilds are deterministic.
++  def _key(x):
++    if x.__class__ is Tensor: return (0, x.uop)
++    if isinstance(x, (tuple, list)): return (1, tuple(_key(y) for y in x))
++    if isinstance(x, dict): return (2, tuple((k, _key(v)) for k, v in x.items()))
++    return (3,)  # scalar / UOp: only contributes var_vals, which are rebuilt on every call
++  return (len(args), tuple(sorted(kwargs)), tuple(_key(x) for x in args), tuple(_key(v) for _, v in sorted(kwargs.items())))
++
++def _arg_var_vals_str(args, kwargs):
++  """{expr: value} for bound UOp arguments, or None if an argument needs the slow path.
++
++  Equal to {k.expr: v for k,v in dict(v.unbind() ...)}, without the UOp copies that
++  unbound()/replace() perform. Returns None for anything that isn't a bound variable so
++  the caller falls back to the exact original code (which raises for those cases)."""
++  out: dict[str, int] = {}
++  for v in (*args, *kwargs.values()):
++    if not isinstance(v, UOp): continue
++    if v.op is not Ops.PARAM or v.arg.val is None or v.arg.name is None: return None
++    if (name:=unwrap(v.arg.name)) in out: return None
++    out[name] = v.arg.val
++  return out
++
++def _prepare_jit_inputs_cached(cache:dict, args, kwargs):
++  return _prepare_jit_inputs_cached_full(cache, args, kwargs)[:4]
++
++def _prepare_jit_inputs_cached_full(cache:dict, args, kwargs):
++  """Like _prepare_jit_inputs but reuses a per-input-UOp template; last item is the hit flag."""
++  key = _jit_input_key(args, kwargs)
++  hit = cache.get(key)
++  if hit is not None:
++    input_buf_uops, names, expected_input_info, input_var_strs = hit
++    arg_vars = _arg_var_vals_str(args, kwargs)
++    if arg_vars is not None and input_var_strs.keys().isdisjoint(arg_vars):
++      return input_buf_uops, {**input_var_strs, **arg_vars}, names, expected_input_info, True
++  input_buf_uops, var_vals, names, expected_input_info, input_vars = _prepare_jit_inputs_full(args, kwargs)
++  if len(cache) < 8:
++    cache[key] = (input_buf_uops, names, expected_input_info, {k.expr:v for k,v in input_vars.items()})
++  return input_buf_uops, var_vals, names, expected_input_info, False
+ 
+ class _TinyJit(Generic[ReturnType]):
+   def __init__(self, fxn:Callable[..., ReturnType]|None, captured:CapturedJit|None=None, prune=False):
+@@ -109,6 +168,9 @@
+     self.captured: CapturedJit|None = captured
+     self.cnt: int = 2 if self.fxn is None else 0
+     self.prune = prune
++    # ONPU_JIT_INPUT_CACHE state
++    self._input_cache: dict[tuple, tuple] = {}
++    self._cached_captured: CapturedJit|None = None
+ 
+   def add_linear(self, linear:UOp): self._linears.append(linear)
+ 
+@@ -116,6 +178,8 @@
+     assert self.fxn is not None, "can't reset without function"
+     self.cnt = 0
+     self.captured = None
++    self._input_cache.clear()
++    self._cached_captured = None
+ 
+   def __reduce__(self):
+     assert self.captured is not None, "can't pickle an uncaptured JIT"
+@@ -123,9 +187,18 @@
+ 
+   def __get__(self, obj, objtype): return functools.partial(self.__call__, obj) # add support for instance methods
+ 
++  def _prepare_inputs(self, args, kwargs):
++    if not ONPU_JIT_INPUT_CACHE or self.cnt < 2 or self.captured is None:
++      return (*_prepare_jit_inputs(args, kwargs), False)
++    if self._cached_captured is not self.captured:
++      self._input_cache.clear()
++      self._cached_captured = self.captured
++    # a template hit was already accepted by the captured executor on a previous call
++    return _prepare_jit_inputs_cached_full(self._input_cache, args, kwargs)
++
+   @disable_gc()
+   def __call__(self, *args, **kwargs) -> ReturnType:
+-    input_buf_uops, var_vals, names, expected_input_info = _prepare_jit_inputs(args, kwargs)
++    input_buf_uops, var_vals, names, expected_input_info, cache_hit = self._prepare_inputs(args, kwargs)
+     if not JIT or self.cnt == 0:
+       # jit ignore
+       assert self.fxn is not None
+@@ -166,13 +239,16 @@
+       # the planned linear only uses the arena/held buffers, so the intermediates must be freed before linking and first exec
+       del big_linear, held_bufs
+       self.captured = CapturedJit(ret, linear, names, expected_input_info)
++      self._input_cache.clear()
++      self._cached_captured = self.captured
+       ret = self.captured(input_buf_uops, var_vals)
+     elif self.cnt >= 2:
+       # jit exec
+       assert self.captured is not None
+-      if self.captured.expected_names != names: raise JitError(f"args mismatch in JIT: {self.captured.expected_names=} != {names}")
+-      if self.captured.expected_input_info != expected_input_info:
+-        raise JitError(f"args mismatch in JIT: {self.captured.expected_input_info=} != {expected_input_info=}")
++      if not cache_hit:
++        if self.captured.expected_names != names: raise JitError(f"args mismatch in JIT: {self.captured.expected_names=} != {names}")
++        if self.captured.expected_input_info != expected_input_info:
++          raise JitError(f"args mismatch in JIT: {self.captured.expected_input_info=} != {expected_input_info=}")
+       ret = self.captured(input_buf_uops, var_vals)
+ 
+     self.cnt += 1
+--- a/tinygrad/llm/model.py
++++ b/tinygrad/llm/model.py
+@@ -5,12 +5,54 @@
+ from tinygrad import Tensor, nn, UOp, TinyJit, getenv, function, dtypes, Device
+ from tinygrad.llm.kernels.amd import Linear, gated_delta_prefill, flash_attention, amd_custom_kernels_supported
+ from tinygrad.llm.gguf import gguf_parse, gguf_shard
+-from tinygrad.uop.ops import resolve
++from tinygrad.uop.ops import Ops, resolve
+ from tinygrad.helpers import ContextVar, unwrap, round_up
+ 
+ ONPU_CPU_TOKEN_INPUTS = ContextVar('ONPU_CPU_TOKEN_INPUTS', 0)
+ ONPU_STATIC_PREFILL = ContextVar('ONPU_STATIC_PREFILL', 0)
+ ONPU_SHORTCONV_STATIC_PREFILL = ContextVar('ONPU_SHORTCONV_STATIC_PREFILL', 0)
++# ONPU_GENERATE_FAST (default off; enabled by ONPU_DECODE_HOST_FAST): remove per-token Python
++# in the decode loop without changing any arithmetic: memoized token-count binds, a cheap
++# equivalent of UOp.bind for the cache position, a cached memoryview for the token readback,
++# and skipping the no-op realize()/contiguous() calls. Every fast path is provably the same
++# object/value as the original call; anything unexpected falls back to the original code.
++ONPU_GENERATE_FAST = ContextVar('ONPU_GENERATE_FAST', 1 if getenv('ONPU_DECODE_HOST_FAST',0) else 0)
++
++
++def _fast_bind_var(var:UOp, val:int) -> UOp:
++  """UOp.bind(val) without rebuilding the CONST/multiple_of machinery.
++
++  UOp.bind creates a CONST only to read its value back; the resulting node is
++  UOp(Ops.PARAM, src=var.src, arg=replace(var.arg, val=val)). UOps are hash-consed, so this
++  returns the *same object* var.bind(val) returns (asserted in the tests). Falls back to
++  bind() when a non-trivial multiple_of has to be checked."""
++  arg = var.arg
++  if getattr(arg, 'multiple_of', None) not in (None, 1): return var.bind(val)
++  if (bounds:=getattr(arg, 'vmin_vmax', None)) is not None:
++    assert bounds[0] <= val <= bounds[1], f'bind {val} not in range [{bounds[0]}, {bounds[1]}]'
++  return UOp(Ops.PARAM, src=var.src, arg=replace(arg, val=val))
++
++
++def _fast_token_int(t:Tensor, cache:list) -> int:
++  """int(t.item()) for the decode loop's token tensor without item()'s per-call plumbing.
++
++  The decode loop reads the same Tensor/UOp (the JIT's captured return tensor) on every token,
++  so the base Buffer and its memoryview are stable; cache (uop, view) and index it. Falls back
++  to Tensor.item() for anything that is not a plain realized CPU buffer, so the returned value
++  is always bit-identical to item()."""
++  if cache[0] is not t.uop:
++    base, shape = t.uop.base, t.max_shape
++    buf, fmt = base.realized, t.dtype.fmt
++    if buf is None or t.device != 'CPU' or fmt is None or not all(type(d) is int for d in shape):
++      return int(t.item())
++    # a zero-copy host view must be used: a copied view would freeze the first token's bytes
++    host = buf._host_mv() if hasattr(buf, '_host_mv') else None
++    if host is None: return int(t.item())
++    try: view = host.cast(fmt, shape)
++    except (TypeError, ValueError, AssertionError): return int(t.item())
++    cache[0], cache[1], cache[2] = t.uop, view, shape
++  if not cache[2]: return int(cache[1][0])
++  return int(cache[1][(0,)*len(cache[2])])
+ 
+ 
+ def _cpu_token_buffer(tokens:list[int], context:int) -> Tensor:
+@@ -805,7 +847,8 @@
+     # retains its symbolic start/length, without an input-copy schedule per call.
+     if not (ONPU_CPU_TOKEN_INPUTS and tokens.device=='CPU' and tokens.dtype is dtypes.int32 and tokens.uop.is_realized
+             and tokens.max_shape[1]>1):
+-      tokens = tokens.contiguous()
++      # contiguous() returns self when the UOp already has a buffer identity: skip the call
++      if not (ONPU_GENERATE_FAST and tokens.uop.has_buffer_identity()): tokens = tokens.contiguous()
+     if self._greedy_generation:
+       return (self.greedy_prefill_jit if resolve(tokens.shape[1] != 1) else self.greedy_rollout_jit)(tokens,start_pos)
+     if temperature is None:raise ValueError('Sampling requires a temperature tensor')
+@@ -1058,6 +1101,9 @@
+     start_pos = self.get_start_pos(tokens)
+     self._cached_tokens = tokens[:start_pos]
+     out, prompt_len = None, len(tokens)
++    fast_host = bool(ONPU_GENERATE_FAST)
++    token_cache: list = [None, None, None]  # (uop, memoryview, shape) for _fast_token_int
++    toks_binds: dict[int, UOp] = {}         # n_toks -> bound UOp (decode always reuses n_toks=1)
+     while len(tokens) < self.max_context:
+       n_toks = min(chunk_size, len(tokens) - start_pos)
+       previous = self._greedy_generation
+@@ -1072,15 +1118,21 @@
+           # cache position. Keep the dynamic path for partial/cached requests.
+           out = self.greedy_uncached_jit(Tensor(t.uop.shrink(((0,1),(0,chunk_size))))).realize()
+         else:
+-          sp, nt = v_start_pos.bind(start_pos), v_toks.bind(n_toks)
++          if fast_host:
++            sp = _fast_bind_var(v_start_pos, start_pos)
++            if (nt:=toks_binds.get(n_toks)) is None:
++              nt = toks_binds[n_toks] = v_toks.bind(n_toks)
++          else: sp, nt = v_start_pos.bind(start_pos), v_toks.bind(n_toks)
+           inp = (Tensor(t.uop.shrink(((0,1),(sp,sp+nt)))) if cpu_token_inputs else t[:, sp:sp+nt]) \
+             if start_pos < prompt_len or out is None else out
+-          out = self(inp, sp, temp).realize()
++          out = self(inp, sp, temp)
++          # realize() is a no-op exactly when the base UOp already owns a realized buffer
++          out = out if (fast_host and out.uop.base.realized is not None) else out.realize()
+       finally: self._greedy_generation = previous
+       start_pos += n_toks
+       self._cached_tokens = tokens[:start_pos]
+       # chunked prefill: keep processing until all prompt tokens are consumed
+       if start_pos < len(tokens): continue
+-      tokens.append(int(out.item()))
++      tokens.append(_fast_token_int(out, token_cache) if fast_host else int(out.item()))
+       self._cached_tokens = tokens[:-1]
+       yield tokens[-1]
+--- a/tinygrad/llm/kernels/rockchip.py
++++ b/tinygrad/llm/kernels/rockchip.py
+@@ -19,6 +19,20 @@
+ # that launches a separate dequantize, query-rotary and key/value-store kernel
+ # per layer. Default off: it is an opt-in A/B switch, prefill is unaffected.
+ ONPU_DECODE_FUSED_QKV_ROPE = ContextVar('ONPU_DECODE_FUSED_QKV_ROPE',0)
++# ONPU_HOST_PHASE_FAST (default off; enabled by ONPU_DECODE_HOST_FAST): once the decode JIT is
++# captured and warm, layer.phase is no longer read (it only selects kernels while building a UOp
++# graph), so skip the per-call 2x197 phase writes + npu_mla_projections scan. Any capture/exec
++# path that still builds graphs runs with the flag off (captured is None or not warmed).
++ONPU_HOST_PHASE_FAST = ContextVar('ONPU_HOST_PHASE_FAST', 1 if getenv('ONPU_DECODE_HOST_FAST',0) else 0)
++
++
++def _phase_writes_needed(phase:str, selected) -> bool:
++  """False only in the ONPU_HOST_PHASE_FAST steady-state decode case: the captured replay
++  executes fixed programs, so layer.phase (which only selects kernels while building a UOp
++  graph) is never consulted again."""
++  if not ONPU_HOST_PHASE_FAST or phase != 'decode': return True
++  captured = getattr(selected, 'captured', None)
++  return captured is None or not getattr(captured, 'warmed', False)
+ 
+ @functools.cache
+ def _matmul(out:UOp, lhs:UOp, rhs:UOp, m:int, n:int, k:int, cores:int, column_offset:int, row_offset:int=0,
+@@ -821,11 +835,16 @@
+           variants[key] = jit if not variants else TinyJit(jit.fxn,prune=jit.prune)
+           if len(variants)>8: variants.pop(next(iter(variants)))
+         selected = variants[key]
+-      for layer in layers: layer.phase = phase
+-      # Resolve current hooks per call so earlier wrappers cannot retain retired
+-      # packed weights when configuration changes before captures are created.
+-      current_projections=[p for block in getattr(model,'blk',[]) if (p:=getattr(block,'npu_mla_projections',None)) is not None]
+-      for projection in current_projections:projection.phase=phase
++      # A warm captured replay executes fixed programs: layer.phase is only consulted while
++      # building a UOp graph, which cannot happen on the exec path. Skip the per-call writes.
++      fast_phase = not _phase_writes_needed(phase, selected)
++      current_projections:list = []
++      if not fast_phase:
++        for layer in layers: layer.phase = phase
++        # Resolve current hooks per call so earlier wrappers cannot retain retired
++        # packed weights when configuration changes before captures are created.
++        current_projections=[p for block in getattr(model,'blk',[]) if (p:=getattr(block,'npu_mla_projections',None)) is not None]
++        for projection in current_projections:projection.phase=phase
+       try:
+         with contextlib.ExitStack() as scope:
+           if phase=='prefill' and shared_state is not None:
+@@ -855,8 +874,9 @@
+             selected.captured = RockchipCapturedJit(selected.captured,cleaner,program_transform=transform)
+         return result
+       finally:
+-        for layer in layers: layer.phase = None
+-        for projection in current_projections:projection.phase=None
++        if not fast_phase:
++          for layer in layers: layer.phase = None
++          for projection in current_projections:projection.phase=None
+     # Parameter discovery traverses function attributes, but not weak handles.
+     setattr(run,'_rockchip_base_jit',weakref.ref(jit))
+     return run
+--- a/test/runtime/test_jit_input_cache.py
++++ b/test/runtime/test_jit_input_cache.py
+@@ -0,0 +1,135 @@
++"""ONPU_JIT_INPUT_CACHE: the per-JIT input template cache must be observationally identical
++to the full _prepare_jit_inputs path, and a no-op with the flag off."""
++import pytest
++from tinygrad import Tensor, TinyJit, UOp, dtypes
++from tinygrad.engine import jit as jitmod
++from tinygrad.helpers import Context
++
++_TBL = Tensor.arange(8).reshape(1, 8).float().to('CPU').realize()
++
++
++def _make_jit():
++  @TinyJit
++  def fwd(tokens, start_pos):
++    x = tokens.reshape(1, 1).float().expand(1, 8)
++    return (x + _TBL).argmax(-1)[0:1].reshape(1, 1)
++
++  return fwd
++
++
++def _token(value: int = 7) -> Tensor:
++  return Tensor([value], device='CPU', dtype=dtypes.int32).reshape(1, 1).realize()
++
++
++def _same(a, b) -> bool:
++  """(buf_uops, var_vals, names, expected_input_info) equality; UOps compare by identity."""
++  return a[0] == b[0] and a[1] == b[1] and a[2] == b[2] and a[3] == b[3]
++
++
++def _warm_jit(steps: int = 6):
++  """Build a JIT past its capture point; returns (jit, bound variable, token tensor)."""
++  jit, v, tok = _make_jit(), UOp.variable('start_pos', 0, 511), _token()
++  out = jit(tok, v.bind(1)).realize()
++  out = jit(out, v.bind(2)).realize()
++  for i in range(steps):
++    out = jit(out, v.bind(3 + i)).realize()
++  return jit, v, out
++
++
++def test_cached_prepare_matches_full_path_on_hit_and_miss():
++  v = UOp.variable('start_pos', 0, 511)
++  tok = _token()
++  cache: dict = {}
++  full0 = jitmod._prepare_jit_inputs((tok, v.bind(7)), {})
++  # miss (cache empty), then hit with a new bound value
++  miss0 = jitmod._prepare_jit_inputs_cached(cache, (tok, v.bind(7)), {})
++  hit1 = jitmod._prepare_jit_inputs_cached(cache, (tok, v.bind(8)), {})
++  full1 = jitmod._prepare_jit_inputs((tok, v.bind(8)), {})
++  assert _same(full0, miss0), (full0, miss0)
++  assert _same(full1, hit1), (full1, hit1)
++  assert hit1[1] == {'start_pos': 8}
++  assert len(cache) == 1
++  # a different tensor UOp must be a miss but still produce the full-path result
++  tok2 = _token(9)
++  full2 = jitmod._prepare_jit_inputs((tok2, v.bind(3)), {})
++  miss2 = jitmod._prepare_jit_inputs_cached(cache, (tok2, v.bind(3)), {})
++  assert _same(full2, miss2)
++  assert len(cache) == 2
++
++
++def test_cached_prepare_handles_container_arguments():
++  v = UOp.variable('start_pos', 0, 511)
++  tok = _token()
++  cache: dict = {}
++  args = ([tok], v.bind(5))
++  full = jitmod._prepare_jit_inputs(args, {})
++  for _ in range(3): assert _same(full, jitmod._prepare_jit_inputs_cached(cache, args, {}))
++  full_b = jitmod._prepare_jit_inputs((tok, v.bind(6)), {})
++  hit_b = jitmod._prepare_jit_inputs_cached(cache, (tok, v.bind(6)), {})
++  assert _same(full_b, hit_b)
++
++
++def test_unbound_uop_argument_still_raises():
++  v = UOp.variable('start_pos', 0, 511)
++  tok = _token()
++  cache: dict = {}
++  jitmod._prepare_jit_inputs_cached(cache, (tok, v.bind(1)), {})  # populate the template
++  with pytest.raises(AssertionError):
++    jitmod._prepare_jit_inputs((tok, v), {})
++  with pytest.raises(AssertionError):
++    jitmod._prepare_jit_inputs_cached(cache, (tok, v), {})
++
++
++def test_cache_is_bounded():
++  v = UOp.variable('start_pos', 0, 511)
++  cache: dict = {}
++  for i in range(32):
++    jitmod._prepare_jit_inputs_cached(cache, (_token(i), v.bind(i)), {})
++  assert len(cache) <= 8
++
++
++def _run_steady(jit, v, out, count: int):
++  ids = []
++  for i in range(count):
++    out = jit(out, v.bind(50 + i)).realize()
++    ids.append(int(out.item()))
++  return ids
++
++
++def test_steady_state_calls_skip_the_full_input_prep(monkeypatch):
++  def run(flag: int):
++    with Context(ONPU_JIT_INPUT_CACHE=flag):
++      jit, v, out = _warm_jit()
++      calls = {'full': 0}
++      orig = jitmod._prepare_jit_inputs_full
++
++      def counted(*a, **k):
++        calls['full'] += 1
++        return orig(*a, **k)
++
++      monkeypatch.setattr(jitmod, '_prepare_jit_inputs_full', counted)
++      ids = _run_steady(jit, v, out, 12)
++      return ids, calls['full']
++
++  off_ids, off_calls = run(0)
++  on_ids, on_calls = run(1)
++  assert off_ids == on_ids
++  assert off_calls == 12, f'flag off rebuilt inputs {off_calls} times instead of 12'
++  assert on_calls == 0, f'flag on still rebuilt inputs {on_calls} times'
++
++
++def test_steady_state_outputs_identical_with_flag_off_and_on():
++  def run(flag: int):
++    with Context(ONPU_JIT_INPUT_CACHE=flag):
++      jit, v, out = _warm_jit()
++      return _run_steady(jit, v, out, 16)
++
++  assert run(0) == run(1)
++
++
++def test_flag_off_does_not_touch_the_cache(monkeypatch):
++  with Context(ONPU_JIT_INPUT_CACHE=0):
++    jit, v, out = _warm_jit()
++    monkeypatch.setattr(jitmod, '_prepare_jit_inputs_cached',
++                        lambda *a, **k: (_ for _ in ()).throw(AssertionError('cached path used')))
++    assert len(_run_steady(jit, v, out, 4)) == 4
+--- a/test/models/test_generate_host_fast.py
++++ b/test/models/test_generate_host_fast.py
+@@ -0,0 +1,146 @@
++"""ONPU_GENERATE_FAST / ONPU_HOST_PHASE_FAST: the decode-loop host fast paths must be
++token-for-token identical to the original code, and provably inactive with the flags off."""
++import itertools
++from types import SimpleNamespace
++from unittest.mock import patch
++import pytest
++from tinygrad import Tensor, TinyJit, UOp, dtypes
++from tinygrad.helpers import Context
++from tinygrad.llm.model import Transformer, _fast_bind_var, _fast_token_int
++
++
++class TokenModel:
++  generate = Transformer.generate
++  __call__ = Transformer.__call__
++  get_start_pos = Transformer.get_start_pos
++  has_recurrent_block = False
++
++  def __init__(self):
++    self.max_context, self._cached_tokens, self._greedy_generation = 256, [], False
++    self.token_embd = SimpleNamespace(weight=Tensor.ones(1, device='CPU').realize())
++    self.blk = [SimpleNamespace(_reusable_prefix_len=lambda prefix, cached: prefix)]
++
++    def forward(tokens, pos, *args):
++      return ((tokens.sum(axis=1, keepdim=True) + Tensor(pos, device='CPU', dtype=dtypes.int32)) % 1009).cast(dtypes.int32).realize()
++
++    self.greedy_prefill_jit, self.greedy_rollout_jit = TinyJit(forward), TinyJit(forward)
++    self.greedy_uncached_jit = TinyJit(lambda ids: forward(ids, 0))
++    self.prefill_jit, self.rollout_jit = TinyJit(forward), TinyJit(forward)
++
++  def prefill_chunk_size(self, requested): return requested
++
++
++def _tokens(flag: int, count: int = 12):
++  with Context(DEV='CPU', ONPU_CPU_TOKEN_INPUTS=1, ONPU_GENERATE_FAST=flag):
++    model = TokenModel()
++    return list(itertools.islice(model.generate(list(range(1, 18)), chunk_size=32), count)), model
++
++
++# ---------------- _fast_bind_var: same object as UOp.bind ----------------
++
++@pytest.mark.parametrize('value', (0, 1, 7, 255, 511))
++def test_fast_bind_returns_the_same_hash_consed_uop_as_bind(value):
++  v = UOp.variable('start_pos', 0, 511)
++  fast, slow = _fast_bind_var(v, value), v.bind(value)
++  assert fast is slow, f'fast bind {fast!r} is not bind() result {slow!r}'
++
++
++def test_fast_bind_keeps_bind_error_behavior():
++  v = UOp.variable('start_pos', 0, 10)
++  with pytest.raises(AssertionError): v.bind(11)
++  with pytest.raises(AssertionError): _fast_bind_var(v, 11)
++  # non-trivial multiple_of falls back to bind() (same result, same asserts)
++  v4 = UOp.variable('step', 0, 100, multiple_of=4)
++  assert _fast_bind_var(v4, 8) is v4.bind(8)
++  with pytest.raises(AssertionError): _fast_bind_var(v4, 7)
++
++
++# ---------------- _fast_token_int: same value as int(t.item()) ----------------
++
++def test_fast_token_int_matches_item_and_caches_the_view():
++  cache = [None, None, None]
++  for value in (0, 42, 65024):
++    t = Tensor([value], device='CPU', dtype=dtypes.int32).reshape(1, 1).realize()
++    assert _fast_token_int(t, cache) == value == int(t.item())
++  # a different tensor UOp rebuilds the view
++  t2 = Tensor([65023], device='CPU', dtype=dtypes.int32).reshape(1, 1).realize()
++  assert _fast_token_int(t2, cache) == 65023
++
++
++def test_fast_token_int_reads_live_bytes_not_a_snapshot():
++  import struct
++  cache = [None, None, None]
++  t = Tensor([11], device='CPU', dtype=dtypes.int32).reshape(1, 1).realize()
++  assert _fast_token_int(t, cache) == 11
++  # the real decode loop rewrites this buffer every token in place; the cached view must see it
++  t.uop.base.realized._host_mv()[:] = memoryview(struct.pack('=i', 12))
++  assert _fast_token_int(t, cache) == 12 == int(t.item())
++
++
++def test_fast_token_int_falls_back_for_non_plain_tensors():
++  cache = [None, None, None]
++  lazy = Tensor([9], device='CPU', dtype=dtypes.int32).reshape(1, 1)
++  assert _fast_token_int(lazy, cache) == 9 == int(lazy.item())
++  # a view whose shape does not cover the whole buffer cannot be cast -> fallback
++  view = Tensor.arange(4, device='CPU').reshape(2, 2).realize()[0:1, 0:1]
++  assert _fast_token_int(view, cache) == int(view.item())
++
++
++# ---------------- generate: identical tokens, fast paths only with the flag ----------------
++
++def test_generate_tokens_identical_with_flag_off_and_on():
++  off_tokens, _ = _tokens(0)
++  on_tokens, _ = _tokens(1)
++  assert off_tokens == on_tokens
++  assert all(t.__class__ is int for t in on_tokens)
++
++
++def test_generate_flag_off_never_calls_the_fast_helpers():
++  with patch('tinygrad.llm.model._fast_token_int', side_effect=AssertionError('fast item used')), \
++       patch('tinygrad.llm.model._fast_bind_var', side_effect=AssertionError('fast bind used')):
++    tokens, _ = _tokens(0)
++  assert len(tokens) == 12
++
++
++def test_generate_flag_on_uses_the_fast_helpers():
++  seen = {'bind': 0, 'item': 0}
++  import tinygrad.llm.model as model
++  orig_bind, orig_item = model._fast_bind_var, model._fast_token_int
++
++  def bind(v, value):
++    seen['bind'] += 1
++    return orig_bind(v, value)
++
++  def item(t, cache):
++    seen['item'] += 1
++    return orig_item(t, cache)
++
++  with patch('tinygrad.llm.model._fast_bind_var', bind), patch('tinygrad.llm.model._fast_token_int', item):
++    tokens, _ = _tokens(1)
++  assert len(tokens) == 12 and seen['bind'] > 0 and seen['item'] == 12
++
++
++# ---------------- ONPU_HOST_PHASE_FAST decision helper ----------------
++
++def test_phase_writes_needed_only_skips_warm_decode():
++  from tinygrad.llm.kernels import rockchip
++
++  class Captured:
++    warmed = True
++
++  class Warm:
++    captured = Captured()
++
++  class Cold:
++    captured = None
++
++  class NotWarm:
++    captured = SimpleNamespace(warmed=False)
++
++  with Context(ONPU_HOST_PHASE_FAST=0):
++    assert rockchip._phase_writes_needed('decode', Warm())
++  with Context(ONPU_HOST_PHASE_FAST=1):
++    assert not rockchip._phase_writes_needed('decode', Warm())
++    assert rockchip._phase_writes_needed('prefill', Warm())
++    assert rockchip._phase_writes_needed('decode', Cold())
++    assert rockchip._phase_writes_needed('decode', NotWarm())
+--- a/scripts/bench_host_fast.py
++++ b/scripts/bench_host_fast.py
+@@ -0,0 +1,138 @@
++#!/usr/bin/env python3
++"""CPU-only before/after cost of the ONPU_DECODE_HOST_FAST levers in the decode loop.
++
++Measures the exact operations the flag replaces, on the same call shapes the real decode
++loop uses (one realized (1,1) int32 CPU token tensor, one bound start_pos variable, 197
++RockchipLinear-like layers, 28 blocks). No NPU, no model weights; one tiny CPU JIT is
++captured (clang cache hit after the first run, so this takes a few seconds).
++
++Usage (check /home/orangepi/oNPU/.hw-lock first):
++  DEV=CPU JIT=1 ROCKCHIP_TEST=0 PYTHONPATH=/home/orangepi/tg-exp-jit \
++  taskset -c 4 /home/orangepi/tinygrad/.venv/bin/python \
++  /home/orangepi/tg-exp-jit/scripts/bench_host_fast.py
++"""
++from __future__ import annotations
++import json
++import os
++import statistics
++import sys
++import time
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++from tinygrad import Tensor, dtypes, TinyJit  # noqa: E402
++from tinygrad.engine import jit as jitmod  # noqa: E402
++from tinygrad.llm.model import _fast_bind_var, _fast_token_int  # noqa: E402
++from tinygrad.uop.ops import UOp  # noqa: E402
++
++N_LAYERS, N_BLOCKS = 197, 28
++REPS, INNER = 300, 20
++
++
++def bench(fn, reps: int = REPS, inner: int = INNER) -> float:
++  groups = []
++  for _ in range(3):
++    samples = []
++    for _ in range(reps):
++      t0 = time.perf_counter()
++      for _ in range(inner): fn()
++      samples.append((time.perf_counter() - t0) / inner * 1e6)
++    groups.append(statistics.median(samples))
++  return min(groups)
++
++
++class Lin:
++  def __init__(self): self.phase = None
++
++
++class Blk:
++  pass
++
++
++def build_jit():
++  v = UOp.variable('start_pos', 0, 511)
++  tbl = Tensor.arange(8).reshape(1, 8).float().to('CPU').realize()
++
++  @TinyJit
++  def fwd(tokens, start_pos):
++    x = tokens.reshape(1, 1).float().expand(1, 8)
++    return (x + tbl).argmax(-1)[0:1].reshape(1, 1)
++
++  tok = Tensor([7], device='CPU', dtype=dtypes.int32).reshape(1, 1).realize()
++  out = fwd(tok, v.bind(3)).realize()
++  out = fwd(out, v.bind(4)).realize()  # capture
++  for i in range(4): out = fwd(out, v.bind(10 + i)).realize()
++  return fwd, v, out
++
++
++def main() -> int:
++  rows: dict[str, dict[str, float]] = {}
++  layers = [Lin() for _ in range(N_LAYERS)]
++  blocks = [Blk() for _ in range(N_BLOCKS)]
++
++  # 1) in_phase steady-state decode: 2x197 phase writes + 28-block projection scan
++  def phase_writes() -> None:
++    for layer in layers: layer.phase = 'decode'
++    for layer in layers: layer.phase = None
++    [p for block in blocks if (p := getattr(block, 'npu_mla_projections', None)) is not None]
++
++  rows['phase_writes+scan'] = {'off': bench(phase_writes), 'on': bench(lambda: None)}
++
++  # 2) _prepare_jit_inputs: full per call vs cached template
++  fwd, v, out = build_jit()
++  cache: dict = {}
++  args = (out, v.bind(100))
++
++  def prep_full() -> None:
++    jitmod._prepare_jit_inputs((out, v.bind(100)), {})
++
++  jitmod._prepare_jit_inputs_cached(cache, args, {})  # prime
++  def prep_cached() -> None:
++    jitmod._prepare_jit_inputs_cached(cache, (out, v.bind(100)), {})
++
++  rows['_prepare_jit_inputs'] = {'off': bench(prep_full), 'on': bench(prep_cached)}
++
++  # 3) token readback: int(t.item()) vs cached memoryview
++  item_cache = [None, None, None]
++  rows['token_readback'] = {'off': bench(lambda: int(out.item())), 'on': bench(lambda: _fast_token_int(out, item_cache))}
++
++  # 4) bound UOp: UOp.bind vs _fast_bind_var
++  pos = [0]
++  def bind_slow() -> None:
++    pos[0] = 100 + (pos[0] + 1) % 300
++    v.bind(pos[0])
++
++  rows['uop_bind (start_pos)'] = {'off': bench(bind_slow), 'on': bench(lambda: _fast_bind_var(v, 123))}
++
++  # 5) no-op Tensor.realize vs the base-buffer check that replaces it
++  rows['noop_realize'] = {'off': bench(lambda: out.realize()),
++                          'on': bench(lambda: out.uop.base.realized is not None)}
++
++  # 6) no-op Tensor.contiguous vs the buffer-identity check that replaces it
++  rows['noop_contiguous'] = {'off': bench(lambda: out.contiguous()),
++                             'on': bench(lambda: out.uop.has_buffer_identity())}
++
++  # 7) v_toks.bind(1) memoized (decode n_toks is 1 every token)
++  vtoks = UOp.variable('toks', 1, 32)
++  tb = {1: vtoks.bind(1)}
++  rows['v_toks.bind memo'] = {'off': bench(lambda: vtoks.bind(1)), 'on': bench(lambda: tb[1])}
++
++  total_off = sum(r['off'] for r in rows.values())
++  total_on = sum(r['on'] for r in rows.values())
++  out_json = {
++      'cpu_only': True,
++      'us_per_call': {name: {k: round(val, 3) for k, val in row.items()} for name, row in rows.items()},
++      'saving_us_per_token': {name: round(row['off'] - row['on'], 3) for name, row in rows.items()},
++      'total_off_us': round(total_off, 2),
++      'total_on_us': round(total_on, 2),
++      'expected_saving_us_per_token': round(total_off - total_on, 2),
++      'notes': ('fingerprint of the savings; the generated loop also avoids one no-op realize and '
++                'one no-op contiguous per token, and the cached prep skips the substitution/unbind walk. '
++                'Real per-token saving is this sum minus any fallback (flag off => exactly 0).'),
++  }
++  print(json.dumps(out_json, indent=1))
++  return 0
++
++
++if __name__ == '__main__':
++  raise SystemExit(main())
+--- a/scripts/bench_external_pieces.py
++++ b/scripts/bench_external_pieces.py
+@@ -0,0 +1,231 @@
++#!/usr/bin/env python3
++"""CPU-only microbenchmark of the pieces that compose the decode loop's
++`external_model_generate` (~0.68 ms/token on the shipped stack).
++
++No NPU, no model weights, no benchmarks: builds stand-ins that match the real counts
++and call signatures (197 RockchipLinear-like layers, 28 blocks, one real AttentionPool,
++one real IdleHelper, a real TinyJit whose decode input is the previous output tensor,
++one realized (1,1) int32 CPU token tensor). Reports us/call for each named piece.
++
++Usage (box must be free, single core, <60 s incl. one tiny clang compile):
++  DEV=CPU JIT=1 ROCKCHIP_TEST=0 PYTHONPATH=/home/orangepi/tg-exp-jit \
++  taskset -c 4 /home/orangepi/tinygrad/.venv/bin/python \
++  /home/orangepi/tg-exp-jit/scripts/bench_external_pieces.py
++"""
++from __future__ import annotations
++import os
++import statistics
++import sys
++import time
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++
++from tinygrad import Tensor, dtypes, TinyJit  # noqa: E402
++from tinygrad.engine.jit import _prepare_jit_inputs  # noqa: E402
++from tinygrad.uop.ops import UOp  # noqa: E402
++
++N_LAYERS = 197
++N_BLOCKS = 28
++REPS = 300
++INNER = 20
++
++
++def bench(fn, reps: int = REPS, inner: int = INNER) -> float:
++  """us/call, median over reps of (inner calls). Best of 3 groups."""
++  groups = []
++  for _ in range(3):
++    samples = []
++    for _ in range(reps):
++      t0 = time.perf_counter()
++      for _ in range(inner): fn()
++      samples.append((time.perf_counter() - t0) / inner * 1e6)
++    groups.append(statistics.median(samples))
++  return min(groups)
++
++
++class Lin:
++  _slot_names = ("phase",)
++
++  def __init__(self): self.phase = None
++
++
++class Blk:
++  pass
++
++
++def piece_simple() -> dict[str, float]:
++  layers = [Lin() for _ in range(N_LAYERS)]
++  blocks = [Blk() for _ in range(N_BLOCKS)]
++  rows: dict[str, float] = {}
++
++  def phase_loops() -> None:
++    for layer in layers: layer.phase = 'decode'
++    for layer in layers: layer.phase = None
++
++  def projection_scan() -> None:
++    return [p for block in blocks if (p := getattr(block, 'npu_mla_projections', None)) is not None]
++
++  rows['phase_loops (2x197 setattr)'] = bench(phase_loops)
++  rows['projection_scan (28 getattr)'] = bench(projection_scan)
++  return rows
++
++
++def piece_pool_helper() -> dict[str, float]:
++  from tinygrad.llm.kernels.rockchip_pool import AttentionPool
++  from tinygrad.llm.kernels.rockchip_idle import IdleHelper
++  rows: dict[str, float] = {}
++
++  pool = AttentionPool()
++  t0 = time.perf_counter()
++  for _ in range(500):
++    with pool: pass
++  dt = (time.perf_counter() - t0) / 500 * 1e6
++  rows['AttentionPool enter+exit (whole)'] = dt
++
++  helper = IdleHelper()
++  t0 = time.perf_counter()
++  for _ in range(500):
++    with helper: pass
++  dt = (time.perf_counter() - t0) / 500 * 1e6
++  rows['IdleHelper enter+exit (whole)'] = dt
++  return rows
++
++
++def build_decode_jit() -> tuple[TinyJit, UOp, Tensor]:
++  """A TinyJit whose steady-state call signature matches decode:
++  fwd(token_tensor (1,1) int32 realized CPU, bound UOp start_pos) -> token tensor (1,1) int32."""
++  v_start = UOp.variable("start_pos", 0, 511)
++  tbl = Tensor.arange(8).reshape(1, 8).float().to('CPU').realize()
++
++  @TinyJit
++  def fwd(tokens, start_pos):
++    x = tokens.reshape(1, 1).float().expand(1, 8)
++    return (x + tbl).argmax(-1)[0:1].reshape(1, 1)
++
++  tok = Tensor([7], device='CPU', dtype=dtypes.int32).reshape(1, 1).realize()
++  out = fwd(tok, v_start.bind(3)).realize()
++  out = fwd(out, v_start.bind(4)).realize()   # capture
++  out = fwd(out, v_start.bind(5)).realize()   # first exec
++  return fwd, v_start, out
++
++
++def describe_uop(tag: str, u: UOp) -> dict:
++  info = {'tag': tag, 'op': u.op.name, 'shape': tuple(u.max_shape)}
++  try:
++    info['toposort_nodes'] = len(u.toposort())
++  except Exception:  # noqa: BLE001
++    info['toposort_nodes'] = -1
++  try:
++    info['backward_slice'] = len(u.backward_slice_with_self)
++  except Exception:  # noqa: BLE001
++    info['backward_slice'] = -1
++  info['base_op'] = u.base.op.name
++  info['is_realized'] = u.is_realized
++  info['has_buffer_identity'] = u.has_buffer_identity()
++  return info
++
++
++def piece_jit_prep() -> tuple[dict[str, float], dict, dict]:
++  fwd, v_start, out = build_decode_jit()
++  rows: dict[str, float] = {}
++  uop_info = {'ret_uop': describe_uop('ret', out.uop)}
++
++  # what does the real path see as its input?
++  cont = out.contiguous()
++  uop_info['contiguous_returns_self'] = cont is out
++  uop_info['contiguous_uop'] = describe_uop('after_contiguous', cont.uop)
++
++  def prep_call() -> None:
++    sp = v_start.bind(int(time.perf_counter_ns() % 511))
++    _prepare_jit_inputs((cont, sp), {})
++
++  rows['_prepare_jit_inputs (whole)'] = bench(prep_call)
++
++  # sub-steps of _prepare_jit_inputs, same arg shape
++  sps = [v_start.bind(i % 511) for i in range(INNER)]
++
++  def step_get_input_uops() -> None:
++    for sp in sps:
++      tensors = [cont]
++      flatten_uops = [u for t in tensors for u in ([t.uop.src[0]] if t.uop.op.name == 'UNSHARD' else [t.uop])]
++      for u in flatten_uops: u.is_virtual
++
++  def step_substitute() -> None:
++    from tinygrad.uop.movement import mop_cleanup
++    from tinygrad.uop.ops import Ops
++    u = cont.uop
++    u.substitute({u.base: UOp(Ops.NOOP)}, extra_pm=mop_cleanup)
++
++  def step_unbind_all() -> None:
++    cont.uop.unbind_all()
++
++  def step_var_vals() -> None:
++    for sp in sps: sp.unbind()
++    from tinygrad.helpers import merge_dicts  # noqa: F401
++    merge_dicts([{}])
++
++  rows['  get_input_uops+is_virtual'] = bench(step_get_input_uops)
++  rows['  substitute(base->NOOP, mop_cleanup)'] = bench(step_substitute)
++  rows['  unbind_all()'] = bench(step_unbind_all)
++  rows['  var_vals (UOp unbind)'] = bench(step_var_vals)
++
++  # whole _TinyJit.__call__ minus the actual captured execution: measure call cost with
++  # the same input by timing the real jit call and subtracting a bare captured call.
++  state = {'pos': 100}
++
++  def jit_call() -> None:
++    sp = v_start.bind(state['pos'] % 511)
++    state['pos'] += 1
++    fwd(out, sp)
++
++  # warm cache
++  for i in range(20): jit_call()
++  rows['_TinyJit.__call__ (whole, incl exec)'] = bench(jit_call)
++
++  # item()/realize() on the produced token tensor
++  tokbuf = Tensor([5], device='CPU', dtype=dtypes.int32).reshape(1, 1).realize()
++
++  def item_call() -> None:
++    int(tokbuf.item())
++
++  def realize_call() -> None:
++    tokbuf.realize()
++
++  rows['int(token.item())'] = bench(item_call)
++  rows['token.realize()'] = bench(realize_call)
++
++  # generate-loop bookkeeping pieces (binds, list slices, appends, shape checks)
++  toks = list(range(129, 129 + 1))
++  cached = list(range(129))
++
++  def bookkeeping() -> None:
++    inp = tokbuf if 128 >= 129 else None  # noqa: F841
++    toks.append(int(tokbuf.item()))
++    toks.pop()
++    _ = cached[:128]
++    _ = toks[:-1]
++
++  rows['generate bookkeeping (bind/slice/item)'] = bench(bookkeeping)
++  return rows, uop_info, {}
++
++
++def main() -> int:
++  out: dict[str, object] = {'cpu_only': True, 'n_layers': N_LAYERS, 'n_blocks': N_BLOCKS}
++  rows: dict[str, float] = {}
++  rows.update(piece_simple())
++  rows.update(piece_pool_helper())
++  jit_rows, uop_info, _ = piece_jit_prep()
++  rows.update(jit_rows)
++  out['us_per_call'] = {k: round(v, 3) for k, v in rows.items()}
++  out['uop_info'] = uop_info
++  named = sum(rows[k] for k in rows if not k.startswith('  '))
++  out['named_sum_us'] = round(named, 2)
++  out['reported_external_us'] = 680.0
++  out['unexplained_us'] = round(680.0 - named, 2)
++  import json
++  print(json.dumps(out, indent=1))
++  return 0
++
++
++if __name__ == "__main__":
++  raise SystemExit(main())
+--- a/scripts/probe_external_breakdown.py
++++ b/scripts/probe_external_breakdown.py
+@@ -0,0 +1,679 @@
++#!/usr/bin/env python3
++"""Where does `external_model_generate` (wall - jit_total, ~0.68 ms/token) go?
++
++Extends scripts/probe_where_time_goes_stack.py with a finer level of instrumentation,
++plus an optional cProfile of the whole decode phase (cheap: the token is 99.7% native
++replay, so profiling the Python around it costs ~nothing).
++
++Runs the SAME official benchmark invocation as scripts/probe_decode.py from the
++PRISTINE shipped tree, ONPU_REPLAY_PROFILE off.
++
++Per-token additive buckets (perf_counter, snapshotted at every yielded token; the
++prefill interval of every generate call is dropped):
++
++  bench_caller     benchmark loop body between two yields (generator resume gap)
++  tf_call          Transformer.__call__ (contiguous + JIT dispatch)
++  phase_wrapper    in_phase `run` closure (whole: layer phase writes, pool/helper scopes)
++  tinyjit          _TinyJit.__call__ (prep + checks + captured exec)
++  prep             _prepare_jit_inputs (module-global patch)
++  captured         RockchipCapturedJit.__call__ (whole native dispatch)
++  valid/native_total/replay_c/input_copies   inner split of captured
++  item             Tensor.item (the `int(out.item())` token readback)
++  contiguous / realize / schedule / uop_bind / uop_substitute
++  pool_enter/pool_exit helper_enter/helper_exit sched_get/sched_set
++  gc0/gc1/gc2      time spent in gc collections
++  kernel_exec      host linear executions launched OUTSIDE the replay (smoking gun)
++
++Non-overlapping external decomposition (sum == external):
++  external = wall - captured
++           = bench_caller + tf_overhead + phase_extra + tinyjit_checks + prep
++             + generate_rest + item + mystery
++  tf_overhead   = tf_call - phase_wrapper
++  phase_extra   = phase_wrapper - tinyjit
++  tinyjit_checks= tinyjit - prep - captured
++  generate_rest = wall - bench_caller - tf_call - item - captured - valid ...
++
++Also prints: signatures of the decode `_prepare_jit_inputs` arguments (tensor UOp
++structure), kernel_count delta per token outside the replay, and gc collection counts.
++
++HARDWARE: uses the NPU. The Lead runs this (single owner, ~90-150 s).
++
++  /home/orangepi/tinygrad/.venv/bin/python \
++    /home/orangepi/tg-exp-jit/scripts/probe_external_breakdown.py \
++    --tokens 32 --warmups 2 --runs 2 --report /tmp/extbr_backend.json \
++    --json-out /tmp/extbr.json --cprofile /tmp/extbr.prof.txt
++
++  # A/B a candidate flag (env is applied before the tree import):
++  ... --env ONPU_DECODE_HOST_FAST=1
++
++Selftest (no NPU):
++  /home/orangepi/tinygrad/.venv/bin/python \
++    /home/orangepi/tg-exp-jit/scripts/probe_external_breakdown.py --selftest
++"""
++from __future__ import annotations
++
++import argparse
++import cProfile
++import itertools
++import gc
++import io
++import json
++import os
++import pstats
++import statistics
++import sys
++import time
++from collections import Counter
++from pathlib import Path
++
++PRISTINE = "/home/orangepi/tg-exp-stream"
++CKPT = "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/ChatGLM3-6B/chatglm3-6b.Q8_0.gguf"
++TOKENS = ("/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/"
++          "staged/chatglm-mapped-weights-v1/chatglm3-6b.tokens")
++
++# soak-v16 (current shipped) configuration: 11 base flags + the 4 session-2 levers.
++SHIPPED_ENV = {
++    "ONPU_WIDE_RAW_SWIGLU": "1", "ONPU_NPU_DOMAINS": "3", "ONPU_NPU_DOMAIN_BYTES": "3221225472",
++    "ONPU_VECTOR_SIGMOID": "1", "ONPU_CPU_DECODE_POOL": "1", "ONPU_HOST_POOL_WFE": "1",
++    "ONPU_EXP2_FAST_PATH": "1", "ONPU_GROUPED_DECODE_DOWN": "1", "ONPU_CPU_RMS_ALL_ROWS": "1",
++    "ONPU_INT8_REUSE_ACTIVATION": "1", "ONPU_INT8_DECODE_NARROW_CBUF": "1",
++    "ONPU_MERGE_SUBMITS": "2", "ONPU_WIDE_RAW_SWIGLU_DECODE": "1",
++    "ONPU_DECODE_FUSED_QKV_ROPE": "1", "ONPU_REPLAY_FAST_VALID": "1",
++    "DEV": "CPU", "HALF": "1", "JIT": "1", "CAPTURING": "1", "PARALLEL": "0", "DEBUG": "0",
++    "PROFILE": "0", "VIZ": "0", "PYTHONPATH": PRISTINE, "PYTHONDONTWRITEBYTECODE": "1",
++}
++
++FLAG_NAMES = ("ONPU_DECODE_HOST_FAST", "ONPU_JIT_INPUT_CACHE", "ONPU_HOST_PHASE_FAST", "ONPU_GENERATE_FAST")
++
++KERNEL_COUNT = [0]
++
++
++def benchmark_argv(tokens: int, warmups: int, runs: int, report: Path) -> list[str]:
++  return ["benchmark_inference", "--checkpoint", CKPT, "--input", TOKENS, "--device", "CPU",
++          "--prefill", "on", "--decode", "on", "--context", "512", "--tokens", str(tokens),
++          "--warmups", str(warmups), "--runs", str(runs), "--precision", "int8",
++          "--tile-columns", "24576", "--chunk-size", "128", "--fuse-projections",
++          "--cpu-attention", "--native-replay", "--fused-qkv", "--cpu-norm",
++          "--split-down", "--cpu-fast-softmax", "--cache-cleaning", "--wake-helper",
++          "--share-projection-weights", "--cpu-pool", "--cpu-prefill-pool",
++          "--fused-ffn", "--defer-weight-realization", "--file-backed-cpu-weights",
++          "--fused-swiglu-ffn", "--cpu-q8-embedding", "--report", str(report)]
++
++
++class Timers:
++  """Additive buckets + per-yield snapshots (same scheme as probe_where_time_goes_stack)."""
++
++  def __init__(self) -> None:
++    self.bucket: dict[str, float] = {}
++    self.count: dict[str, int] = {}
++    self.snapshots: list[tuple[int, dict[str, float], dict[str, int], int]] = []
++    self.intervals: list[tuple[int, float]] = []
++    self.call_id = 0
++    self.in_native = 0
++    self.in_jit = 0
++    self.in_wrapper = 0
++    self.enabled = False
++    self.prep_signatures: Counter[tuple] = Counter()
++    self.prep_calls = 0
++
++  def add(self, name: str, dt: float) -> None:
++    self.bucket[name] = self.bucket.get(name, 0.0) + dt
++    self.count[name] = self.count.get(name, 0) + 1
++
++  def snapshot(self) -> dict[str, float]: return dict(self.bucket)
++  def count_snapshot(self) -> dict[str, int]: return dict(self.count)
++
++
++def _arg_sig(v, depth: int = 0) -> tuple:
++  from tinygrad import Tensor
++  from tinygrad.uop.ops import UOp
++  if isinstance(v, Tensor):
++    u = v.uop
++    try:
++      nodes = len(u.toposort())
++    except Exception:  # noqa: BLE001
++      nodes = -1
++    return ("Tensor", u.op.name, u.base.op.name, nodes, bool(u.is_realized), bool(u.has_buffer_identity()),
++            tuple(u.max_shape), str(v.dtype), str(v.device))
++  if isinstance(v, UOp):
++    name = None
++    try:
++      name = v.arg.name if v.op.name == "PARAM" else None
++    except Exception:  # noqa: BLE001
++      pass
++    return ("UOp", v.op.name, name, bool(getattr(v, "is_bound_var", False)),
++            tuple(v.max_shape) if hasattr(v, "max_shape") else None)
++  if isinstance(v, (tuple, list)) and depth < 2:
++    return (type(v).__name__, tuple(_arg_sig(x, depth + 1) for x in v))
++  if isinstance(v, dict) and depth < 2:
++    return ("dict", tuple((k, _arg_sig(x, depth + 1)) for k, x in v.items()))
++  return (type(v).__name__,)
++
++
++def make_probe(timers: Timers):
++  """Install every wrapper; returns (restore, targets, rr, bi, llm_model)."""
++  import tinygrad.llm.model as llm_model
++  import tinygrad.engine.jit as jitmod
++  import tinygrad.engine.realize as realizemod  # noqa: F401
++  import tinygrad.mixin.op as opmixin
++  import tinygrad.mixin.elementwise as ewmixin
++  import tinygrad.tensor as tensormod
++  from tinygrad.uop.ops import UOp
++  from tinygrad.llm.kernels import rockchip_replay as rr
++  import extra.rockchip.benchmark_inference as bi
++
++  restore: list[tuple[object, str, object]] = []
++  targets: list[str] = []
++
++  def patch(obj, name: str, value) -> None:
++    orig = getattr(obj, name)
++    restore.append((obj, name, orig))
++    setattr(obj, name, value)
++
++  # ---------------- generate: wall interval + resume-gap (benchmark caller) ----------------
++  original_generate = llm_model.Transformer.generate
++
++  def generate(self, *fargs, **fkwargs):
++    timers.call_id += 1
++    call_id = timers.call_id
++    last = time.perf_counter()
++    resume_t: float | None = None
++    for token in original_generate(self, *fargs, **fkwargs):
++      now = time.perf_counter()
++      if resume_t is not None: timers.add("bench_caller", now - resume_t)
++      timers.intervals.append((call_id, now - last))
++      timers.snapshots.append((call_id, timers.snapshot(), timers.count_snapshot(), KERNEL_COUNT[0]))
++      last = now
++      try:
++        yield token
++      finally:
++        resume_t = time.perf_counter()
++
++  patch(llm_model.Transformer, "generate", generate)
++  targets.append("Transformer.generate")
++
++  # ---------------- Transformer.__call__ (dispatch incl. contiguous) ----------------
++  original_call = llm_model.Transformer.__call__
++
++  def tf_call(self, tokens, start_pos, temperature):
++    t0 = time.perf_counter()
++    try: return original_call(self, tokens, start_pos, temperature)
++    finally: timers.add("tf_call", time.perf_counter() - t0)
++
++  patch(llm_model.Transformer, "__call__", tf_call)
++  targets.append("Transformer.__call__")
++
++  # ---------------- configure hook: time the in_phase `run` wrapper ----------------
++  import tinygrad.llm.kernels.rockchip as rk
++  original_configure = rk.configure
++
++  def configure_hook(*args, **kwargs):
++    result = original_configure(*args, **kwargs)
++    model = args[0] if args else kwargs.get("model")
++    for attr in ("prefill_jit", "rollout_jit", "greedy_prefill_jit", "greedy_uncached_jit", "greedy_rollout_jit",
++                 "embeddings_prefill_jit", "greedy_embeddings_prefill_jit", "sampled_embeddings_prefill_jit"):
++      fn = getattr(model, attr, None)
++      if fn is None or not callable(fn) or getattr(fn, "_probe_phase_timed", False): continue
++
++      def timed(*a, _fn=fn, **k):
++        t0 = time.perf_counter()
++        timers.in_wrapper += 1
++        try: return _fn(*a, **k)
++        finally:
++          timers.in_wrapper -= 1
++          if timers.enabled: timers.add("phase_wrapper", time.perf_counter() - t0)
++
++      timed._probe_phase_timed = True
++      if hasattr(fn, "_rockchip_base_jit"): timed._rockchip_base_jit = fn._rockchip_base_jit
++      setattr(model, attr, timed)
++    return result
++
++  patch(rk, "configure", configure_hook)
++  targets.append("rockchip.configure")
++
++  # ---------------- AttentionPool / IdleHelper scopes ----------------
++  try:
++    from tinygrad.llm.kernels.rockchip_pool import AttentionPool
++    for name in ("__enter__", "__exit__"):
++      orig = getattr(AttentionPool, name)
++
++      def pool_scope(self, _orig=orig, _name=name, *a):
++        t0 = time.perf_counter()
++        try: return _orig(self, *a)
++        finally:
++          if timers.enabled: timers.add(f"pool_{_name.strip('_')}", time.perf_counter() - t0)
++
++      patch(AttentionPool, name, pool_scope)
++    targets.append("AttentionPool.__enter__/__exit__")
++  except Exception as exc:  # noqa: BLE001
++    print(f"[warn] pool instrumentation skipped: {exc}")
++
++  try:
++    from tinygrad.llm.kernels.rockchip_idle import IdleHelper
++    for name in ("__enter__", "__exit__"):
++      orig = getattr(IdleHelper, name)
++
++      def helper_scope(self, _orig=orig, _name=name, *a):
++        t0 = time.perf_counter()
++        try: return _orig(self, *a)
++        finally:
++          if timers.enabled: timers.add(f"helper_{_name.strip('_')}", time.perf_counter() - t0)
++
++      patch(IdleHelper, name, helper_scope)
++    targets.append("IdleHelper.__enter__/__exit__")
++  except Exception as exc:  # noqa: BLE001
++    print(f"[warn] idle-helper instrumentation skipped: {exc}")
++
++  # ---------------- _prepare_jit_inputs (+ argument signature census) ----------------
++  original_prep = jitmod._prepare_jit_inputs
++
++  def prep(*a, **k):
++    timers.prep_calls += 1
++    if timers.enabled and timers.prep_calls <= 80 and timers.prep_calls % 7 == 1:
++      try: timers.prep_signatures[tuple(_arg_sig(v) for v in a)] += 1
++      except Exception:  # noqa: BLE001
++        pass
++    t0 = time.perf_counter()
++    try: return original_prep(*a, **k)
++    finally: timers.add("prep", time.perf_counter() - t0)
++
++  patch(jitmod, "_prepare_jit_inputs", prep)
++  targets.append("_prepare_jit_inputs")
++
++  # ---------------- _TinyJit.__call__ ----------------
++  original_tinyjit_call = jitmod._TinyJit.__call__
++
++  def tinyjit_call(self, *a, **k):
++    t0 = time.perf_counter()
++    try: return original_tinyjit_call(self, *a, **k)
++    finally: timers.add("tinyjit", time.perf_counter() - t0)
++
++  patch(jitmod._TinyJit, "__call__", tinyjit_call)
++  targets.append("_TinyJit.__call__")
++
++  # ---------------- captured native replay (same split as the stack probe) ----------------
++  original_jit_call = rr.RockchipCapturedJit.__call__
++
++  def jit_call(self, input_uops, var_vals):
++    timers.in_jit += 1
++    t0 = time.perf_counter()
++    try: return original_jit_call(self, input_uops, var_vals)
++    finally:
++      timers.in_jit -= 1
++      timers.add("captured", time.perf_counter() - t0)
++
++  patch(rr.RockchipCapturedJit, "__call__", jit_call)
++  targets.append("RockchipCapturedJit.__call__")
++
++  original_valid = rr.NativeReplay.valid
++
++  def valid(self, inputs):
++    t0 = time.perf_counter()
++    try: return original_valid(self, inputs)
++    finally: timers.add("valid", time.perf_counter() - t0)
++
++  patch(rr.NativeReplay, "valid", valid)
++  targets.append("NativeReplay.valid")
++
++  original_native_call = rr.NativeReplay.__call__
++
++  def native_call(self, inputs, values):
++    if not getattr(self, "_extbr_fxn_wrapped", False):
++      original_fxn = self.program.fxn
++
++      def timed_fxn(*fargs):
++        t0 = time.perf_counter()
++        try: return original_fxn(*fargs)
++        finally: timers.add("replay_c", time.perf_counter() - t0)
++
++      self.program.fxn = timed_fxn
++      self._extbr_fxn_wrapped = True
++    timers.in_native += 1
++    t0 = time.perf_counter()
++    try: return original_native_call(self, inputs, values)
++    finally:
++      timers.in_native -= 1
++      timers.add("native_total", time.perf_counter() - t0)
++
++  patch(rr.NativeReplay, "__call__", native_call)
++  targets.append("NativeReplay.__call__")
++
++  original_copy = rr._copy_scalar_input
++
++  def copy_wrapped(*fargs):
++    t0 = time.perf_counter()
++    try: return original_copy(*fargs)
++    finally:
++      if timers.in_jit: timers.add("input_copies", time.perf_counter() - t0)
++
++  patch(rr, "_copy_scalar_input", copy_wrapped)
++  targets.append("_copy_scalar_input")
++
++  # ---------------- token readback / tensor plumbing ----------------
++  original_item = opmixin.OpMixin.item
++
++  def item(self):
++    t0 = time.perf_counter()
++    try: return original_item(self)
++    finally: timers.add("item", time.perf_counter() - t0)
++
++  patch(opmixin.OpMixin, "item", item)
++  targets.append("Tensor.item")
++
++  original_contiguous = ewmixin.ElementwiseMixin.contiguous
++
++  def contiguous(self):
++    t0 = time.perf_counter()
++    try: return original_contiguous(self)
++    finally: timers.add("contiguous", time.perf_counter() - t0)
++
++  patch(ewmixin.ElementwiseMixin, "contiguous", contiguous)
++  targets.append("Tensor.contiguous")
++
++  original_realize = tensormod.Tensor.realize
++
++  def realize(self, *lst, do_update_stats=True):
++    t0 = time.perf_counter()
++    try: return original_realize(self, *lst, do_update_stats=do_update_stats)
++    finally: timers.add("realize", time.perf_counter() - t0)
++
++  patch(tensormod.Tensor, "realize", realize)
++  targets.append("Tensor.realize")
++
++  original_linear_with_vars = tensormod.Tensor.linear_with_vars
++
++  def linear_with_vars(self, *lst):
++    t0 = time.perf_counter()
++    try: return original_linear_with_vars(self, *lst)
++    finally: timers.add("schedule", time.perf_counter() - t0)
++
++  patch(tensormod.Tensor, "linear_with_vars", linear_with_vars)
++  targets.append("Tensor.linear_with_vars")
++
++  for mod in (tensormod, jitmod):
++    if hasattr(mod, "run_linear"):
++      original_run = mod.run_linear
++
++      def run_wrapped(*a, _orig=original_run, **k):
++        inreplay = timers.in_native or timers.in_jit
++        t0 = time.perf_counter()
++        try: return _orig(*a, **k)
++        finally:
++          if not inreplay and timers.enabled:
++            timers.add("kernel_exec", time.perf_counter() - t0)
++            KERNEL_COUNT[0] += 1
++
++      patch(mod, "run_linear", run_wrapped)
++  targets.append("run_linear (outside replay)")
++
++  # ---------------- UOp bind / substitute ----------------
++  original_bind = UOp.bind
++
++  def bind(self, val):
++    t0 = time.perf_counter()
++    try: return original_bind(self, val)
++    finally: timers.add("uop_bind", time.perf_counter() - t0)
++
++  patch(UOp, "bind", bind)
++  targets.append("UOp.bind")
++
++  original_substitute = UOp.substitute
++
++  def substitute(self, *a, **k):
++    t0 = time.perf_counter()
++    try: return original_substitute(self, *a, **k)
++    finally: timers.add("uop_substitute", time.perf_counter() - t0)
++
++  patch(UOp, "substitute", substitute)
++  targets.append("UOp.substitute")
++
++  # ---------------- sched affinity syscalls ----------------
++  for name in ("sched_getaffinity", "sched_setaffinity"):
++    orig = getattr(os, name)
++
++    def sched(*a, _orig=orig, _name=name, **k):
++      t0 = time.perf_counter()
++      try: return _orig(*a, **k)
++      finally:
++        if timers.enabled: timers.add(_name, time.perf_counter() - t0)
++
++    patch(os, name, sched)
++  targets.append("os.sched_*affinity")
++
++  return (lambda: [setattr(obj, name, orig) for obj, name, orig in reversed(restore)]), targets, rr, bi, llm_model
++
++
++def main() -> int:
++  ap = argparse.ArgumentParser()
++  ap.add_argument("--tokens", type=int, default=32)
++  ap.add_argument("--warmups", type=int, default=2)
++  ap.add_argument("--runs", type=int, default=2)
++  ap.add_argument("--report", default="/tmp/extbr_backend.json")
++  ap.add_argument("--json-out", default=None)
++  ap.add_argument("--cprofile", default=None, help="write cProfile text stats of a separate warm decode call here")
++  ap.add_argument("--profile-tokens", type=int, default=24, help="decode tokens in the optional profiled call")
++  ap.add_argument("--env", action="append", default=[], metavar="K=V", help="extra env (candidate flag A/B)")
++  ap.add_argument("--selftest", action="store_true")
++  args = ap.parse_args()
++
++  extra_env: dict[str, str] = {}
++  for item in args.env:
++    if "=" not in item:
++      raise SystemExit(f"--env needs K=V, got {item!r}")
++    k, v = item.split("=", 1)
++    extra_env[k.strip()] = v.strip()
++  env = {**SHIPPED_ENV, **extra_env}
++  os.environ.update(env)
++  sys.path.insert(0, PRISTINE)
++
++  timers = Timers()
++  try:
++    restore, targets, rr, bi, llm_model = make_probe(timers)
++  except Exception as exc:  # noqa: BLE001
++    print(json.dumps({"error": f"instrumentation install failed: {exc!r}"}))
++    raise
++  report_path = Path(args.report)
++  report_path.unlink(missing_ok=True)
++  if args.selftest:
++    restore()
++    print(json.dumps({"ok": True, "tree": PRISTINE, "targets": targets,
++                      "flags": {k: env.get(k) for k in FLAG_NAMES}}))
++    return 0
++
++  # ---------------- gc accounting ----------------
++  gc_acc: dict[int, float] = {0: 0.0, 1: 0.0, 2: 0.0}
++  gc_cnt: dict[int, int] = {0: 0, 1: 0, 2: 0}
++  gc_state = {"t": 0.0}
++
++  def gc_cb(phase, info):
++    if phase == "start": gc_state["t"] = time.perf_counter()
++    elif phase == "stop":
++      gen = info.get("generation", 0)
++      gc_acc[gen] = gc_acc.get(gen, 0.0) + (time.perf_counter() - gc_state["t"])
++      gc_cnt[gen] = gc_cnt.get(gen, 0) + 1
++
++  gc.callbacks.append(gc_cb)
++
++  sys.argv = benchmark_argv(args.tokens, args.warmups, args.runs, report_path)
++  t_start = time.perf_counter()
++  model = None
++  profiler = cProfile.Profile() if args.cprofile else None
++  try:
++    timers.enabled = True
++    result = bi.main()
++    model = result[0] if isinstance(result, tuple) else None
++  finally:
++    gc.callbacks.remove(gc_cb)
++    # NOTE: wrappers stay installed for the optional profiled re-run; restore at the very end.
++  run_seconds = time.perf_counter() - t_start
++
++  # ---------------- optional profile of a separate post-run generate call ----------------
++  # Keeping cProfile out of the measured trials means the per_token_ms buckets stay clean;
++  # the profiled call uses the same warm model/JITs and reports function-level call counts
++  # and self time for exactly the decode-loop Python that the flag targets.
++  profile_note = None
++  if profiler is not None and model is not None:
++    try:
++      input_ids = json.loads(report_path.read_text()).get("input_ids") or []
++      prompt = input_ids[:128] if input_ids else list(range(1, 129))
++      model._cached_tokens = []
++      tokens_seen = []
++      profiler.enable()
++      for token in itertools.islice(model.generate(prompt.copy(), chunk_size=128, temperature=0), args.profile_tokens):
++        tokens_seen.append(token)
++      profiler.disable()
++      profile_note = {"tokens": len(tokens_seen), "ids": tokens_seen}
++    except Exception as exc:  # noqa: BLE001
++      profiler.disable()
++      profile_note = {"error": repr(exc)}
++  restore()
++  run_seconds = round(time.perf_counter() - t_start, 1)
++
++  # ---------------- reduce ----------------
++  report = json.loads(report_path.read_text()) if report_path.exists() else {"trials": []}
++  trials = [t for t in report.get("trials", []) if not t.get("warmup") and t.get("decode_tps")]
++  if not trials: raise SystemExit(f"no measured decode trials in {report_path}")
++
++  buckets = ("bench_caller", "tf_call", "phase_wrapper", "tinyjit", "prep", "captured", "valid", "native_total",
++             "replay_c", "item", "contiguous", "realize", "schedule", "kernel_exec", "uop_bind", "uop_substitute",
++             "pool_enter", "pool_exit", "helper_enter", "helper_exit", "sched_getaffinity", "sched_setaffinity",
++             "input_copies", "gc0", "gc1", "gc2")
++  rows = []
++  prev_snapshot: dict[str, float] = {}
++  prev_counts: dict[str, int] = {}
++  prev_kcount = 0
++  prev_call = None
++  prev_gc: dict[int, float] = {0: 0.0, 1: 0.0, 2: 0.0}
++  token_index: dict[int, int] = {}
++  for (call_id, interval), (snap_call, snap, counts, kcount) in zip(timers.intervals, timers.snapshots):
++    delta = {name: snap.get(name, 0.0) - prev_snapshot.get(name, 0.0) for name in buckets}
++    cdelta = {name: counts.get(name, 0) - prev_counts.get(name, 0) for name in buckets}
++    gdelta = {f"gc{g}": gc_acc[g] - prev_gc[g] for g in (0, 1, 2)}
++    kdelta = kcount - prev_kcount
++    first = call_id != prev_call
++    prev_snapshot, prev_counts, prev_call = snap, counts, call_id
++    prev_gc = dict(gc_acc)
++    prev_kcount = kcount
++    if first: continue  # prefill interval (contains the prefill capture)
++    token_index[call_id] = token_index.get(call_id, 0) + 1
++    rows.append({"call_id": call_id, "token_index": token_index[call_id], "wall": interval, "kernel_count": kdelta,
++                 **delta, **cdelta, **gdelta})
++
++  if not rows: raise SystemExit("no decode tokens captured")
++  normal = [r for r in rows if r["replay_c"] > 0]
++  fallback = [r for r in rows if r["replay_c"] == 0]
++  if not normal: raise SystemExit("no replayed decode tokens captured")
++  med = statistics.median(r["wall"] for r in normal)
++  rows = [r for r in normal if r["wall"] <= 2 * med]
++  n = len(rows)
++
++  def mean(name: str) -> float: return statistics.mean(r.get(name, 0.0) for r in rows) * 1e3
++  def mean_count(name: str) -> float: return statistics.mean(r.get(name, 0) for r in rows)
++  def p10(name: str) -> float: return sorted(r.get(name, 0.0) for r in rows)[n // 10] * 1e3
++  def p90(name: str) -> float: return sorted(r.get(name, 0.0) for r in rows)[9 * n // 10] * 1e3
++
++  total = {name: mean(name) for name in buckets}
++  counts = {name: mean_count(name) for name in ("prep", "tinyjit", "uop_bind", "uop_substitute", "contiguous",
++                                                "item", "realize", "schedule", "kernel_exec", "pool_enter",
++                                                "helper_enter", "tf_call", "phase_wrapper")}
++
++  external = total["wall"] - total["captured"]
++  pieces = {
++      "bench_caller": total["bench_caller"],
++      "tf_overhead": total["tf_call"] - total["phase_wrapper"],
++      "phase_extra": total["phase_wrapper"] - total["tinyjit"],
++      "tinyjit_checks": total["tinyjit"] - total["prep"] - total["captured"],
++      "prep": total["prep"],
++      "generate_rest": total["wall"] - total["bench_caller"] - total["tf_call"] - total["item"] - total["captured"]
++                       - (total["tinyjit"] - total["captured"] - total["prep"]),  # placeholder, overwritten below
++      "item": total["item"],
++  }
++  # generate_rest: wall interval minus everything we attributed between the two yields:
++  # bench_caller (caller) + tf_call (dispatch, includes prep via tinyjit) + item + captured
++  pieces["generate_rest"] = total["wall"] - pieces["bench_caller"] - total["tf_call"] - total["item"] - total["captured"]
++  named_sum = sum(pieces.values())
++  mystery = external - named_sum
++  embedded = {
++      "gc": total["gc0"] + total["gc1"] + total["gc2"],
++      "kernel_exec_outside_replay": total["kernel_exec"],
++      "uop_bind": total["uop_bind"],
++      "uop_substitute": total["uop_substitute"],
++      "contiguous": total["contiguous"],
++      "realize": total["realize"],
++      "schedule": total["schedule"],
++      "pool_enter": total["pool_enter"],
++      "pool_exit": total["pool_exit"],
++      "helper_enter": total["helper_enter"],
++      "helper_exit": total["helper_exit"],
++      "sched_affinity": total["sched_getaffinity"] + total["sched_setaffinity"],
++      "valid": total["valid"],
++      "native_total": total["native_total"],
++      "replay_c": total["replay_c"],
++      "input_copies": total["input_copies"],
++  }
++
++  # per-token-index decomposition (fixed cost per generate call shows up at index 1)
++  by_index: dict[int, dict[str, float]] = {}
++  for idx in range(1, max((r["token_index"] for r in rows), default=0) + 1):
++    sub = [r for r in rows if r["token_index"] == idx]
++    if not sub: continue
++    by_index[idx] = {
++        "n": len(sub),
++        "wall": round(statistics.mean(r["wall"] for r in sub) * 1e3, 3),
++        "external": round(statistics.mean(r["wall"] - r["captured"] for r in sub) * 1e3, 3),
++        "prep": round(statistics.mean(r["prep"] for r in sub) * 1e3, 3),
++        "item": round(statistics.mean(r["item"] for r in sub) * 1e3, 3),
++        "bench_caller": round(statistics.mean(r["bench_caller"] for r in sub) * 1e3, 3),
++        "phase_wrapper": round(statistics.mean(r["phase_wrapper"] for r in sub) * 1e3, 3),
++    }
++
++  out = {
++      "run_seconds": round(run_seconds, 1),
++      "external_by_token_index_ms": by_index,
++      "tree": PRISTINE,
++      "flags": {k: env.get(k) for k in FLAG_NAMES},
++      "tokens_measured": n,
++      "per_token_ms": {k: round(v, 4) for k, v in total.items()},
++      "per_token_p10_p90_ms": {k: [round(p10(k), 4), round(p90(k), 4)] for k in
++                               ("wall", "captured", "bench_caller", "tf_call", "phase_wrapper", "prep", "item")},
++      "calls_per_token": {k: round(v, 3) for k, v in counts.items()},
++      "external_model_generate": round(external, 4),
++      "external_pieces_ms": {k: round(v, 4) for k, v in pieces.items()},
++      "external_named_sum_ms": round(named_sum, 4),
++      "mystery_ms": round(mystery, 4),
++      "embedded_in_pieces_ms": {k: round(v, 4) for k, v in embedded.items()},
++      "gc_per_token_ms": {f"gen{g}": round(total[f"gc{g}"], 4) for g in (0, 1, 2)},
++      "gc_collections_per_token": {str(g): round(mean_count(f"gc{g}"), 4) for g in (0, 1, 2)},
++      "kernel_count_per_token_outside_replay": round(mean_count("kernel_exec"), 3),
++      "prep_argument_signatures": [{"count": c, "sig": [list(s) for s in sig]}
++                                   for sig, c in timers.prep_signatures.most_common(4)],
++      "benchmark": {
++          "decode_tps_median": round(statistics.median(t["decode_tps"] for t in trials), 4),
++          "wall_from_decode_tps_ms": round(statistics.median(1000.0 / t["decode_tps"] for t in trials), 4),
++          "decode_submits_per_token": round(trials[0].get("decode_submits", 0) / max(1, args.tokens - 1), 2),
++          "ids_first_token": (trials[0].get("generated_ids") or [None])[0],
++          "ids": trials[0].get("generated_ids"),
++      },
++      "profile_rerun": profile_note,
++      "outlier_and_fallback": {"decode_tokens_total": len(normal) + len(fallback),
++                               "outlier_tokens_gt_2x_median": len([r for r in normal if r["wall"] > 2 * med]),
++                               "executor_fallback_tokens": len(fallback)},
++  }
++  print("\n=== external overhead breakdown (JSON) ===")
++  print(json.dumps(out, indent=1))
++  if args.json_out: Path(args.json_out).write_text(json.dumps(out, indent=1) + "\n")
++
++  if profiler is not None:
++    stream = io.StringIO()
++    stats = pstats.Stats(profiler, stream=stream)
++    stats.sort_stats("tottime").print_stats(45)
++    stream.write("\n\n===== sorted by cumulative =====\n")
++    stats.sort_stats("cumulative").print_stats(45)
++    text = stream.getvalue()
++    Path(args.cprofile).write_text(text)
++    print(f"\n[cprofile] wrote {args.cprofile}")
++  return 0
++
++
++if __name__ == "__main__":
++  raise SystemExit(main())
