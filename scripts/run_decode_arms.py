@@ -64,11 +64,16 @@ BASE_ENV = {
 
 # Named single-knob arms. "base" repeats the measured best as a control.
 ARMS: dict[str, dict] = {
+    # Calibrated serial-delay probe: N iterations of a dependent float4 FMA chain
+    # per float4 column of gated_activation_vector (3424 cols x 28 calls/token).
+    # Used to measure pass-through of KNOWN serial CPU work.
+    "spin4":  {"ONPU_GROUPED_DECODE_DOWN": "1", "ONPU_CPU_RMS_ALL_ROWS": "1", "ONPU_PROBE_SPIN": "4"},
+    "spin12": {"ONPU_GROUPED_DECODE_DOWN": "1", "ONPU_CPU_RMS_ALL_ROWS": "1", "ONPU_PROBE_SPIN": "12"},
     # Must match the SHIPPED config (soak-v9), i.e. BASE_ENV + grouped_down.
     # Previously this was {} so base omitted grouped_down and the arm deltas were
     # measured against a base that was not what the soak runs - the deltas looked
     # right (+0.54%/+0.67%) but could not be reconciled with soak-v11/v12.
-    "base": {"ONPU_GROUPED_DECODE_DOWN": "1"},
+    "base": {"ONPU_GROUPED_DECODE_DOWN": "1", "ONPU_CPU_RMS_ALL_ROWS": "1"},
     # Replace the 24576+2816 split with 8192-wide decode tiles. Per-call data
     # says the 2816 tail pays a fixed +0.0677 ms it cannot avoid at k=4096, and
     # 8192 is the largest width the m==1 contract allows, so 27392 becomes

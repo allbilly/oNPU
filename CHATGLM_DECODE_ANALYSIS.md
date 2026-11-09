@@ -184,6 +184,90 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
+## RESOLVED: host is serial (76-85% pass-through), and the 4 null results are a MEASUREMENT FLOOR problem (2026-11-09)
+
+Two of my own claims contradicted each other and the next lever depended on which was true:
+"host is fully serial (wall = NPU + host + dispatch)" vs "removing 0.746 ms of host bought
+nothing because it is overlapped with NPU submits". I settled it with a calibrated delay
+instead of more inference.
+
+### The probe
+
+Added `ONPU_PROBE_SPIN=N` to `gated_activation_vector` (28 calls/token, 3424 float4 columns
+each): N iterations of a dependent float4 FMA chain per column. Calibrated separately at
+**~2.3 ns/iteration** (dependent-FMA latency on A76 at 2.256 GHz). Interleaved A/B, 3 rounds,
+2 trials, 56 °C, against the soaked `grouped_down + rms_all` config:
+
+| arm | predicted CPU added | measured wall delta | pass-through |
+|---|---:|---:|---:|
+| `spin4` | +0.88 ms | **+0.67 ms** | **76%** |
+| `spin12` | +2.65 ms | **+2.26 ms** | **85%** |
+
+Monotonic, roughly proportional, 5× the noise floor. **Host CPU work is on the critical path.**
+The "overlapped" explanation for the four null results is **refuted**.
+
+(A caveat on the probe itself: an extra multiply per element perturbs numerics by
+construction, so `generated_ids` diverge from token 3. That is fine for a *delay* probe and
+the flag was reverted; it was never a candidate change.)
+
+### Then why did four host reductions measure ~0?
+
+Two separate things were conflated.
+
+**1. The reverse direction does not pay.** Same-session, profiled, `rms_all` off vs on:
+
+| | off | on | delta |
+|---|---:|---:|---:|
+| host | 7.293 | 6.788 | **−0.504** |
+| NPU | 195.600 | 195.244 | **−0.356** |
+| sum | 202.893 | 202.033 | **−0.861** |
+
+The host really does drop, and the summed critical path really does drop 0.861 ms. (An earlier
+reading of the *cross-session* profiles showed the NPU *rising* 0.763 ms and I nearly concluded
+a 1:1 host↔NPU transfer — same-session shows the NPU falls too. That was clock drift between
+runs, not contention.) So the asymmetry is: **adding** CPU cost passes through at 76-85%,
+**removing** it returns less — consistent with an NPU-bound system whose queue is shallow
+enough that any CPU slowdown immediately goes critical.
+
+**2. The soak cannot see 0.5-0.75 ms.** Paired-ratio sd across pairs was 0.0052 (v11) and
+0.0027 (v12), i.e. **0.6-1.1 ms of wall**. `rms_all` removes 0.5-0.75 ms. That is *at or below
+the floor*, so soak-v11 and soak-v12 are **UNRESOLVED measurements, not evidence of no effect**.
+I had been treating them as nulls.
+
+### Consequence: host trimming is capped and unverifiable
+
+Total host is 6.8 ms. The four available reductions are 0.18-0.75 ms each, every one at or
+below the n=3 floor. Even perfect host elimination would only just cover the 5.7 ms gap, and
+none of it could be *demonstrated* at 55 °C n=3. The lever is real but cannot be shown to work.
+
+**So the target is the NPU phase**, where 1% = 1.95 ms and is directly measurable.
+
+### The NPU phase is at 90.8% of the DRAM ceiling, and one kernel is the outlier
+
+5.9916 GB of INT8 weights per token over 195.24 ms = **30.69 GB/s = 90.8%** of the 33.79 GB/s
+ceiling (64-bit LPDDR @2112 MHz, DDR). RKLLM's whole token is 30.20 GB/s, so oNPU already
+streams faster end to end. Per-kernel:
+
+| kernel | MB/token | ms/token | GB/s | % ceiling |
+|---|---:|---:|---:|---:|
+| `24576_4096` gate+up | 2818.6 | 89.18 | 31.60 | 93.5% |
+| grouped down (×2) | 1409.3 | 45.43 | 31.02 | 91.8% |
+| `15872_4096` | 65.0 | 2.04 | 31.89 | **94.4%** |
+| `4608_4096` qkv | 528.5 | 17.80 | 29.68 | 87.8% |
+| `4096_4096` attn out | 469.7 | 15.92 | 29.49 | 87.3% |
+| `4096_1536` | 176.1 | 6.04 | 29.15 | 86.3% |
+| **`2816_4096` tail** | **322.9** | **12.56** | **25.71** | **76.1%** |
+| **TOTAL** | **5991.6** | **195.24** | **30.69** | **90.8%** |
+
+**`2816_4096` is the only kernel below 80% of ceiling, and it is 322.9 MB — not small.** A
+*65 MB* kernel (`15872`) reaches 94.4%, so this is **not** a size effect. The cause is the
+3-way split: `round_up(ceildiv(2816,3),32) = 960`, giving parts **960 / 960 / 896** — a 7%
+imbalance. Every fast kernel splits evenly (24576 → 8192×3, 4608 → 1536×3, 4096 → 1376/1376/1344).
+
+If `2816` ran at its `24576` sibling's 31.60 GB/s it would take 10.22 ms instead of 12.56 —
+**2.34 ms/token**. And if *every* kernel reached 93.5%, the phase would be 189.61 ms instead of
+195.24 — **5.63 ms, essentially the entire 5.5 ms gap.**
+
 ## The +0.52% was an artefact of a broken A/B anchor; rms_all is worth ~0 (2026-11-09)
 
 I reported the exact-decode-RMSNorm change as **+0.52%**. That number was wrong, and the reason is a control that was not the shipped config.
