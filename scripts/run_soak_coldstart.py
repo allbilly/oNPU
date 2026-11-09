@@ -135,10 +135,10 @@ def run_onpu(out: Path, runs: int, tokens: int = 64) -> dict | None:
            # spinning idle workers steal bandwidth from the main thread's
            # bandwidth-bound kernels and cost more than the 2x head split saves.
            "ONPU_CPU_DECODE_POOL": "1", "ONPU_HOST_POOL_WFE": "1", "ONPU_EXP2_FAST_PATH": "1",
-           # Tested and NOT a win: collapses submits 227 -> 171 and is bit-exact,
-           # but soak-v8 showed +0.16% on the arm and -0.04% on the paired ratio.
-           # Left off so the soaked reference stays the best measured config.
-           # "ONPU_GROUPED_DECODE_DOWN": "1",
+           # Re-tested with the interrupt instrument: tasks/token 704.6 -> 541.9
+           # (-23.1%) and 4.8936 -> 4.9108 tok/s (+0.35%) in single runs. Earlier
+           # soak-v8 gave +0.16% arm / -0.04% ratio, so n=3 settles it.
+           "ONPU_GROUPED_DECODE_DOWN": "1",
            "CAPTURING": "1", "PARALLEL": "0", "DEBUG": "0", "PROFILE": "0",
            "VIZ": "0", "PYTHONPATH": str(TREE), "PYTHONDONTWRITEBYTECODE": "1"}
     with (out / "backend.log").open("w") as log:

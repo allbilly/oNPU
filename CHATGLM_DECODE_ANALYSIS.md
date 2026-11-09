@@ -184,7 +184,50 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-## Calibration REFUTES the task-count mechanism: fewer/bigger tasks is slower (2026-11-09)
+## Why "group four parts at per-4096 scales" is impossible — activation scales, not weight scales (2026-11-09)
+
+The proposed next step was to merge the four `ffn_down` k-parts into one 3-core submission while keeping per-4096 scales, using `_split_payload` instead of a stacked requantize. Checking the quantizer shows **the two requirements are structurally incompatible**, and now for a precisely identified reason.
+
+### Weight scales are invariant to the k split
+
+Quantising a `(4096 rows × 4096 depth)` weight returns a scale vector of **length 4096** — one scale **per output row**, computed over all channels of that row. So:
+
+| | effect of changing the k split |
+|---|---|
+| weight scales | **none** — per row, over all 13696 channels |
+| int8 codes | partitioned along the channel axis only |
+| **activation scales** | **change** — one scale per row per quantize call, over that call's depth |
+
+### The activation scale is what breaks exactness
+
+For a 1-row decode activation, `quantize(x, padded)` returns **one scale per row**, computed as `max|x|/127` over the depth passed in:
+
+| split | activation scales over `down` |
+|---|---|
+| step 4096 | **4 scales**, each over 4096 channels |
+| step 8192 | **2 scales**, each over 8192 channels |
+
+So moving from 4 parts to 2 parts changes the activation quantisation, which changes every dequantised product in the `down` sum, which is exactly why the 2-part port diverged at token 0.
+
+**Per-4096 scales require four distinct activation scale values.** One grouped submission carries **one scale per group**, so preserving 4096-block scales means **four groups** — which is precisely what `grouped_down` already does. There is no arrangement that both halves the part count and preserves the scales.
+
+### What `grouped_down` actually achieves, measured with the new instrument
+
+| config | tasks/token | tok/s |
+|---|---:|---:|
+| oNPU default | 704.62 | 4.8936 |
+| **oNPU + grouped_down** | **541.88** | **4.9108** |
+| RKLLM | 405.31 | 5.0495 |
+
+**`grouped_down` removes 163 tasks/token (−23.1%) and measures +0.35%.** That is the first configuration found that reduces task count *while keeping 3-core submissions* — the combination the single-core calibration showed is required.
+
+Note `ONPU_INT8_GROUPED_SPLIT=1` on top changes nothing (still 541.88): the `2816` gate+up tail is a separate projection and is not part of the `down` group.
+
+Remaining surplus after `grouped_down` is 136.6 tasks ≈ 45 submits, and the arithmetic suggests RKLLM performs `down` in roughly one submit per layer.
+
+**A 55 °C n=3 paired soak (soak-v9) is running to settle whether +0.35% survives.** Earlier evidence on this same flag was inconsistent: arms A/B gave +0.43%, soak-v8 gave +0.16% arm / −0.04% ratio.
+
+## Calibration REFUTES the task-count mechanism: fewer/bigger tasks is slower (2026-11-09)## Calibration REFUTES the task-count mechanism: fewer/bigger tasks is slower (2026-11-09)
 
 Last turn's measurement showed RKLLM uses 405 tasks/token against oNPU's 705, and I concluded the mechanism was "RKLLM merges more work per submission". The instrument existed, so I calibrated it against a known single-core configuration — and **that conclusion does not hold.**
 
