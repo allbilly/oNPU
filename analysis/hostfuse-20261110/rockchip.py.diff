@@ -1,0 +1,18 @@
+--- /home/orangepi/tg-exp-stream/tinygrad/llm/kernels/rockchip.py	2026-11-10 02:29:31.392794919 +0800
++++ tinygrad/llm/kernels/rockchip.py	2026-11-10 02:58:15.473543370 +0800
+@@ -296,7 +296,14 @@
+ 
+ 
+ class RockchipRMSNorm:
+-  def __init__(self, source:nn.RMSNorm): self.source,self.weight,self.eps = source,source.weight,source.eps
++  def __init__(self, source:nn.RMSNorm):
++    self.source,self.weight,self.eps = source,source.weight,source.eps
++    # Deferred/mapped weights arrive as lazy cast chains. Realizing the norm weight here
++    # keeps that cast out of the captured decode graph, where it would otherwise run on
++    # every token as a weight-only kernel at the graph head (0.155 ms/token).
++    from tinygrad.llm.kernels.rockchip_cpu import ONPU_HOST_REALIZE_NORM_WEIGHTS
++    if ONPU_HOST_REALIZE_NORM_WEIGHTS and self.weight is not None and self.weight.device=='CPU':
++      self.weight = self.weight.contiguous().realize()
+ 
+   def __call__(self, x:Tensor) -> Tensor:
+     if (x.device=='CPU' and x.dtype is dtypes.float

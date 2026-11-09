@@ -1,0 +1,107 @@
+--- /home/orangepi/tg-exp-stream/test/models/test_rockchip_wide_swiglu_decode.py	2026-11-09 23:28:16.674305266 +0800
++++ test/models/test_rockchip_wide_swiglu_decode.py	2026-11-10 03:11:48.782703597 +0800
+@@ -409,3 +409,104 @@
+                               lambda: ffn.pack_swiglu_projection(list(raws), [sa], sw, list(WIDE_TILES), 1, HIDDEN,
+                                                                 DEPTHS, 1, grouped=3, pool=FakePool())[0].realize())[0]
+   assert 'pool_group_part' not in re.sub(r'\s+', ' ', source)
++
++
++def _merge_inputs(kind='typical', seed=7):
++  columns = 4096
++  rng = np.random.default_rng(seed)
++  grouped_raw = rng.integers(-2**24, 2**24, size=(3, 1, columns)).astype(np.int32)
++  activation_scales = rng.uniform(.005, .02, 4).astype(np.float32)
++  grouped_weight_scales = rng.uniform(1e-3, 1e-2, (3, columns)).astype(np.float32)
++  tail_raw = rng.integers(-2**24, 2**24, size=(1, columns)).astype(np.int32)
++  tail_weight_scales = rng.uniform(1e-3, 1e-2, columns).astype(np.float32)
++  if kind == 'zeros':
++    grouped_raw = np.zeros((3, 1, columns), np.int32); tail_raw = np.zeros((1, columns), np.int32)
++  elif kind == 'nonfinite':
++    activation_scales[0] = np.nan; grouped_weight_scales[1, 5] = np.inf
++  return (Tensor(grouped_raw, device='CPU', dtype=dtypes.int32).realize(),
++          Tensor(activation_scales, device='CPU').realize(),
++          Tensor(grouped_weight_scales, device='CPU').realize(),
++          Tensor(tail_raw, device='CPU', dtype=dtypes.int32).realize(),
++          Tensor(tail_weight_scales, device='CPU').realize())
++
++
++def test_fused_down_merge_matches_the_two_dequantizers_and_k_group_sums():
++  """The decode ffn_down dequantizers and the K-group adds are one kernel, exactly."""
++  from tinygrad.llm.kernels.rockchip_int8 import dequantize_tiles
++  from tinygrad.llm.kernels.rockchip_grouped_int8 import dequantize as grouped_dequantize
++  columns = 4096
++  for kind in ('typical', 'zeros', 'nonfinite'):
++    inputs = _merge_inputs(kind)
++    grouped_raw, activation_scales, grouped_weight_scales, tail_raw, tail_weight_scales = inputs
++    with Context(ONPU_FFN_DOWN_MERGE=1):
++      fused = ffn._down_merge(grouped_raw, activation_scales, grouped_weight_scales, tail_raw,
++                              tail_weight_scales, columns, columns).realize().numpy().reshape(-1)
++      grouped_values = grouped_dequantize(grouped_raw, activation_scales[:3], grouped_weight_scales, 3, 1,
++                                          columns, columns)
++      tail_value = dequantize_tiles([tail_raw], [activation_scales[3:4]], tail_weight_scales, [1], columns)
++      reference = grouped_values[0]
++      reference = reference + grouped_values[1]
++      reference = reference + grouped_values[2]
++      reference = reference + tail_value
++      reference = reference.realize().numpy().reshape(-1)
++    mismatches = np.flatnonzero(~((reference == fused) | (np.isnan(reference) & np.isnan(fused))))
++    assert mismatches.size == 0, f'{kind}: {mismatches.size} elements differ, first {mismatches[:3]}'
++
++
++def test_down_merge_reproduces_the_decode_ffn_output_end_to_end(monkeypatch):
++  """Full call path with CPU matmul emulation: merge flag off and on must agree exactly."""
++  from tinygrad.llm.kernels.rockchip_int8 import RockchipInt8Linear, RockchipInt8SplitLinear, quantize
++  ffn._program.cache_clear()
++  ffn._down_merge_program.cache_clear()
++  rng = np.random.default_rng(31)
++  joint = RockchipInt8Linear.__new__(RockchipInt8Linear)
++  joint.packed = [Tensor.empty(768, 128, 32, 32, device='CPU', dtype=dtypes.int8),
++                  Tensor.empty(88, 128, 32, 32, device='CPU', dtype=dtypes.int8)]
++  joint.scales = [Tensor.ones(24576, device='CPU'), Tensor.ones(2816, device='CPU')]
++  joint.depth, joint.columns, joint.tile_columns, joint.bias = 4096, 27392, 24576, None
++  joint.input_scale, joint.shared_projection, joint.decode = None, None, 'on'
++  parts = []
++  for depth, blocks in ((4096, 128), (4096, 128), (4096, 128), (1408, 48)):
++    part = RockchipInt8Linear.__new__(RockchipInt8Linear)
++    part.packed = [Tensor.empty(blocks, 128 if depth == 4096 else 48, 32, 32, device='CPU', dtype=dtypes.int8)]
++    part.scales = [Tensor.ones(4096, device='CPU')]
++    part.depth, part.columns, part.bias, part.input_scale = depth, 4096, None, None
++    parts.append(part)
++  down = RockchipInt8SplitLinear.__new__(RockchipInt8SplitLinear)
++  down.parts, down.depth, down.columns, down.bias = parts, HIDDEN, 4096, None
++  down.input_scale, down.decode = None, 'on'
++  down.grouped_weight = Tensor.empty(3, 128, 128, 32, 32, device='CPU', dtype=dtypes.int8)
++  down.grouped_scale = Tensor(rng.uniform(1e-3, 1e-2, (3, 4096)).astype(np.float32), device='CPU')
++  down.grouped_count = 3
++  kernel = ffn.RockchipInt8SwiGLUFeedForward.__new__(ffn.RockchipInt8SwiGLUFeedForward)
++  kernel.activation, kernel.decode_enabled, kernel.pool = 'silu', True, None
++  kernel.projections = SimpleNamespace(joint=joint, layers=[SimpleNamespace(phase='decode', decode='on')])
++  kernel.down = down
++  kernel.combined_scales = Tensor.cat(joint.scales[0], joint.scales[1]).realize()
++  x = Tensor(rng.normal(0, .3, (1, 1, 4096)).astype(np.float32), device='CPU')
++  counter = {'raw': 0}
++  def fake_raw(payload, weight, rows, columns, column_offset=0, **kwargs):
++    counter['raw'] += 1
++    n = round_up(columns, 32)
++    seed = counter['raw']
++    return Tensor(np.random.default_rng(seed).integers(-2**20, 2**20, rows*n).astype(np.int32),
++                  device='CPU', dtype=dtypes.int32)
++  def fake_grouped(payload, weight, rows, columns, cores=3):
++    groups = weight.shape[0]
++    n = round_up(columns, 32)
++    return Tensor(np.random.default_rng(99).integers(-2**20, 2**20, groups*rows*n).astype(np.int32),
++                  device='CPU', dtype=dtypes.int32).reshape(groups, rows, -1)
++  original_raw, original_grouped = ffn.raw_int8_matmul, ffn.grouped_raw_matmul
++  ffn.raw_int8_matmul, ffn.grouped_raw_matmul = fake_raw, fake_grouped
++  try:
++    with Context(ONPU_EXP2_FAST_PATH=1, ONPU_EXP2_SCALE_BITS=1, ONPU_GROUPED_DECODE_DOWN=1,
++                 ONPU_WIDE_RAW_SWIGLU_DECODE=1, ONPU_FFN_DOWN_MERGE=0):
++      reference = kernel(x).realize().numpy()
++    counter['raw'] = 0
++    with Context(ONPU_EXP2_FAST_PATH=1, ONPU_EXP2_SCALE_BITS=1, ONPU_GROUPED_DECODE_DOWN=1,
++                 ONPU_WIDE_RAW_SWIGLU_DECODE=1, ONPU_FFN_DOWN_MERGE=1):
++      fused = kernel(x).realize().numpy()
++  finally:
++    ffn.raw_int8_matmul, ffn.grouped_raw_matmul = original_raw, original_grouped
++  assert reference.shape == fused.shape == (1, 1, 4096)
++  assert np.array_equal(reference, fused, equal_nan=True), 'merged decode FFN output differs'
