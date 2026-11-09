@@ -30,6 +30,8 @@ Open target — **MiniCPM3-4B, both phases** (prefill 2300.4–2412.5 ms vs RKLL
    these workstreams; expected position for the first A/B is decode levers, then
    prefill decomposition.
 
+> **[Superseded 2026-11-10: ChatGLM3-6B decode now wins — see the top of this file.]**
+
 ## Three-model continuation update — November 7, 2026
 
 The MiniCPM3 pinned-HF W8A8/normal/opt-0 conversion remains **failed**: QEMU was killed by the host-global OOM killer (exit 137) during model loading; receipt `complete:false`, no artifact/provenance. Do not retry with the same QEMU setup or treat the toolkit-1.3.0 export as opt-0. No safe native/memory-bounded conversion route has been established.

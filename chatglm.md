@@ -20,6 +20,8 @@ fused FFN/down chain and fast replay validation complete the stack. See
 [progress.md](progress.md) §0.3–0.4f and
 [analysis/session3/GIT-COMMITS.md](analysis/session3/GIT-COMMITS.md).
 
+> **[Superseded 2026-11-10: ChatGLM3-6B decode now wins — see the top of this file.]**
+
 ## November 7 continuation update
 
 The serialized ChatGLM comparison is complete. Local RKLLM A/B each completed ten greedy requests at 128 input / 64 requested output / context 512, with 63 decode steps per request: decode medians **4.981 / 5.042 tok/s**, TTFT **1373.5 / 1367.6 ms**. The oNPU control completed ten requests at **4.5325 tok/s / 1259.4 ms TTFT**. It remains 9.0–10.1% slower on decode and faster on prefill. All arms report CPU4/6=2.256 GHz, NPU=1 GHz, and DDR=2112 MHz. The two RKLLM process medians differ by 1.2%, which narrows the earlier process-drift concern. oNPU per-request temperatures were not recorded, so full thermal equivalence is not established. RKLLM reports contain no generated token IDs, so do not claim cross-engine ID equality. See [corrected cohort receipt](docs/benchmark-rkllm-target-chatglm-priority-20261107.json).

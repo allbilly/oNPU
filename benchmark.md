@@ -40,6 +40,8 @@ dates):
 Fairness: W8A8 only; a win claim requires identical `generated_ids` across all
 trials; the MiniCPM3 checkpoint-identity caveat stated below still applies.
 
+> **[Superseded 2026-11-10: ChatGLM3-6B decode now wins — see the top of this file.]**
+
 ## Three-model continuation update — November 7, 2026
 
 MiniCPM3's pinned HF toolkit-1.3.1 W8A8/normal/opt-0 conversion attempt exited **137**. The kernel OOM log confirms a global OOM kill of QEMU while loading the model; its receipt remains `complete:false`, and no output artifact or provenance was produced. No memory-safe/native conversion route is established yet. No MiniCPM timing from this artifact exists, and the old toolkit-1.3.0 export is not a fair opt-0 substitute.
