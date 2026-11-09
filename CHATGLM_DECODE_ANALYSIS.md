@@ -184,7 +184,42 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-## SEVENTH WIN CONFIRMED: grouped_down, −2.46%, gap now 5.01 ms (2026-11-09)
+## The remaining 39-submit surplus: both tails are structurally unmergeable (2026-11-09)
+
+With `grouped_down` the runner reports **165.7 submits/token** (5301 over 32 tokens), down from 219.9. Against RKLLM's 405.31 tasks — which at the same 3.2 tasks/submit ratio is **~126.7 submits** — the surplus is **~39 submits/token**.
+
+**28 of those 39 are the `2816` gate+up tail**, one submit per layer.
+
+### Every merge route for the tails, measured or bounded
+
+| route | constraint | outcome |
+|---|---|---|
+| group `2816` with the `24576` tiles | grouped kernel needs uniform `n` → pad 2816 → 24576 | **+80.5 ms** dead traffic |
+| raise `tile_columns` to 27392 (one tile) | — | **4.7388 vs 4.8554**, slower (measured earlier) |
+| `tile_columns=13696` (2 equal tiles) | `n=13696 > 4096` cap | **cannot group** |
+| `tile_columns=4096` (7 tiles) | last tile still 2816 | **4.8300 vs 4.9111**, slower (measured this turn) |
+| group 4 `down` parts incl. the 1536 tail | uniform `k` → pad 1536 → 4096 | **+9.5 ms** dead traffic |
+
+**Both tails are unmergeable for the same structural reason: the grouped kernel requires uniform `(n, k)` across its groups, and each tail is a remainder that cannot match its siblings.** Padding the remainder to match always costs far more in dead weight than the one saved submit is worth (9.5–80.5 ms against ~0.5 ms of per-task overhead).
+
+### Complete accounting
+
+| stage | submits/token | tasks/token |
+|---|---:|---:|
+| default | 219.9 | 704.62 |
+| **+ grouped_down (committed)** | **165.7** | **541.88** |
+| RKLLM | ~126.7 | 405.31 |
+| **remaining surplus** | **~39** | **136.6** |
+
+Of the 39: 28 is the gate+up tail, and the rest is the residual difference between the runner's submit counter and the interrupt-derived task count (the two counters differ by ~7 in the default config too).
+
+### Verdict
+
+`grouped_down` is the last merge available under the grouped kernel's `n≤4096, uniform (n,k)` contract. **Removing the remaining 39 submits requires a grouping kernel that accepts heterogeneous group shapes**, which does not exist in the tree and whose creation is a substantial change — not a flag.
+
+Verified: tree clean, grouped_down decode 4.8327, `generated_ids` matching, 36 tests passed.
+
+## SEVENTH WIN CONFIRMED: grouped_down, −2.46%, gap now 5.01 ms (2026-11-09)## SEVENTH WIN CONFIRMED: grouped_down, −2.46%, gap now 5.01 ms (2026-11-09)
 
 The interrupt instrument changed the verdict on a flag I had previously discarded. `ONPU_GROUPED_DECODE_DOWN` was measured null in soak-v8 (+0.16% arm, −0.04% ratio) and I left it off. The task counter showed it removes **163 tasks/token**, which is the direction the calibration says matters — so I re-ran the soak properly.
 
