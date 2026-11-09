@@ -315,6 +315,93 @@ proper fix is to allocate the guarded buffers in the shared fixture (patch:
 `279d1f72...`), not in the single test body: patching only the test leaves every
 other guard test validating against `None` storage.
 
+
+---
+
+## 9. Final audit state (2026-11-10 02:50)
+
+- soak-v16 (4 flags) grouping: paired median ratio **0.9981 (-0.19%)**, pairs
+  0.9982/0.9943/0.9981, sd 0.0022; oNPU 198.02 ms vs RKLLM 197.43 ms. soak-v15 was
+  1.0003 (+0.03%). Parity, ~0.2-0.6 ms behind - the remaining gap is of the same order
+  as the soak resolution floor (0.6-1.1 ms).
+- `ONPU_REPLAY_FAST_VALID` confirmed on hardware: `valid` 0.425 -> **0.0183 ms/token**
+  (Lead used stream-diag's hook-based equivalent; both variants apply and are
+  equivalent), decode_tps 5.0523 in the same probe. Banked.
+- Phase-wrapper fast path: measured `external_model_generate` 0.737 vs 0.680 (no win);
+  CPU microbenchmark ceiling **0.847 us/token** vs the observed 57 us difference, i.e.
+  noise. Reverted (`rockchip.py` back to `be47e3e7...`); correct decision.
+- `test/stream/test_fast_valid.py`: 13/13 PASS with the fixture fix; the earlier
+  `test_flag_off_is_byte_identical_to_today` failure was a test-harness artifact
+  (guard_storage mutation wrote `object()` into a live `Buffer._storage`, poisoning the
+  CPU allocator on GC) - not a flag-off difference. Patch + rationale in
+  `analysis/verifier-host-fastpath/test_fast_valid_fixture_fix.patch`.
+- CPU emulator: reaches `ready` with the correct placement twice but SIGILLs inside its
+  own emulated int8 kernel during the first prefill pass; isolated same-shape execution
+  and a mapping-churn probe both pass, so it is a harness/long-graph issue, not a tree
+  issue. Not a commit blocker; detailed in `verifier-host-fastpath/README.md` section 7.
+- Handover: audit the three new workstreams (jit-trim, copy-trim, npu-fuse) on their
+  drop dirs, default read-only.
+
+
+---
+
+## 10. Final evidence verification (2026-11-10 ~02:51, read-only)
+
+- soak-v16 (4 flags incl. `ONPU_REPLAY_FAST_VALID`): **PASS all hard gates**.
+  oNPU 5.0500 tok/s = 198.02 ms, RKLLM 5.0650 = 197.43 ms, paired median ratio
+  **0.9981 (-0.19%)**, pairs 0.9982/0.9943/0.9981, sd 0.0022, gap **+0.59 ms**.
+  Placement: prepared_qkv_blocks=28, fused_swiglu_ffn_blocks=28,
+  fused_swiglu_decode_blocks=28, grouped_split_layers=28, cpu_norms=57, 113.0
+  submits/token, native replay engaged, 64 ids bit-exact on every trial. Clocks:
+  12 measured trials at 1 GHz (median 5.0520) vs 3 at 800 MHz (5.0437).
+- soak-v15 (3 flags + bias fix): PASS, ratio 1.0003, sd 0.0063; one transient
+  cpu6=2016000 reading (not a gate). soak-v14 (3 flags, pre-bias-fix):
+  PASS, 0.9906, prepared_qkv_blocks=0 -- chronology consistent.
+- Evidence bundle integrity: `analysis/session2/soak-v{14,15,16}.json` are
+  byte-identical to the live run `soak.json` files (sha256 match).
+- Probe evidence: fast-valid is an in-run win (valid 0.425 -> 0.0183 ms/token,
+  p10-p90 0.0076-0.0082 with the flag); the cross-run `external_model_generate`
+  0.680 vs 0.737 is not interpretable (the "faster" run shows +0.58 ms/token
+  replay_c and inverse check_sums), consistent with the 0.85 us CPU ceiling and
+  the revert. Merge probe: 19.4-29.2 us saved per merged submit, outputs identical,
+  fitted per-submit 34.6 us.
+- Benchmark tree `/home/orangepi/tg-decode-all`: 7/7 key files byte-identical to
+  the final stack (rockchip.py `be47e3e7`, rockchip_replay.py `0b3fd59c`, ...),
+  `PROVENANCE.txt` refreshed and 11/11 hashes verify, backup in
+  `oNPU/patches/tg-decode-all-20261110-session2`.
+- **Open item for the git tree**: `/home/orangepi/tinygrad` (HEAD 3a1b2e1c9) has
+  none of the final stack yet (all six key file shas differ, `test/stream/` absent).
+  The commit must port the stack + the five test files and must use the FIXED
+  `test/stream/test_fast_valid.py` (sha `279d1f72...`).
+- New tool: `scripts/audit_candidate_tree.py` -- read-only mechanical audit of a
+  candidate tree (changed-file list vs pristine, py_compile, non-zero flag defaults,
+  file shas, optional CPU goldens). Built for the three new workstreams.
+
+
+---
+
+## 11. Hardware confirmation of the bias fix (profile, 00:44 artifact)
+
+`analysis/arms_stack_fix/20261110-004435/r1-stack/` (profiled 3-lever stack + bias
+realize, hot 79 C start) independently confirms the E_36 removal and the Lead's
+numbers:
+
+- label calls/replay = **1167** = 1195 (pre-fix stack profile) - 28, and
+  `CPU:E_36_2_32_2` is **absent** -> the 28 per-token bias densification kernels are
+  gone, exactly as designed.
+- delta-normalised per-token totals: NPU 192.369, CPU **4.106**, COPY **0.941**,
+  **CPU+COPY = 5.047 ms/token** (was 5.916 before the fix -> -0.87 ms), grand 197.42.
+- `prepared_qkv_blocks=28`, `fused_swiglu_decode_blocks=28`, 113.0 submits/token,
+  measured tps 4.9926/4.9966 (median 4.9946).
+- Largest host labels after the fix: attention 1.366, `rockchip_int8_swiglu_pack`
+  0.720, quantize 0.499 (85 calls, reuse_activation on), `E_1024_4` 0.388 (143),
+  rmsnorm 0.387, copies 0.941 total, dequantize 0.150, `prepare_qkv` 0.132.
+- CAVEAT for per-label readings: `cpu_packed_q8_embedding` averages 154.6 us/call in
+  this profile because its single first-token call pays the cold page-fault cost of
+  the 283 MB Q8 embedding table (38 ms one-off / 248 tokens = 0.155 ms/token). Any
+  single-call-per-token label must be read with this in mind; it inflates the CPU+COPY
+  total by ~0.15 ms vs its steady-state value.
+
 ---
 
 ## 5. Files

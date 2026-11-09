@@ -183,3 +183,34 @@ validating against `None`, which silently weakens them. See
 `test_fast_valid_fixture_fix.patch` (+2 lines): with it, `deallocate()` triggers the
 watched-buffer epoch bump, `allocate()` produces a new storage, and `valid()` correctly
 returns False with `_fast_valid_full_runs == 2`.
+
+---
+
+## 7. Emulator status at handover (2026-11-10 02:50)
+
+The pristine CPU emulator (`scripts/cpu_decode_emulate.py`) reaches `ready` twice
+correctly (load 2.0 s, CPU prepare 111 s, placement: 197 layers, fused_swiglu 28,
+grouped_split 28, cpu_norms 57, prepared_qkv 0, native_replay false) but then SIGILLs
+inside its own exact-int8 emulated kernel during the first prefill pass
+(`rockchip_emul_int8_64_4608_4096_0_0`; faulthandler stack:
+`ops_cpu.CPUProgram.__call__ <- exec_kernel <- JIT <- rockchip.py:791`).
+
+Established:
+- the same shapes (rows=1/64, n=4608/4096, k=4096) execute correctly and match numpy
+  in an isolated process, so arithmetic and packed-weight layout are validated;
+- program/mapping churn is ruled out (500 consecutive calls: map_files and peak RSS
+  perfectly flat);
+- `CPU_EMUL_SERIAL=1` (new, default off) runs the emulated matmuls single-threaded and
+  is `--selftest`-validated; a full serial run could not be completed because the box
+  was I/O-saturated (process in D-state on folio_wait_bit_common).
+
+Conclusion: the fault is in the emulator harness's interaction with the long prefill
+graph, not in the benchmark tree; it is not a commit blocker because the hardware soak
+proves end-to-end exactness. Remaining experiment if anyone wants to close it: one
+serial traced run on an otherwise idle box (~10 min), no tree changes needed.
+
+## 8. Post-handover audit queue (new workstreams)
+Read-only audit for: jit-trim (external 0.68 ms), copy-trim (0.88 ms device copies),
+npu-fuse (NPU-side SwiGLU merging FFN+down submits ~0.97 ms). Bar: default-off flag,
+bit-exactness argument + tests, no accidental behaviour change, SHA/no-clobber
+integration check.
