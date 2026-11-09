@@ -146,6 +146,14 @@ def run_onpu(out: Path, runs: int, tokens: int = 64) -> dict | None:
            # with that decomposition (FMA variance chain + division-form rsqrt),
            # is worth +0.52% over 3 interleaved rounds, all 6 arms bit-exact.
            "ONPU_CPU_RMS_ALL_ROWS": "1",
+           # The 2816 gate+up tail splits into 960/960/896 and n>=1024 is FALSE
+           # for those parts, so they fell through to the narrow CBUF recipe
+           # (banks=0x1b) while every fast kernel's >=1024-wide parts got the
+           # wide 0xb1 that RKLLM's captures show. Extending 0xb1 to
+           # NARROW_DECODE_WIDTHS (contains 896, 960): 2816 tail 12.55 -> 10.86 ms,
+           # 25.71 -> 29.65 GB/s, NPU phase 195.24 -> 194.02. A/B +0.70% median,
+           # 3/4 rounds positive, 8/8 arms bit-exact.
+           "ONPU_INT8_DECODE_NARROW_CBUF": "1",
            # Tested soak-v10: host 7.407 -> 7.216 but the ratio moved -0.16pp
            # (0.9754 -> 0.9738). Real host reduction, no wall pass-through.
            # Left OFF so the soaked reference stays the best config.

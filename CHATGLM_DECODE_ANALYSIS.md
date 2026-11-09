@@ -184,6 +184,72 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
+## NINTH WIN: the 2816 tail was running the narrow CBUF recipe — 25.71 -> 29.65 GB/s (2026-11-09)
+
+The previous turn left off pointing at the `2816_4096` core split (960/960/896, a 7% imbalance)
+as the reason the tail ran at 25.71 GB/s. **That diagnosis was wrong**, and checking it first
+saved building the wrong fix.
+
+### The split cannot be improved
+
+`n%32==0` is mandatory (`int8_body`). 2816/32 = 88 units, so every part width is a multiple of
+32 and the three parts must sum to 88 units. The minimum achievable **max** part is 30 units =
+**960**, giving 960/960/896 — exactly what the code already produces. A "939 each" split is
+arithmetically impossible.
+
+The imbalance therefore costs at most `12.56 × (1 − 2816/(3·960))` = **0.28 ms**, not 2.34.
+The other ~92% of the deficit had a different cause.
+
+### The real cause: those parts never got the wide CBUF
+
+`rockchip_int8.py:145`:
+
+```python
+if m==1 and k==4096 and (n==512 or n>=1024 or n in NARROW_DECODE_WIDTHS and getenv('ONPU_INT8_DECODE_NARROW_CBUF',0)):
+    banks = 0xb1
+```
+
+The `2816` tail splits into **960 / 960 / 896**. For those parts `n >= 1024` is **False**, and the
+narrow-width branch was gated behind an env var defaulting to off. So all three parts fell through
+to the generic `banks=0x1b` recipe — while every *fast* kernel's parts are ≥1024 wide and got the
+wide `0xb1` that RKLLM's own captures show. **896 and 960 are both in `NARROW_DECODE_WIDTHS`; the
+opt-in was simply never enabled.**
+
+### Result
+
+`ONPU_INT8_DECODE_NARROW_CBUF=1`:
+
+| | before | after |
+|---|---:|---:|
+| `2816_4096` (24 calls) | 25.71 GB/s | **29.65 GB/s** (87.8% of ceiling) |
+| `2816_4096` (4 calls) | 25.79 | **30.26** (89.6%) |
+| `2816` tail total | **12.55 ms** | **10.86 ms** (−1.69) |
+| NPU phase | 195.24 ms / 90.8% | **194.02 ms / 91.4%** |
+
+A/B against the soak-v12 config, 4 interleaved rounds: median **+0.67%**, mean +0.35%,
+**3/4 rounds positive**, **8/8 arms bit-exact**, `fused_swiglu_ffn_blocks=28`.
+
+### soak-v13 — best arm measured so far
+
+| soak | oNPU | RKLLM | ratio | gap |
+|---|---:|---:|---:|---:|
+| v9 (previous best) | 4.9111 | 5.0350 | 0.9754 | −2.46% |
+| v11 | 4.9004 | 5.0410 | 0.9721 | −2.79% |
+| v12 | 4.9043 | 5.0360 | 0.9738 | −2.62% |
+| **v13 (+ narrow CBUF)** | **4.9611** | 5.0500 | **0.9824** | **−1.76%** |
+
+Paired median ratio 0.9832. **+1.02% on the arm vs v9, gap 5.01 → 3.55 ms.** Bit-identical to
+soak-v9 (same 64 ids), `fused_swiglu_ffn_blocks=28` in all three pairs, ratio sd 0.0056.
+
+**Objective still not met** — oNPU is 1.76% behind — but this is the largest single win since the
+early group=16 change, and it came from `n>=1024` silently excluding a shape rather than from any
+arithmetic.
+
+### Note on the number to quote
+
+The arm's median is **4.9611**; 4.9662 is pair 2 alone. The ratio of medians is 0.9824, the median
+of paired ratios 0.9832.
+
 ## RESOLVED: host is serial (76-85% pass-through), and the 4 null results are a MEASUREMENT FLOOR problem (2026-11-09)
 
 Two of my own claims contradicted each other and the next lever depended on which was true:

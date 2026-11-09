@@ -64,6 +64,14 @@ BASE_ENV = {
 
 # Named single-knob arms. "base" repeats the measured best as a control.
 ARMS: dict[str, dict] = {
+    # The 2816 gate+up tail splits into 960/960/896, and n>=1024 is FALSE for
+    # those parts, so they fell through to the NARROW CBUF recipe (banks=0x1b)
+    # while every fast kernel's parts (>=1024 wide) got the wide 0xb1 that RKLLM
+    # uses. ONPU_INT8_DECODE_NARROW_CBUF extends 0xb1 to the NARROW_DECODE_WIDTHS
+    # set (which contains 896 and 960). Measured: 2816 tail 12.55 -> 10.86 ms,
+    # 25.71 -> 29.65 GB/s, NPU phase 195.24 -> 194.02.
+    "narrow_cbuf": {"ONPU_INT8_DECODE_NARROW_CBUF": "1",
+                    "ONPU_GROUPED_DECODE_DOWN": "1", "ONPU_CPU_RMS_ALL_ROWS": "1"},
     # Calibrated serial-delay probe: N iterations of a dependent float4 FMA chain
     # per float4 column of gated_activation_vector (3424 cols x 28 calls/token).
     # Used to measure pass-through of KNOWN serial CPU work.
