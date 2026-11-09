@@ -184,7 +184,43 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-## CORRECTION: host IS serial; my "~0% pass-through" conclusion was below measurement resolution (2026-11-09)
+## norm_quant exactness: the divergence is a 1-ulp accumulation, not a reordering (2026-11-09)
+
+The instruction was to make the `rockchip_norm_quantize` fusion bit-exact by preserving operation order. I could not, and the attempt produced a useful negative: **the arithmetic already matches, so the difference is not where the instruction assumed.**
+
+### The two implementations are arithmetically identical
+
+| step | `_rms_norm` then `quantize` | fused `_program` |
+|---|---|---|
+| variance | `acc = acc + v*v` per float4, `sum=((a0+a1)+a2)+a3` | **identical** |
+| inverse | `1.0f/__builtin_sqrtf(sum*(1/width)+eps)` | **identical form, identical constant** |
+| apply | `(value*(float4)inverse)*gamma` | **(v*inv)*g — same order** |
+| largest | `max(\|v\|)` | **identical** |
+| scale | `largest/127`, floor 1e-8 | **identical** |
+| quantise | `rockchip_quantize_vector(v, inverse)` | **same helper** |
+
+Both round through a float32 store (`out` buffer vs the `values[r]` local array). The `.17g` emission of `1/4096` is the same string in both. **There is no reordering to fix.**
+
+### What the evidence says instead
+
+`generated_ids` are **identical for 39 tokens**, then 24 of 64 differ. That is the signature of a **1-ulp difference that accumulates through the residual stream** — not a different computation, which would diverge at token 0 (as the 2-part wide-K port did: it differed from token 0 and degenerated into a repeated token).
+
+### Why I could not localise it
+
+I tried a direct per-element diff on a real activation by calling `_program` by hand. Two blockers:
+
+1. **The row guard is load-bearing.** `_program` partitions work by `rows`; at `rows=1` three of four workers get an empty range and the zero-fill path writes past the row. Adding `if(begin>=end)return;` was necessary but **not sufficient** — the manual call then still segfaulted.
+2. **`address=0` is unsafe at `rows=1`.** The real path passes a live pool address; my harness passed 0 to force the serial fallback, which is exactly the code path that faults. So the harness itself was invalid, and the diff never ran.
+
+Both changes reverted. Tree verified: decode **4.8228 / 4.8372**, 36 tests passed.
+
+### Verdict
+
+**The fusion is not a reordering bug and cannot be made exact by reordering.** The kernels compute the same expression; the residual difference is at the ulp level in one of the two paths, and localising it needs a harness that drives the real pool address at `rows=1` rather than a synthesised one.
+
+Given `generated_ids` match for 39 tokens, the fusion is numerically very close — but "close" fails the bit-exact bar this session has held every win to, and the A/B was also inconsistent (+0.46% / −0.79%). **Not a candidate.**
+
+## CORRECTION: host IS serial; my "~0% pass-through" conclusion was below measurement resolution (2026-11-09)## CORRECTION: host IS serial; my "~0% pass-through" conclusion was below measurement resolution (2026-11-09)
 
 I reported that `reuse_activation` "passed ~0%" and used it as evidence that host labels adjacent to submits are overlapped. **That conclusion was not supportable**, and the direct arithmetic shows why.
 
