@@ -184,7 +184,55 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-## The two "never-targeted" per-kernel deficits: explained and closed (2026-11-09)
+## MEASURED AT LAST: RKLLM uses 1.74× fewer NPU tasks per token (2026-11-09)
+
+For many turns I could not capture RKLLM's submissions: gdb saw no `DRM_IOCTL_RKNPU_SUBMIT` from that process, `catch syscall ioctl` showed only termios, and debugfs needs root. The answer was simpler — **every RKNPU task completion raises an interrupt, and `/proc/interrupts` is world-readable**.
+
+### Method (`scripts/count_npu_submits.py`)
+
+Sum the three NPU GIC counters (`fdab0000.npu`, IRQs 36/37/38) before and after a decode run, divide by tokens. Verified clean:
+
+- **idle drift over 5 s: 0 interrupts**
+- counter is exact, not a rate
+
+### Result
+
+| engine | NPU interrupts/token | decode tok/s |
+|---|---:|---:|
+| oNPU | **704.62** | 4.8940 |
+| RKLLM | **405.31** | 5.0495 |
+
+Reproduced on a second run to the same two decimals (704.62 / 405.31).
+
+### Calibration — what the counter counts
+
+oNPU's own runner reports **219.9 `decode_submits`/token**, and each submit carries **3 tasks** (3 cores). Measured interrupts are 704.6, i.e. **3.20 per submit** — consistent with **one interrupt per TASK**, plus ~7% for non-3-task submits (attention, copies).
+
+So the counts are **tasks per token**:
+
+| | tasks/token | bytes per task |
+|---|---:|---:|
+| oNPU | **705** | 8.5 MB |
+| RKLLM | **405** | 14.8 MB |
+
+**RKLLM does the same 5.98 GB with 58% of the tasks, moving 1.7× more bytes per task.**
+
+### This is the mechanism, finally measured
+
+The whole session's hypothesis — that RKLLM wins by merging more work per submission — is now **confirmed by direct measurement rather than inferred**:
+
+- oNPU: 227 GEMM labels + overhead → 705 tasks → 8.5 MB each
+- RKLLM: 405 tasks → 14.8 MB each
+
+At the measured per-task overhead this is exactly the kind of gap that produces 3.03%. And it explains why every oNPU-side merge I tried failed: `grouped_down` merged 3 of 4 `down` parts (delivering 0.1 ms because those parts had slack), and the `2816` tail could not be merged at all — together nowhere near the 300-task reduction RKLLM achieves.
+
+### What it does **not** settle
+
+The counter gives task COUNT, not `(m,n,k,banks)`. So I still do not know whether RKLLM's 14.8 MB tasks are single-core at wide k (bypassing the `k≤11264` wall) or three-core at wide n. That distinction decides whether oNPU's wall is real. **But the count itself refutes my earlier suggestion that RKLLM might issue *more* submissions — it issues decisively fewer.**
+
+Partial correction to an earlier claim: I wrote that RKLLM's 405 interrupts were "more than oNPU's 227 GEMM labels, which refutes the merge premise". That comparison was wrong — 227 is *submits*, 405 is *tasks*, and per task RKLLM is far below oNPU's 705.
+
+## The two "never-targeted" per-kernel deficits: explained and closed (2026-11-09)## The two "never-targeted" per-kernel deficits: explained and closed (2026-11-09)
 
 The named deficits were the qkv `4608` at 29.86 GB/s and `4096_1536` at 29.38 GB/s, against `24576` at 31.71. Profiling them with the per-call sampler eliminates all three proposed causes and shows the deficits are much smaller than they look.
 
