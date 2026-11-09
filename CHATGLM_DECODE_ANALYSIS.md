@@ -184,7 +184,43 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-## The heterogeneous-group kernel is not worth building: its payoff is 0.36 ms (2026-11-09)
+## CORRECTION: host IS serial; my "~0% pass-through" conclusion was below measurement resolution (2026-11-09)
+
+I reported that `reuse_activation` "passed ~0%" and used it as evidence that host labels adjacent to submits are overlapped. **That conclusion was not supportable**, and the direct arithmetic shows why.
+
+### Host is serial, and that is measurable directly
+
+| | ms |
+|---|---:|
+| NPU phase | 194.826 |
+| host labels | 7.407 |
+| unaccounted | 1.387 |
+| **wall** | **203.62** |
+
+If host were fully overlapped, wall would be 194.83. If fully serial, 202.23. **Measured 203.62 — host is serial (the excess over NPU+host is the 1.39 ms of dispatch).** So this part of the model is settled: host savings do reach the wall.
+
+### Then why did 0.191 ms of savings not show?
+
+Because **the soak cannot resolve it.** The paired ratio sd is 0.0025, which on a 0.9738 ratio is **±0.24 pp ≈ ±1.2 ms of wall time**. A 0.191 ms effect is **six times below that resolution**.
+
+soak-v9 → soak-v10 measured −0.006 ms of wall. That is consistent with the true effect being anywhere in roughly [−1.2, +1.2] ms — including the −0.191 predicted. **I read a null as "no pass-through" when it was actually "unresolvable".** That is the same error I made with `grouped_down` in soak-v8, which the task counter later overturned in my favour.
+
+### What this changes
+
+| claim | status |
+|---|---|
+| "host work is largely overlapped / absorbed" | **refuted** — wall = NPU + host + 1.39 |
+| "`reuse_activation` passed ~0%" | **withdrawn** — below resolution |
+| "only serial work passes through" | **supported**, but almost all host *is* serial |
+| "the soak can validate any host change" | **refuted** — floor is ~1.2 ms |
+
+### Consequence for the next step
+
+The four large host labels are 1.0–1.3 ms each. **Eliminating one entirely sits exactly at the soak's resolution limit; two are needed to produce a verifiable result.** So the plan has to be a host change worth **≥1.2 ms**, not a 0.2 ms trim — and `reuse_activation` should be re-examined as *unresolved* rather than rejected, ideally stacked with another host reduction so the combined effect is measurable.
+
+That is a different target from the one I reported last turn, and it is the one supported by the numbers.
+
+## The heterogeneous-group kernel is not worth building: its payoff is 0.36 ms (2026-11-09)## The heterogeneous-group kernel is not worth building: its payoff is 0.36 ms (2026-11-09)
 
 The proposed step was a grouped INT8 kernel accepting per-group `(n,k)` so the `2816` gate+up tail merges without padding. Before building it I checked the arithmetic, and the payoff is far smaller than the tail's profile suggests.
 
