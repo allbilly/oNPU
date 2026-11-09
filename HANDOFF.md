@@ -361,7 +361,7 @@ soak-confirmed.
 
 ## 9. Configuration reference
 
-Shipped config (`SHIPPED` in `run_decode_arms.py`, exactly what soak-v13 ran):
+Shipped config (`SHIPPED_EXTRA` in `run_decode_arms.py`, exactly what soak-v13 ran):
 
 ```
 ONPU_WIDE_RAW_SWIGLU=1 ONPU_VECTOR_SIGMOID=1
@@ -425,8 +425,9 @@ benchmark scripts invoke the venv themselves, which is why they work from any
 shell.
 
 Last known state (verified 2026-11-09): **70 passed, 7 skipped, 8 subtests
-passed in 17.54s**. Also run `python -m mypy tinygrad/` and
-`python -m ruff check .` before committing (again via the venv).
+passed in 17.54s**. Before committing, also run
+`/home/orangepi/tinygrad/.venv/bin/python -m mypy tinygrad/` and
+`/home/orangepi/tinygrad/.venv/bin/python -m ruff check .`.
 
 The benchmark tree is the one under test; do not run these while a benchmark is
 active (single-owner rule).
