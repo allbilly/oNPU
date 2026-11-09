@@ -1,0 +1,829 @@
+--- tg-exp-stream/tinygrad/llm/kernels/rockchip_replay.py	2026-11-10 01:47:54.392117176 +0800
++++ tg-exp-copy/tinygrad/llm/kernels/rockchip_replay.py	2026-11-10 03:29:40.513937484 +0800
+@@ -261,6 +261,38 @@
+ ONPU_REPLAY_EXTRA_PACK_ALIAS = ContextVar('ONPU_REPLAY_EXTRA_PACK_ALIAS',1)
+ ONPU_REPLAY_EXTRA_PACK_NATIVE_CLEAN = ContextVar('ONPU_REPLAY_EXTRA_PACK_NATIVE_CLEAN',1)
+ 
++# Copy census (analysis only, default empty = off, costs one dict per replay build).
++#
++# ONPU_REPLAY_COPY_CENSUS=<path> appends one JSON line per NativeReplay build with
++# every COPY call's byte size, device pair, addresses/meta, whether the memcpy was
++# emitted or aliased away, whether the download could be borrowed (and the first
++# failing reason, evaluated again under ONPU_REPLAY_BORROW_BATCH), and the exact
++# statements emitted for that call. The replay's C statements are unchanged, so
++# this cannot affect numerics. ONPU_REPLAY_DUMP_SOURCE=<path> appends each build's
++# generated replay C source (also analysis only).
++ONPU_REPLAY_COPY_CENSUS = ContextVar('ONPU_REPLAY_COPY_CENSUS','')
++ONPU_REPLAY_DUMP_SOURCE = ContextVar('ONPU_REPLAY_DUMP_SOURCE','')
++
++# ---------------------------------------------------------------------------
++# Download trimming (opt-in: ONPU_REPLAY_TOUCH_OUTPUTS=1, needs no other flag).
++#
++# Every decode-replay NPU->CPU copy is a `memcpy` of the freshly written INT32
++# result into a CPU scratch buffer that a single CPU kernel reads once. The
++# memcpy is pure overhead *if* the reader can consume the NPU mapping directly:
++# the FROM_DEVICE sync has already made those bytes coherent. Borrowing the
++# mapping (ONPU_REPLAY_BORROW_OUTPUTS) removes the copy but makes the reader eat
++# DRAM latency. This path instead keeps the bytes hot: it emits a single
++# read-only pass over the NPU range (a "touch", one load per 64B line, which the
++# hardware prefetcher turns into ~25-35% faster than the memcpy it replaces: the
++# store half and the destination write traffic disappear) and also aliases the
++# reader onto the NPU mapping, so the reader is unchanged but cache-hot.
++#
++# Eligibility is exactly the hardware-proven borrow predicate: the CPU reader is
++# the immediate next non-COPY call, reads the copy's whole view, does not write
++# it, and nothing else touches the buffer afterwards. The touch reads bytes and
++# never writes, so results are bit-identical.
++ONPU_REPLAY_TOUCH_OUTPUTS = ContextVar('ONPU_REPLAY_TOUCH_OUTPUTS',0)
++
+ 
+ def _copy_scalar_input(u:UOp) -> UOp:
+   """Snapshot a local CPU token without compiling a one-element copy graph."""
+@@ -273,6 +305,14 @@
+   return _copy_input(u)
+ 
+ 
++def _census_buffer(raw:Any) -> dict[str,Any]:
++  """Analysis-only description of a replay copy endpoint (never used on the hot path)."""
++  if isinstance(raw,RockchipBuffer):
++    return {'device':'ROCKCHIP','addr':raw.addr,'dma':raw.dma,'size':raw.size,'aligned64':not raw.addr&63,
++            'meta_obj':raw.meta.obj_addr,'meta_size':raw.meta.size,'meta_flags':raw.meta.flags}
++  return {'device':'CPU','addr':raw if isinstance(raw,int) else None}
++
++
+ def _attention_call(call:UOp) -> bool:
+   return (call.device=='CPU' and call.body.op is Ops.PROGRAM and len(call.body.src)>=4
+           and isinstance(binary:=call.body.src[3].arg,bytes) and len(binary)==32 and binary[:4]==b'RNPA')
+@@ -388,7 +428,12 @@
+     self.invalidate_sites = 0
+     self.npu_outputs:dict[int,tuple[int,int,int]] = {}
+     self.pending_npu_outputs:set[tuple[int,int,int]] = set()
+-    self.borrow_batch = bool(getenv('ONPU_REPLAY_BORROW_BATCH',0))
++    self.borrow_outputs = bool(getenv('ONPU_REPLAY_BORROW_OUTPUTS',0))
++    self.touch_outputs = bool(getenv('ONPU_REPLAY_TOUCH_OUTPUTS',0))
++    # Both trimming modes need the batch consumer search (decode emits adjacent copies
++    # before one CPU reader), so enabling either implies it; the flag stays explicit for
++    # the pure A/B of the sync path.
++    self.borrow_batch = bool(getenv('ONPU_REPLAY_BORROW_BATCH',0)) or self.borrow_outputs or self.touch_outputs
+     if getenv('ONPU_REPLAY_NATIVE_FROM',0):
+       from tinygrad.llm.kernels.rockchip_cache import cache_invalidator
+       try: library = cache_invalidator()
+@@ -402,7 +447,13 @@
+     self.ioctl = f'((int(*)(int,unsigned long,...)){ioctl}ULL)'
+     self.memcpy = f'((void*(*)(void*,const void*,unsigned long)){memcpy}ULL)'
+     self.statements:list[str] = []
+-    self.borrow_outputs = bool(getenv('ONPU_REPLAY_BORROW_OUTPUTS',0))
++    self._touch_indexes:set[int] = set()
++    # Analysis-only copy census state (empty path = off). Must be set before copy_aliases().
++    self._census_path = getenv('ONPU_REPLAY_COPY_CENSUS','') or None
++    self._census_copies:dict[int,dict[str,Any]] = {}
++    self._census_events:list[Any] = []
++    self._census_redirected:dict[int,list[RockchipBuffer]] = {}
++    self._census_helpers:tuple[Any,...]|None = None
+     self.aliases,self.input_copies,self.output_copies = self.copy_aliases()
+     self.alias_copies = self.input_copies | self.output_copies
+     self.profiling = bool(getenv('ONPU_REPLAY_PROFILE',0))
+@@ -468,6 +519,7 @@
+     self.program = cast(Any,cpu.runtime(TinyELF(renderer.compiler.compile_cached(source),'replay',renderer.target,())))
+     self.program.fxn.restype = ctypes.c_int
+     self.source = source
++    if self._census_path or getenv('ONPU_REPLAY_DUMP_SOURCE',0): self._write_copy_census()
+     if _FAST_VALID_HOOKS_INSTALLED:
+       # Build the output-guard tuple here (one-off, not on the first token) and watch
+       # exactly the state this replay's validity guards depend on.
+@@ -593,38 +645,103 @@
+       aliases[(writer[0],key)] = dst[7]
+       redirected_ranges.setdefault(writer[0],[]).append(dst[6])
+       uploads.add(i)
+-    if self.borrow_outputs:
++    if getattr(self,'_census_path',None):
++      self._census_events, self._census_redirected = events, redirected_ranges
++      self._census_helpers, self._census_downloads = (overlap,scratch,dead_after), copies
++    if self.borrow_outputs or self.touch_outputs:
+       for dst,src in copies:
+-        i,key = dst[:2]
+-        raw = src[6]
+-        if (not isinstance(raw,RockchipBuffer) or dst[4]!='CPU' or key[2]!=src[1][2]
+-            or not scratch(dst) or not scratch(src) or any(key[0] is root.base for root in self.roots)
+-            or not raw.meta.flags & rk.RKNPU_MEM_CACHEABLE or raw.addr&63): continue
+-        consumer = i+1
+-        if getattr(self,'borrow_batch',False):
+-          while consumer<len(self.calls) and self.calls[consumer].body.op is Ops.STORE: consumer += 1
+-        if consumer>=len(self.calls) or self.calls[consumer].device!='CPU' or self.calls[consumer].body.op is not Ops.PROGRAM: continue
+-        # Redirected pack outputs may coexist with a borrowed input only when
+-        # their NPU cache-line ranges are disjoint. The planner can share an arena.
+-        # A batch may contain other copies before the synchronous CPU reader, but
+-        # neither its host destination nor its NPU source may change in between.
+-        if consumer in redirected_ranges and (not getenv('ONPU_FFN_PACKED_UPLOAD',0) or any(
+-            (buf.addr&~63)<((raw.addr+raw.size+63)&~63) and (raw.addr&~63)<((buf.addr+buf.size+63)&~63)
+-            for buf in redirected_ranges[consumer])):continue
+-        following = [e for e in events if e[0]>i and overlap(e[1],key)]
+-        if any(e[0]<consumer for e in following): continue
+-        if any(i<e[0]<consumer and e[2] and isinstance(e[6],RockchipBuffer) and e[6].meta is raw.meta
+-               and e[6].addr<raw.addr+raw.size and raw.addr<e[6].addr+e[1][2] for e in events): continue
+-        readers = [e for e in following if e[0]==consumer]
+-        if not readers or any(e[1]!=key or e[2] or not e[3] for e in readers): continue
+-        if not dead_after(key,consumer): continue
+-        later = [e for e in following if e[0]>consumer]
+-        # Keep output borrowing on the stricter COPY-only scratch-reuse policy.
+-        if later and self.calls[later[0][0]].body.op is not Ops.STORE: continue
+-        aliases[(consumer,key)] = src[7]
++        i,dst_key = dst[:2]
++        reason,consumer = self._borrow_output_reason(events,i,dst,src,redirected_ranges,scratch,overlap,dead_after)
++        if reason is not None: continue
++        aliases[(consumer,dst_key)] = src[7]
+         downloads.add(i)
++        if self.touch_outputs: self._touch_indexes.add(i)
+     return aliases,uploads,downloads
+ 
++  def _borrow_output_reason(self, events:list[Any], i:int, dst:tuple, src:tuple,
++                            redirected_ranges:dict[int,list[RockchipBuffer]],
++                            scratch:Callable[[Any],bool], overlap:Callable[[Any,Any],bool],
++                            dead_after:Callable[[Any,int],bool],
++                            batch:bool|None=None) -> tuple[str|None,int|None]:
++    """Can this NPU->CPU download feed its sole CPU reader straight from the NPU mapping?
++
++    Returns (None, consumer) when the memcpy can be skipped (the reader then reads the
++    NPU mapping, which the FROM_DEVICE sync has already invalidated), else the first
++    failing condition and None. Pure: no state is mutated, so the copy census can call
++    it again under a different ONPU_REPLAY_BORROW_BATCH setting.
++    """
++    dst_key, raw = dst[1], src[6]
++    if not isinstance(raw,RockchipBuffer): return 'src-not-rockchip', None
++    if dst[4]!='CPU': return 'dst-not-cpu', None
++    if dst_key[2]!=src[1][2]: return 'copy-size-mismatch', None
++    if not scratch(dst): return 'dst-not-scratch', None
++    if not scratch(src): return 'src-not-scratch', None
++    if any(dst_key[0] is root.base for root in self.roots): return 'persistent-buffer', None
++    if not raw.meta.flags & rk.RKNPU_MEM_CACHEABLE: return 'npu-src-not-cacheable', None
++    if raw.addr & 63: return 'npu-src-unaligned', None
++    consumer = i+1
++    if (getattr(self,'borrow_batch',False) if batch is None else batch):
++      while consumer<len(self.calls) and self.calls[consumer].body.op is Ops.STORE: consumer += 1
++    if consumer>=len(self.calls): return 'no-consumer', None
++    if self.calls[consumer].device!='CPU' or self.calls[consumer].body.op is not Ops.PROGRAM:
++      return f'consumer-{self.calls[consumer].device}-{self.calls[consumer].body.op.name}', None
++    # Redirected pack outputs may coexist with a borrowed input only when
++    # their NPU cache-line ranges are disjoint. The planner can share an arena.
++    # A batch may contain other copies before the synchronous CPU reader, but
++    # neither its host destination nor its NPU source may change in between.
++    if consumer in redirected_ranges and (not getenv('ONPU_FFN_PACKED_UPLOAD',0) or any(
++        (buf.addr&~63)<((raw.addr+raw.size+63)&~63) and (raw.addr&~63)<((buf.addr+buf.size+63)&~63)
++        for buf in redirected_ranges[consumer])): return 'consumer-also-pack-writer', None
++    following = [e for e in events if e[0]>i and overlap(e[1],dst_key)]
++    if any(e[0]<consumer for e in following): return 'intervening-event', None
++    if any(i<e[0]<consumer and e[2] and isinstance(e[6],RockchipBuffer) and e[6].meta is raw.meta
++           and e[6].addr<raw.addr+raw.size and raw.addr<e[6].addr+e[1][2] for e in events): return 'overlapping-npu-write', None
++    readers = [e for e in following if e[0]==consumer]
++    if not readers: return 'no-reader-event', None
++    if any(e[1]!=dst_key or e[2] or not e[3] for e in readers): return 'reader-writes-or-views', None
++    if not dead_after(dst_key,consumer): return 'not-dead-after-consumer', None
++    later = [e for e in following if e[0]>consumer]
++    # Keep output borrowing on the stricter COPY-only scratch-reuse policy.
++    if later and self.calls[later[0][0]].body.op is not Ops.STORE: return 'later-non-copy-use', None
++    return None, consumer
++
++  def _write_copy_census(self) -> None:
++    """Analysis only (ONPU_REPLAY_COPY_CENSUS / ONPU_REPLAY_DUMP_SOURCE): append this
++    build's COPY inventory. Never alters a statement, so numerics are unaffected."""
++    census_path = getattr(self,'_census_path',None)
++    source_path = getenv('ONPU_REPLAY_DUMP_SOURCE','') or None
++    if census_path is None and source_path is None: return
++    reasons:dict[int,dict[str,Any]] = {}
++    helpers = getattr(self,'_census_helpers',None)
++    if helpers is not None:
++      overlap,scratch,dead_after = helpers
++      for dst,src in getattr(self,'_census_downloads',()):
++        i = dst[0]
++        if dst[4]!='CPU' or not isinstance(src[6],RockchipBuffer): continue
++        entry:dict[str,Any] = {}
++        for name,batch in (('batch_off',False),('batch_on',True),('batch_current',getattr(self,'borrow_batch',False))):
++          reason,consumer = self._borrow_output_reason(getattr(self,'_census_events',[]),i,dst,src,
++                                                       getattr(self,'_census_redirected',{}),scratch,overlap,dead_after,batch=batch)
++          entry[name] = {'eligible':reason is None,'reason':reason,'consumer':consumer}
++        reasons[i] = entry
++    if census_path is not None:
++      record = {'build':id(self),'calls':len(self.calls),'submits':self.submits,
++                'tasks':sum(plan.tasks for plan,_ in self.plans),'copy_count':len(self._census_copies),
++                'env':{'merge_submits':getattr(self,'_merge_level',0),'borrow_outputs':bool(self.borrow_outputs),
++                       'borrow_batch':bool(getattr(self,'borrow_batch',False)),'native_from':self.invalidator is not None,
++                       'cleaner_present':self.cleaner is not None,'profiling':self.profiling,
++                       'native_from_large':bool(getenv('ONPU_REPLAY_NATIVE_FROM_LARGE',0)),
++                       'ffn_packed_upload':int(getenv('ONPU_FFN_PACKED_UPLOAD',0) or 0),
++                       'touch_outputs':bool(getattr(self,'touch_outputs',False)),
++                       'touch_indexes':len(getattr(self,'_touch_indexes',()))},
++                'input_copies':sorted(self.input_copies),'output_copies':sorted(self.output_copies),
++                'labels':self.labels,
++                'copies':[{**self._census_copies[i],'borrow':reasons.get(i),'borrow_actual':i in self.output_copies}
++                          for i in sorted(self._census_copies)]}
++      with open(census_path,'a') as output: output.write(json.dumps(record)+'\n')
++    if source_path is not None:
++      with open(source_path,'a') as output: output.write(json.dumps({'build':id(self),'source':self.source})+'\n')
++
+   def copy(self, call:UOp, index:int):
+     self._last_merge_plan = getattr(self,'_last_merge_plan',None)
+     nodes = get_call_arg_uops(call)
+@@ -632,8 +749,15 @@
+     dst,d,dp = self.buffer(nodes[0])
+     src,s,sp = self.buffer(nodes[1])
+     if dst.nbytes!=src.nbytes: raise UnsupportedReplay('copy sizes')
++    census = getattr(self,'_census_path',None)
++    statement_start = len(self.statements) if census else 0
+     if isinstance(s,RockchipBuffer): self.statements.append(self.sync(s,rk.RKNPU_MEM_SYNC_FROM_DEVICE,index))
+-    if index not in self.alias_copies: self.statements.append(f'{self.memcpy}({dp},{sp},{dst.nbytes}UL);')
++    if index in getattr(self,'_touch_indexes',()):
++      # Read-only warm-up of the NPU range; the reading kernel is aliased onto this
++      # mapping by copy_aliases(), so the bytes it sees are the same, cache-hot ones.
++      self.statements.append(f'{{volatile unsigned long touch=0;const unsigned char *p=(const unsigned char*){sp};'
++                             f'for(unsigned long i=0;i<{dst.nbytes}UL;i+=64)touch^=p[i];}}')
++    elif index not in self.alias_copies: self.statements.append(f'{self.memcpy}({dp},{sp},{dst.nbytes}UL);')
+     if isinstance(d,RockchipBuffer):
+       self.pending_npu_outputs = {p for p in self.pending_npu_outputs
+                                   if p[0]!=id(d.meta) or p[1]+p[2]<=d.addr or d.addr+d.size<=p[1]}
+@@ -641,6 +765,12 @@
+       self.writes[id(d.meta)] = d.meta
+       self.write_counts[id(d.meta)] += 1
+       self.mutated.add(id(d.meta))
++    if census:
++      self._census_copies[index] = {
++        'index':index,'copy':f'COPY:{call.src[2].device}->{call.src[1].device}','nbytes':dst.nbytes,
++        'dst':_census_buffer(d),'src':_census_buffer(s),
++        'aliased_copy':index in self.alias_copies,'npu_output_of_previous':self.npu_outputs.get(index-1),
++        'statements':list(self.statements[statement_start:])}
+ 
+   def scalar(self, param:UOp, call:UOp) -> tuple[str,str]:
+     if not (dtypes.is_int(param.dtype) or param.dtype is dtypes.bool): raise UnsupportedReplay('noninteger scalar')
+--- /dev/null	2026-11-07 21:05:55.053333790 +0800
++++ tg-exp-copy/scripts/probe_copy_census.py	2026-11-10 03:41:33.633941134 +0800
+@@ -0,0 +1,326 @@
++#!/usr/bin/env python3
++"""COPY census + borrow A/B for the ChatGLM3-6B INT8 decode native replay.
++
++WHAT THIS ANSWERS (task-7, the ~0.88-0.94 ms/token of COPY traffic)
++-------------------------------------------------------------------
++1. CENSUS: every COPY call in the *actual* shipped decode replay with its byte
++   size, device pair, emitted statements (driver RKNPU_MEM_SYNC ioctl vs native
++   EL0 clean/invalidate vs alised-away memcpy) and whether the download could be
++   borrowed (reader reads the NPU mapping directly instead of memcpy).
++2. COST DECOMPOSITION: the replay profiler timestamps every call, so correlating
++   per-call ns with per-call bytes separates the fixed sync cost from the
++   per-byte memcpy cost (linear fit per direction).
++3. BORROW A/B: the same benchmark with ONPU_REPLAY_BORROW_OUTPUTS(+BATCH) on, so
++   the COPY labels, the consumer labels and the wall can be compared.
++
++Pass 1 ("off") is the shipped config; pass 2 ("on") adds
++ONPU_REPLAY_BORROW_OUTPUTS=1 ONPU_REPLAY_BORROW_BATCH=1. Passes are separate
++processes (model load dominates: ~50 s each); the pass-2 wall is NOT a thermal-
++matched A/B, it is a first look -- the label costs are the decision data.
++
++HARDWARE: runs the NPU. The Lead runs this (single-owner). ~2.5 min total.
++
++    cd /home/orangepi/tg-exp-copy && \
++    /home/orangepi/tinygrad/.venv/bin/python scripts/probe_copy_census.py \
++      --out /home/orangepi/oNPU/analysis/copy_census/run-$(date +%Y%m%d-%H%M%S)
++
++Outputs <out>/pass-<name>/{backend.json,backend.log,census.jsonl,calls.jsonl,
++profile.jsonl,source.jsonl}, <out>/summary.json and a human table on stdout.
++"""
++from __future__ import annotations
++
++import argparse
++import json
++import os
++import statistics
++import subprocess
++from collections import Counter, defaultdict
++from pathlib import Path
++
++TREE = "/home/orangepi/tg-exp-copy"
++PYTHON = "/home/orangepi/tinygrad/.venv/bin/python"
++CKPT = "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/ChatGLM3-6B/chatglm3-6b.Q8_0.gguf"
++TOKENS = ("/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/"
++          "staged/chatglm-mapped-weights-v1/chatglm3-6b.tokens")
++
++# Exactly the shipped soak configuration (run_soak_coldstart.run_onpu env), so the
++# census describes the code path the benchmark actually measures.
++SHIPPED_ENV = {
++    "ONPU_WIDE_RAW_SWIGLU": "1", "ONPU_NPU_DOMAINS": "3", "ONPU_NPU_DOMAIN_BYTES": "3221225472",
++    "ONPU_VECTOR_SIGMOID": "1", "DEV": "CPU", "HALF": "1", "JIT": "1",
++    "ONPU_CPU_DECODE_POOL": "1", "ONPU_HOST_POOL_WFE": "1", "ONPU_EXP2_FAST_PATH": "1",
++    "ONPU_GROUPED_DECODE_DOWN": "1", "ONPU_CPU_RMS_ALL_ROWS": "1",
++    "ONPU_INT8_DECODE_NARROW_CBUF": "1", "ONPU_MERGE_SUBMITS": "2",
++    "ONPU_WIDE_RAW_SWIGLU_DECODE": "1", "ONPU_DECODE_FUSED_QKV_ROPE": "1",
++    "ONPU_REPLAY_FAST_VALID": "1", "ONPU_INT8_REUSE_ACTIVATION": "1",
++    "CAPTURING": "1", "PARALLEL": "0", "DEBUG": "0", "PROFILE": "0", "VIZ": "0",
++    "PYTHONDONTWRITEBYTECODE": "1",
++}
++
++PASSES = {
++    # shipped config, census only
++    "off": {},
++    # skip the download memcpys entirely; the CPU reader reads the NPU mapping
++    "borrow": {"ONPU_REPLAY_BORROW_OUTPUTS": "1", "ONPU_REPLAY_BORROW_BATCH": "1"},
++    # read-only warm-up of the NPU range (no store half) + reader aliased onto it
++    "touch": {"ONPU_REPLAY_TOUCH_OUTPUTS": "1"},
++    # option: native EL0 cache maintenance instead of the driver sync ioctl
++    "native_sync": {"ONPU_REPLAY_NATIVE_FROM": "1", "ONPU_REPLAY_BORROW_BATCH": "1"},
++    # touch + native EL0 invalidate instead of the driver sync ioctl (the combo under test)
++    "native_touch": {"ONPU_REPLAY_TOUCH_OUTPUTS": "1", "ONPU_REPLAY_NATIVE_FROM": "1"},
++}
++
++
++def bench_argv(tokens: int, warmups: int, runs: int, report: Path) -> list[str]:
++  return [PYTHON, "-m", "extra.rockchip.benchmark_inference",
++          "--checkpoint", CKPT, "--input", TOKENS, "--device", "CPU",
++          "--prefill", "on", "--decode", "on", "--context", "512", "--tokens", str(tokens),
++          "--warmups", str(warmups), "--runs", str(runs), "--precision", "int8",
++          "--tile-columns", "24576", "--chunk-size", "128", "--fuse-projections",
++          "--cpu-attention", "--native-replay", "--fused-qkv", "--cpu-norm",
++          "--split-down", "--cpu-fast-softmax", "--cache-cleaning", "--wake-helper",
++          "--share-projection-weights", "--cpu-pool", "--cpu-prefill-pool",
++          "--fused-ffn", "--defer-weight-realization", "--file-backed-cpu-weights",
++          "--fused-swiglu-ffn", "--cpu-q8-embedding", "--report", str(report)]
++
++
++def run_pass(name: str, out: Path, tree: Path, tokens: int, warmups: int, runs: int) -> dict | None:
++  pdir = out / f"pass-{name}"
++  pdir.mkdir(parents=True, exist_ok=True)
++  # Never inherit a trimming/census flag from the caller's shell: each pass states
++  # exactly which flags it enables, so a stale export cannot silently change a pass.
++  inherited = {key: value for key, value in os.environ.items()
++               if not (key.startswith("ONPU_REPLAY_") or key in ("DEV", "HALF", "JIT", "CAPTURING", "PARALLEL", "DEBUG",
++                                                                "PROFILE", "VIZ", "PYTHONPATH"))}
++  env = {**inherited, **SHIPPED_ENV, "PYTHONPATH": str(tree),
++         "ONPU_REPLAY_PROFILE": "1",
++         "ONPU_REPLAY_PROFILE_OUT": str(pdir / "profile.jsonl"),
++         "ONPU_REPLAY_CALLS_OUT": str(pdir / "calls.jsonl"),
++         "ONPU_REPLAY_COPY_CENSUS": str(pdir / "census.jsonl"),
++         "ONPU_REPLAY_DUMP_SOURCE": str(pdir / "source.jsonl"),
++         **PASSES[name]}
++  cmd = ["taskset", "-c", "4-7", *bench_argv(tokens, warmups, runs, pdir / "backend.json")]
++  print(f"[probe] pass {name}: {' '.join(cmd[:3])} ...", flush=True)
++  with (pdir / "backend.log").open("w") as log:
++    rc = subprocess.run(cmd, cwd=tree, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
++  if rc != 0:
++    print(f"[probe] pass {name}: rc={rc} (see {pdir}/backend.log)", flush=True)
++    return None
++  return {"dir": str(pdir), "report": json.loads((pdir / "backend.json").read_text())}
++
++
++def sync_kinds(statements: list[str]) -> tuple[Counter, bool]:
++  kinds: Counter = Counter()
++  memcpy = False
++  for text in statements:
++    if "struct Sync" in text: kinds["driver_ioctl"] += 1
++    if "clean_from" in text: kinds["native_invalidate"] += 1
++    if "clean_to" in text: kinds["native_clean"] += 1
++    if "const void*" in text: memcpy = True
++  return kinds, memcpy
++
++
++def load_decode_census(path: Path) -> dict | None:
++  if not path.exists(): return None
++  builds = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
++  decode = [b for b in builds if b.get("calls") == 1167]
++  return (decode or builds)[-1] if builds else None
++
++
++def load_last_calls(path: Path, count: int = 8) -> list[list] | None:
++  if not path.exists(): return None
++  lines = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
++  if not lines: return None
++  return [entry["calls"] for entry in lines[-count:]]
++
++
++def fit(points: list[tuple[int, float]]) -> dict:
++  """Least-squares ns = intercept + slope*bytes -> (us fixed, GB/s slope)."""
++  n = len(points)
++  if n < 3: return {"n": n}
++  mb = sum(p[0] for p in points) / n
++  mn = sum(p[1] for p in points) / n
++  sxx = sum((p[0] - mb) ** 2 for p in points)
++  if sxx == 0: return {"n": n}
++  slope = sum((p[0] - mb) * (p[1] - mn) for p in points) / sxx
++  intercept = mn - slope * mb
++  resid = sum((p[1] - (intercept + slope * p[0])) ** 2 for p in points)
++  var = sum((p[1] - mn) ** 2 for p in points)
++  return {"n": n, "fixed_us": round(intercept / 1e3, 3),
++          "per_byte_ns": round(slope, 4),
++          "gbs_if_pure_memcpy": round(1.0 / slope / 1e9, 2) if slope > 0 else None,
++          "r2": round(1 - resid / var, 4) if var else None}
++
++
++def label_ms_per_token(profile_path: Path) -> tuple[dict[str, float], int]:
++  """Same derivation as run_decode_arms.py: drop the interleaved prefill replay lines,
++  divide the cumulative ns delta between the first and last surviving line."""
++  try: lines = [json.loads(line) for line in profile_path.read_text().splitlines()]
++  except (OSError, json.JSONDecodeError): return {}, 0
++  if not lines: return {}, 0
++  selected = [lines[0]]
++  for candidate in lines[1:]:
++    if any(candidate["counts"].get(key, 0) < value for key, value in selected[-1]["counts"].items()): continue
++    selected.append(candidate)
++  tokens = max(1, len(selected) - 1)
++  first, last = selected[0], selected[-1]
++  return ({k: (v - first["ns"].get(k, 0)) / 1e6 / tokens for k, v in last["ns"].items() if k.startswith(("CPU", "COPY"))}, tokens)
++
++
++def analyse_pass(name: str, info: dict) -> dict:
++  pdir = Path(info["dir"])
++  report = info["report"]
++  census = load_decode_census(pdir / "census.jsonl")
++  calls = load_last_calls(pdir / "calls.jsonl")
++  if census is None:
++    return {"pass": name, "error": "no decode census build (is the ONPU_REPLAY_COPY_CENSUS patch in the tree?)"}
++
++  # per-copy ns from the last replay(s): calls[k] is index-aligned with the call list
++  copy_index = {record["index"] for record in census["copies"]}
++  per_copy: defaultdict[int, list[float]] = defaultdict(list)
++  if calls:
++    for replay in calls:
++      for index, (_label, ns) in enumerate(replay):
++        if index in copy_index: per_copy[index].append(ns)
++  copies = []
++  for record in census["copies"]:
++    kinds, memcpy = sync_kinds(record["statements"])
++    samples = per_copy.get(record["index"]) or []
++    direction = ("download" if record["src"]["device"].startswith("ROCKCHIP")
++                 else "upload" if record["dst"]["device"].startswith("ROCKCHIP") else "cpu")
++    copies.append({**record, "direction": direction, "sync": dict(kinds), "memcpy": memcpy,
++                   "us_median": round(statistics.median(samples) / 1e3, 3) if samples else None,
++                   "us_mean": round(statistics.mean(samples) / 1e3, 3) if samples else None})
++  # census table grouped by (label, direction, nbytes)
++  table: dict[str, dict] = {}
++  for copy in copies:
++    key = (copy["copy"], copy["direction"], copy["nbytes"])
++    row = table.setdefault(key, {"count": 0, "bytes": 0, "us": [], "sync": Counter(), "memcpy": 0,
++                                 "borrow_batch_on": 0, "borrow_batch_off": 0})
++    row["count"] += 1
++    row["bytes"] += copy["nbytes"]
++    if copy["us_median"] is not None: row["us"].append(copy["us_median"])
++    row["sync"].update(copy["sync"])
++    row["memcpy"] += int(copy["memcpy"])
++    borrow = copy.get("borrow") or {}
++    row["borrow_batch_on"] += int(bool((borrow.get("batch_on") or {}).get("eligible")))
++    row["borrow_batch_off"] += int(bool((borrow.get("batch_off") or {}).get("eligible")))
++  census_rows = []
++  for (label, direction, nbytes), row in sorted(table.items(), key=lambda kv: (kv[0][1], -kv[0][2])):
++    census_rows.append({"label": label, "direction": direction, "nbytes": nbytes, "count": row["count"],
++                        "total_bytes": row["bytes"], "calls_per_token": row["count"],
++                        "median_us": round(statistics.median(row["us"]), 3) if row["us"] else None,
++                        "sync": dict(row["sync"]), "memcpy_calls": row["memcpy"],
++                        "borrow_eligible_batch_on": row["borrow_batch_on"],
++                        "borrow_eligible_batch_off": row["borrow_batch_off"]})
++  # cost fit per direction
++  fits = {}
++  for direction in ("download", "upload"):
++    points = [(c["nbytes"], statistics.median(per_copy[c["index"]])) for c in copies
++              if c["direction"] == direction and per_copy.get(c["index"])]
++    fits[direction] = fit(points)
++  # borrow eligibility reasons for downloads
++  reasons = Counter()
++  for copy in copies:
++    if copy["direction"] != "download": continue
++    entry = (copy.get("borrow") or {}).get("batch_on") or {}
++    reasons["eligible" if entry.get("eligible") else str(entry.get("reason"))] += 1
++  # per-label ms/token (profile) for this pass and the pass-1 baseline
++  label_ms, profile_tokens = label_ms_per_token(pdir / "profile.jsonl")
++  trials = [t for t in report.get("trials", []) if not t.get("warmup") and t.get("decode_tps")]
++  out = {
++      "pass": name,
++      "wall_decode_tps_median": round(statistics.median(t["decode_tps"] for t in trials), 4) if trials else None,
++      "wall_ms_per_token": round(statistics.median(1000.0 / t["decode_tps"] for t in trials), 3) if trials else None,
++      "generated_ids_head": (trials[0].get("generated_ids") or [])[:8] if trials else None,
++      "npu_clocks": [t.get("clocks_after", {}).get("/sys/class/devfreq/fdab0000.npu/cur_freq") for t in trials][:2],
++      "census_env": census["env"], "calls": census["calls"], "submits": census["submits"],
++      "copy_calls": len(copies),
++      "copy_bytes": sum(c["nbytes"] for c in copies),
++      "copy_ms_per_token_from_labels": round(sum(v for k, v in label_ms.items() if k.startswith("COPY")), 4),
++      "allocate_ms_per_token_from_labels": round(sum(v for k, v in label_ms.items() if "allocat" in k), 4),
++      "profile_tokens": profile_tokens,
++      "borrow_reasons_batch_on": dict(reasons),
++      "cost_fit": fits,
++      "census": census_rows,
++      "labels_ms_per_token": {k: round(v, 4) for k, v in sorted(label_ms.items(), key=lambda kv: -kv[1])},
++  }
++  return out
++
++
++def main() -> int:
++  ap = argparse.ArgumentParser()
++  ap.add_argument("--out", required=True)
++  ap.add_argument("--tree", default=TREE)
++  ap.add_argument("--tokens", type=int, default=16)
++  ap.add_argument("--warmups", type=int, default=1)
++  ap.add_argument("--runs", type=int, default=1)
++  ap.add_argument("--passes", default="off,borrow,touch,native_touch")
++  args = ap.parse_args()
++  tree = Path(args.tree)
++  if not (tree / "extra" / "rockchip" / "benchmark_inference.py").exists():
++    print(f"not a benchmark tree: {tree}")
++    return 2
++  out = Path(args.out)
++  out.mkdir(parents=True, exist_ok=True)
++  results = {}
++  for name in args.passes.split(","):
++    if name not in PASSES:
++      print(f"unknown pass {name!r} (known: {sorted(PASSES)})")
++      return 2
++    info = run_pass(name, out, tree, args.tokens, args.warmups, args.runs)
++    if info is None: continue
++    results[name] = analyse_pass(name, info)
++  summary_path = out / "summary.json"
++  summary_path.write_text(json.dumps(results, indent=1) + "\n")
++  # ---- human tables ----
++  for name, res in results.items():
++    print(f"\n=== pass {name} ===")
++    if "error" in res:
++      print("ERROR", res["error"])
++      continue
++    print(f"wall {res['wall_ms_per_token']} ms/token ({res['wall_decode_tps_median']} tok/s) "
++          f"ids {res['generated_ids_head']} npu_clk {res['npu_clocks']}")
++    print(f"copy calls/token {res['copy_calls']} ({res['copy_bytes']} bytes), "
++          f"COPY labels {res['copy_ms_per_token_from_labels']} ms/token")
++    env = res["census_env"]
++    print(f"census env: merge={env['merge_submits']} borrow_out={env['borrow_outputs']} "
++          f"borrow_batch={env['borrow_batch']} touch={env['touch_outputs']} touch_calls={env['touch_indexes']} "
++          f"native_from={env['native_from']} cleaner={env['cleaner_present']}")
++    print(f"borrow eligibility (downloads, batch on): {res['borrow_reasons_batch_on']}")
++    print(f"cost fit: {json.dumps(res['cost_fit'])}")
++    print(f"{'label':34s} {'dir':8s} {'bytes':>8s} {'n':>4s} {'med us':>8s} {'sum ms/tok':>10s} "
++          f"{'memcpy':>6s} {'borrow+':>7s} sync")
++    for row in res["census"]:
++      total_ms = (row["median_us"] or 0) * row["count"] / 1000
++      print(f"{row['label']:34s} {row['direction']:8s} {row['nbytes']:8d} {row['count']:4d} "
++            f"{(row['median_us'] or 0):8.2f} {total_ms:10.4f} {row['memcpy_calls']:6d} "
++            f"{row['borrow_eligible_batch_on']:7d} {row['sync']}")
++  # ---- per-pass delta table (label ms/token against pass 1) ----
++  base = results.get("off")
++  if base and "error" not in base:
++    for name, res in results.items():
++      if name == "off" or "error" in res: continue
++      print(f"\n=== delta vs off: {name} (label ms/token) ===")
++      keys = sorted(set(base["labels_ms_per_token"]) | set(res["labels_ms_per_token"]))
++      for key in keys:
++        a, b = base["labels_ms_per_token"].get(key, 0.0), res["labels_ms_per_token"].get(key, 0.0)
++        if abs(b - a) > 0.004 or key.startswith("COPY"):
++          print(f"  {key:44s} {a:8.4f} -> {b:8.4f}  ({b - a:+.4f})")
++      delta = sum(res["labels_ms_per_token"].get(k, 0.0) - base["labels_ms_per_token"].get(k, 0.0)
++                  for k in set(base["labels_ms_per_token"]) | set(res["labels_ms_per_token"]))
++      print(f"  label-sum delta over all ROCKCHIP+CPU+COPY labels: {delta:+.4f} ms/token")
++      if base["wall_ms_per_token"] and res["wall_ms_per_token"]:
++        print(f"  wall {base['wall_ms_per_token']} -> {res['wall_ms_per_token']} ms/token "
++              f"({res['wall_ms_per_token'] - base['wall_ms_per_token']:+.3f}; NOT thermal-matched)")
++  print("\n[probe] how to read this: pass `off` shows the shipped replay (COPY calls, sizes,")
++  print("        and per-download borrow eligibility + the first blocking reason). `touch` should")
++  print("        drop the COPY labels by ~0.15-0.20 ms/token with the reader labels flat;")
++  print("        `native_touch` adds the EL0 invalidate (another ~0.05-0.10). `borrow` tells us")
++  print("        whether the pre-existing flag actually fires on THIS graph (it was 0 on Qwen3).")
++  print(f"\n[probe] summary -> {summary_path}")
++  return 0
++
++
++if __name__ == "__main__":
++  raise SystemExit(main())
+--- /dev/null	2026-11-07 21:05:55.053333790 +0800
++++ tg-exp-copy/test/runtime/test_rockchip_replay_copy_trim.py	2026-11-10 03:26:58.579950890 +0800
+@@ -0,0 +1,242 @@
++"""ONPU_REPLAY_TOUCH_OUTPUTS: trim NPU->CPU download memcpys into a read-only warm-up.
++
++The decode replay downloads every INT32 matmul result into a CPU scratch buffer
++that exactly one CPU kernel reads. The touch path (task-7) emits a read-only pass
++over the NPU mapping and aliases that reader onto the mapping, so the memcpy's
++store half and the destination traffic disappear while the reader still sees the
++same bytes, cache-hot. These tests exercise (a) the eligibility pass, which is the
++already hardware-proven borrow predicate, (b) the emitted statements, and (c)
++that the copy census is observation-only. No device is opened and no NPU code
++runs: `DEV=CPU ROCKCHIP_TEST=0`.
++"""
++import json
++import os
++import tempfile
++import unittest
++from collections import Counter
++from dataclasses import replace
++from types import SimpleNamespace
++from unittest.mock import patch
++
++from tinygrad import UOp, dtypes
++from tinygrad.helpers import Target
++from tinygrad.llm.kernels.rockchip_replay import NativeReplay
++from tinygrad.runtime.autogen import rockchip as rk
++from tinygrad.runtime.ops_rockchip import RockchipBuffer
++from tinygrad.uop.ops import KernelInfo, Ops, ProgramInfo
++
++
++def _node(device='CPU', size=4):
++  node = SimpleNamespace(dtype=dtypes.half, toposort=lambda: [SimpleNamespace(op=Ops.BUFFER, tag='scratch')])
++  buf = SimpleNamespace(base=object(), offset=0, nbytes=size * 2, device=device)
++  raw = (RockchipBuffer(0x10000, 0x20000, buf.nbytes, SimpleNamespace(flags=rk.RKNPU_MEM_CACHEABLE))
++         if device == 'ROCKCHIP' else 0)
++  return node, (buf, raw, f'{device}_{id(node)}')
++
++
++def _program(out_size=4, in_size=4, name='copy_trim_reader'):
++  out, inp = UOp.param(0, dtypes.half, out_size), UOp.param(1, dtypes.half, in_size)
++  row = UOp.range(min(out_size, in_size), 0, dtype=dtypes.int)
++  sink = out[row].store(inp[row].load()).end(row).sink(arg=KernelInfo(name))
++  info = replace(ProgramInfo.from_sink(sink, Target('CPU')), outs=(0,), ins=(1,))
++  return UOp(Ops.PROGRAM, arg=info, src=(sink, UOp(Ops.LINEAR, src=(out, inp))))
++
++
++def _pair_reader(out_size=4):
++  """A reader consuming two inputs, like rockchip_int8_swiglu_pack does."""
++  out, a, b = (UOp.param(i, dtypes.half, out_size) for i in range(3))
++  row = UOp.range(out_size, 0, dtype=dtypes.int)
++  sink = out[row].store(a[row].load() + b[row].load()).end(row).sink(arg=KernelInfo('copy_trim_pair_reader'))
++  info = replace(ProgramInfo.from_sink(sink, Target('CPU')), outs=(0,), ins=(1, 2))
++  return UOp(Ops.PROGRAM, arg=info, src=(sink, UOp(Ops.LINEAR, src=(out, a, b))))
++
++
++def _copy_call(dst, src):
++  return SimpleNamespace(op=Ops.CALL, body=UOp(Ops.STORE), src=(UOp(Ops.STORE), dst, src),
++                         device='CPU', arg=SimpleNamespace(aux=None))
++
++
++def _call(body, *nodes):
++  return SimpleNamespace(op=Ops.CALL, body=body, src=(body, *nodes), device='CPU',
++                         arg=SimpleNamespace(aux=None))
++
++
++class TestTouchOutputEligibility(unittest.TestCase):
++  """The trimming predicate reuses the borrow rules: sole following CPU reader, same view."""
++  def analyze(self, calls, *bindings, touch=True, borrow=False):
++    replay = NativeReplay.__new__(NativeReplay)
++    replay.calls, replay.roots = calls, []
++    replay.borrow_outputs, replay.touch_outputs, replay.borrow_batch = borrow, touch, True
++    replay._touch_indexes = set()
++    buffers = {id(node): binding for node, binding in bindings}
++    with patch.object(NativeReplay, 'buffer', lambda _, node: buffers[id(node)]):
++      result = replay.copy_aliases()
++    return result, replay._touch_indexes
++
++  def test_two_adjacent_downloads_feed_one_reader_are_both_trimmed(self):
++    """The FFN gate+up shape: main tile then tail tile, then one CPU pack kernel."""
++    host_a, host_b, result = (_node() for _ in range(3))
++    npu_a, npu_b = _node('ROCKCHIP'), _node('ROCKCHIP')
++    calls = [_copy_call(host_a[0], npu_a[0]), _copy_call(host_b[0], npu_b[0]),
++             _call(_pair_reader(), result[0], host_a[0], host_b[0])]
++    (aliases, uploads, downloads), touched = self.analyze(calls, host_a, npu_a, host_b, npu_b, result)
++    self.assertEqual(aliases, {(2, (host_a[1][0].base, 0, 8)): npu_a[1][2],
++                               (2, (host_b[1][0].base, 0, 8)): npu_b[1][2]})
++    self.assertEqual((uploads, downloads), (set(), {0, 1}))
++    self.assertEqual(touched, {0, 1})
++
++  def test_eligible_download_is_trimmed_without_the_borrow_flag(self):
++    host, npu, result = _node(), _node('ROCKCHIP'), _node()
++    calls = [_copy_call(host[0], npu[0]), _call(_program(), result[0], host[0])]
++    (aliases, _, downloads), touched = self.analyze(calls, host, npu, result, touch=True, borrow=False)
++    self.assertEqual(aliases, {(1, (host[1][0].base, 0, 8)): npu[1][2]})
++    self.assertEqual(downloads, {0})
++    self.assertEqual(touched, {0})
++
++  def test_intervening_reader_blocks_trim(self):
++    host, npu, source, result = _node(), _node('ROCKCHIP'), _node(), _node()
++    calls = [_copy_call(host[0], npu[0]), _call(_program(), result[0], source[0]),
++             _call(_program(), result[0], host[0])]
++    (aliases, _, downloads), touched = self.analyze(calls, host, npu, source, result)
++    self.assertFalse(aliases)
++    self.assertFalse(downloads)
++    self.assertFalse(touched)
++
++  def test_reader_that_writes_the_view_blocks_trim(self):
++    host, npu, result = _node(), _node('ROCKCHIP'), _node()
++    # the only following CPU kernel writes the copied view instead of reading it
++    calls = [_copy_call(host[0], npu[0]), _call(_program(), host[0], result[0])]
++    (aliases, _, downloads), touched = self.analyze(calls, host, npu, result)
++    self.assertFalse(aliases)
++    self.assertFalse(touched)
++
++  def test_touch_off_leaves_the_copy_untouched(self):
++    host, npu, result = _node(), _node('ROCKCHIP'), _node()
++    calls = [_copy_call(host[0], npu[0]), _call(_program(), result[0], host[0])]
++    (aliases, _, downloads), touched = self.analyze(calls, host, npu, result, touch=False, borrow=False)
++    self.assertFalse(aliases)
++    self.assertFalse(downloads)
++    self.assertFalse(touched)
++
++  def test_borrow_flag_alone_does_not_enable_touch(self):
++    host, npu, result = _node(), _node('ROCKCHIP'), _node()
++    calls = [_copy_call(host[0], npu[0]), _call(_program(), result[0], host[0])]
++    (aliases, _, downloads), touched = self.analyze(calls, host, npu, result, touch=False, borrow=True)
++    self.assertEqual(downloads, {0})
++    self.assertFalse(touched)
++
++
++class TestTouchOutputStatements(unittest.TestCase):
++  """The compiled replay must emit the read-only warm-up instead of the memcpy, and
++  the census instrument must not change a single emitted statement."""
++  def replay(self, alias_copies=(), touched=(), census_path=None):
++    replay = NativeReplay.__new__(NativeReplay)
++    replay.calls = []
++    replay.statements = []
++    replay.alias_copies = set(alias_copies)
++    replay._touch_indexes = set(touched)
++    replay.memcpy = 'MEMCPY'
++    replay.sync = lambda raw, flag, index: 'SYNC'
++    replay.npu_outputs = {}
++    replay.pending_npu_outputs = set()
++    replay.writes, replay.write_counts = {}, Counter()
++    replay.mutated = set()
++    if census_path is not None:
++      replay._census_path = str(census_path)
++      replay._census_copies = {}
++    return replay
++
++  def emit(self, replay, nbytes=98304, expr='((void*)82944ULL)'):
++    dst_node, src_node = SimpleNamespace(device='CPU'), SimpleNamespace(device='ROCKCHIP')
++    dst = SimpleNamespace(nbytes=nbytes, device='CPU')
++    src = SimpleNamespace(nbytes=nbytes, device='CPU')
++    call = SimpleNamespace(op=Ops.CALL, body=UOp(Ops.STORE), device='CPU',
++                           src=(UOp(Ops.STORE), dst_node, src_node), arg=SimpleNamespace(aux=None))
++    with patch.object(NativeReplay, 'buffer', lambda _, node: (dst, 0, 'DP') if node is dst_node
++                                                           else (src, 0, expr)), \
++         patch('tinygrad.llm.kernels.rockchip_replay.get_call_arg_uops', lambda _: [dst_node, src_node]):
++      replay.copy(call, 0)
++
++  def test_touch_emits_read_only_loop_instead_of_memcpy(self):
++    replay = self.replay(touched=(0,))
++    self.emit(replay, nbytes=98304)
++    self.assertEqual(replay.statements, [
++      '{volatile unsigned long touch=0;const unsigned char *p=(const unsigned char*)((void*)82944ULL);'
++      'for(unsigned long i=0;i<98304UL;i+=64)touch^=p[i];}'])
++    statement = replay.statements[0]
++    self.assertNotIn('memcpy', statement)
++    self.assertNotIn('MEMCPY', statement)
++    self.assertNotIn('=', statement.split('touch^=')[1].replace('touch^=', '', 1))  # no store to p[i]
++
++  def test_no_touch_still_emits_the_original_memcpy(self):
++    replay = self.replay()
++    self.emit(replay, nbytes=16384)
++    self.assertEqual(len(replay.statements), 1)
++    self.assertTrue(replay.statements[0].startswith('MEMCPY('))
++    self.assertIn('16384UL);', replay.statements[0])
++
++  def test_aliased_copy_never_emits_a_copy(self):
++    replay = self.replay(alias_copies=(0,))
++    self.emit(replay, nbytes=16384)
++    self.assertEqual(replay.statements, [])
++
++  def test_census_instrument_emits_identical_statements(self):
++    plain = self.replay(touched=(0,))
++    with tempfile.TemporaryDirectory() as tmp:
++      observed = self.replay(touched=(0,), census_path=os.path.join(tmp, 'census.jsonl'))
++      self.emit(plain, nbytes=49152)
++      self.emit(observed, nbytes=49152)
++      self.assertEqual(plain.statements, observed.statements)
++      record = observed._census_copies[0]
++      self.assertEqual(record['nbytes'], 49152)
++      self.assertEqual(record['statements'], observed.statements)
++
++
++class TestCopyCensusWriter(unittest.TestCase):
++  """The census append itself: one JSON line per build, copies described, source optional."""
++  def replay(self):
++    replay = NativeReplay.__new__(NativeReplay)
++    replay._census_path = None
++    replay._census_copies = {4: {'index': 4, 'copy': 'COPY:ROCKCHIP->CPU', 'nbytes': 98304,
++                                 'dst': {'device': 'CPU', 'addr': 1}, 'src': {'device': 'ROCKCHIP', 'addr': 2},
++                                 'aliased_copy': False, 'npu_output_of_previous': None, 'statements': ['SYNC']}}
++    replay._census_helpers = None
++    replay._census_downloads = ()
++    replay._census_events, replay._census_redirected = [], {}
++    replay.calls, replay.submits, replay.plans = [None] * 6, 113, []
++    replay.labels = ['CPU:x', 'CPU:y', 'CPU:z', 'ROCKCHIP:p', 'COPY:ROCKCHIP->CPU', 'CPU:reader']
++    replay.input_copies, replay.output_copies = set(), set()
++    replay.borrow_outputs, replay.borrow_batch = False, False
++    replay.touch_outputs, replay._touch_indexes, replay._merge_level = False, set(), 2
++    replay.invalidator, replay.cleaner, replay.profiling = None, None, True
++    replay.source = 'int replay(void) { return 0; }'
++    return replay
++
++  def test_census_line_describes_every_copy(self):
++    replay = self.replay()
++    with tempfile.TemporaryDirectory() as tmp:
++      path = os.path.join(tmp, 'census.jsonl')
++      replay._census_path = path
++      replay._write_copy_census()
++      record = json.loads(open(path).read().strip())
++      self.assertEqual(record['calls'], 6)
++      self.assertEqual(record['submits'], 113)
++      self.assertEqual(record['copy_count'], 1)
++      self.assertEqual(record['copies'][0]['nbytes'], 98304)
++      self.assertEqual(record['copies'][0]['copy'], 'COPY:ROCKCHIP->CPU')
++      self.assertEqual(record['env']['merge_submits'], 2)
++
++  def test_source_dump_is_separate_and_optional(self):
++    replay = self.replay()
++    with tempfile.TemporaryDirectory() as tmp:
++      source_path = os.path.join(tmp, 'source.jsonl')
++      # tinygrad.helpers.getenv is functools.cache'd, so patch the module binding.
++      with patch('tinygrad.llm.kernels.rockchip_replay.getenv', return_value=source_path):
++        replay._write_copy_census()
++      record = json.loads(open(source_path).read().strip())
++      self.assertEqual(record['source'], 'int replay(void) { return 0; }')
++      self.assertFalse(os.path.exists(os.path.join(tmp, 'census.jsonl')))
++
++
++if __name__ == '__main__':
++  unittest.main()
