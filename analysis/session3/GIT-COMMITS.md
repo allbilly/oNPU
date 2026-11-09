@@ -38,7 +38,7 @@ working tree (48 tracked + untracked files of other pending work) is untouched.
 | `12616d56a` | 2 | perf(rockchip): epoch-gated fast path for the native-replay guard walk |
 | `4c04ae856` | 5 | perf(rockchip): prepared INT8 QKV dequant+partial-rotary+KV-cache kernel |
 | `922bbad8d` | 3 | perf(rockchip): fuse the decode FFN/down host chain into the raw SwiGLU pack |
-| `d0fc42b22` | 1 | perf(rockchip): block-major weight placement removes the IOMMU domain switches (the winning lever) |
+| `d0fc42b22` | 1 | perf(rockchip): block-major weight placement removes the IOMMU domain switches (the winning lever; its message quotes soak-v17 +1.72%, which is the median over the **accepted** pairs [2,3] — pair 1 was rejected on a 5 °C start gap, so v18 is the valid standalone cohort) |
 | `582b25649` | 1 | docs(agents): AGENTS.md — session-3 status, ChatGLM decode qualified, MiniCPM3 remaining |
 
 Reproduce/export: `git format-patch 3a1b2e1c9..codex/decode-parity-20261110`
@@ -51,11 +51,13 @@ is saved in `patches/tg-main-tree-20261110-commits/` (10 patches).
   `rockchip.py 3797ed8e`, `rockchip_replay.py 0b3fd59c`,
   `rockchip_qkv.py b12d8a7c`, `rockchip_int8.py 5c1d98f4`,
   `model.py 5edd1f30`, `rockchip_gelu_ffn.py 84ad3268`.
-- Full-tree comparison vs the measured tree: no differences for `tinygrad/`,
-  `extra/`, `test/` except `test/stream/test_rockchip_replay_fast_valid.py`,
-  which is deliberately absent: it targets the unshipped epoch-variant
-  fast-valid and does not collect in the measured tree (`KeyError
-  'ONPU_REPLAY_FAST_VALID'`).
+- Full-tree comparison vs the measured tree: no differences for **tracked
+  files**; the measured copy also holds untracked extras that are untracked in
+  the repo itself and therefore cannot be in the branch. The only deliberately
+  omitted test is `test/stream/test_rockchip_replay_fast_valid.py`: it targets
+  the unshipped epoch-variant fast-valid and, while it *collects* (15 tests),
+  fails at runtime with `KeyError: 'ONPU_REPLAY_FAST_VALID'`, so it is not
+  shipped.
 - CPU goldens (same selection on both trees, `DEV=CPU ROCKCHIP_TEST=0 -n12`):
   branch 120 passed / 7 skipped / 8 subtests / 1 failed; the measured tree has
   exactly the same single failure (`test_fast_valid.py::test_flag_off_is_byte_identical_to_today`,

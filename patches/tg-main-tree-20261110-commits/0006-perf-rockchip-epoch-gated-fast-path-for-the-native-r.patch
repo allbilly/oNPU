@@ -1,7 +1,7 @@
 From 12616d56a4ca5480a5b6e257eafe1373c3af2491 Mon Sep 17 00:00:00 2001
 From: lead <lead@local>
 Date: Tue, 10 Nov 2026 05:02:15 +0800
-Subject: [PATCH 6/9] perf(rockchip): epoch-gated fast path for the
+Subject: [PATCH 06/10] perf(rockchip): epoch-gated fast path for the
  native-replay guard walk
 
 NativeReplay.valid() walks all 171 plans, the weight/output guard dicts and the

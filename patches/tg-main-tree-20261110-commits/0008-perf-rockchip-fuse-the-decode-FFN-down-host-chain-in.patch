@@ -1,8 +1,8 @@
 From 922bbad8d74280f78f34c77a2eee44d384e8fe5e Mon Sep 17 00:00:00 2001
 From: allbilly <53866088+allbilly@users.noreply.github.com>
 Date: Tue, 10 Nov 2026 05:05:22 +0800
-Subject: [PATCH 8/9] perf(rockchip): fuse the decode FFN/down host chain into
- the raw SwiGLU pack
+Subject: [PATCH 08/10] perf(rockchip): fuse the decode FFN/down host chain
+ into the raw SwiGLU pack
 
 The fused SwiGLU FFN's decode path materialised gate/up FP32, copied it twice and
 re-quantised it for ffn_down in separate K groups: 11 launches/layer (2x
