@@ -1,0 +1,45 @@
+# Provenance of this benchmark tree
+#
+# THIS DIRECTORY HAS NO .git. Edits made here are unrecoverable if the tree is
+# damaged, overwritten or deleted. The authoritative copy of every decode source
+# change lives in:  /home/orangepi/oNPU/patches/tg-decode-all-20261109/
+# (session-2 additions: /home/orangepi/oNPU/patches/tg-decode-all-20261110-session2/)
+# See /home/orangepi/oNPU/HANDOFF.md.
+#
+# All decode measurements (run_soak_coldstart.py, run_decode_arms.py,
+# count_npu_submits.py) execute with PYTHONPATH=<this tree>.
+
+created=2026-11-07T22:40:00+08:00
+created_from_head=98bb0f65d4c31003c446a6f2473c442472f23f52
+refreshed=2026-11-10T02:35:00+08:00
+source_tree=/home/orangepi/tinygrad
+main_tree_head_at_refresh=3a1b2e1c9
+plus_patch=/home/orangepi/oNPU/patches/tg-per2-worktree-20261110.patch
+
+# SESSION-2 (2026-11-10) decode wins installed in this tree, all bit-exact and
+# soak-verified (see progress.md 0.4a-0.4d); enabled by env flags, not by defaults:
+#   ONPU_MERGE_SUBMITS=2          merge 57 adjacent NPU submits (171 -> 113/token)
+#   ONPU_WIDE_RAW_SWIGLU_DECODE=1 fused FFN/down host chain into the raw pack
+#   ONPU_DECODE_FUSED_QKV_ROPE=1  prepared INT8 QKV dequant+partial-rotary+cache kernel
+#   ONPU_REPLAY_FAST_VALID=1      epoch-gated replay guard (0.425 -> 0.018 ms)
+# Files changed vs the session-1 tree: rockchip_replay.py, rockchip.py,
+# rockchip_qkv.py, rockchip_int8.py, rockchip_gelu_ffn.py, model.py.
+# Restore session-1 state from /home/orangepi/oNPU/patches/tg-decode-all-20261109+session2 backup.
+
+# NOTE: the previous revision of this file recorded a stale sha256 for
+# rockchip_int8.py (766f2dd...) because that file was edited after it was
+# written. The values below are the current, verified state; re-run
+# `sha256sum` over the list before trusting any benchmark result.
+
+# fingerprint of the decode-relevant sources in THIS tree
+9236dee381630b971de2698a949d3c8138e346f075a677fe2f9c2b2129698501  tinygrad/llm/kernels/rockchip_cpu.py
+5c1d98f48ab34a12d8c50c761bf0e96dad26fc1f75d505e1429d0b8f54a7d037  tinygrad/llm/kernels/rockchip_int8.py
+7f5f34b4f9b5e92a163f83c1b8808a93f75138a37d40150fddf57945df909905  tinygrad/llm/kernels/rockchip_norm_quant.py
+be47e3e7255763f9862eacc358ccbbf9233a0057c1c363c3eb137c72d998e33a  tinygrad/llm/kernels/rockchip.py
+0b3fd59c4a1e6f51298a93f90cda0adbb645ede927d8e7ebca2596d9629e6df5  tinygrad/llm/kernels/rockchip_replay.py
+b12d8a7cd5950f7ac724e7243784fddfc2c05b63be62597843eeb31263f276ad  tinygrad/llm/kernels/rockchip_qkv.py
+84ad3268b5a51dfc25b73ff7f9aa9ad5f7a90fd61e2c52d83d07e669f1130469  tinygrad/llm/kernels/rockchip_gelu_ffn.py
+5edd1f30ce74538bdd716478c0146bb893dbc2ae0f6dab54dbd78ae3801bc23b  tinygrad/llm/model.py
+18c04c1f0439bea8277d79c55e83834e09458f9d4dac5375d788b2be5f5b334c  tinygrad/runtime/ops_rockchip.py
+289d29300c5d5c0c76e58a5e900b2570d4a595bbe41ec9eee8f17bc894c3ab88  tinygrad/runtime/support/rockchip_int8.py
+117b465f9057dc3362520f915b2eafd95cece1f8955e73a386286486660c8009  extra/rockchip/benchmark_inference.py

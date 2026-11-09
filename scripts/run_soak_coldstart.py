@@ -177,6 +177,14 @@ def run_onpu(out: Path, runs: int, tokens: int = 64, tree: Path | None = None,
            "ONPU_WIDE_RAW_SWIGLU_DECODE": "1",
            "ONPU_DECODE_FUSED_QKV_ROPE": "1",
            "ONPU_REPLAY_FAST_VALID": "1",
+           # SESSION-3 (2026-11-10) WIN: weight placement is block-major so each
+           # layer's four NPU submits stay in ONE iommu domain. The shipped
+           # two-pass prepare put qkv/attn_out/gate+up/ffn_down in alternating
+           # domains, and every blocking submit whose domain differs pays an
+           # iommu detach/attach. Measured: 111 -> 4 domain switches/token and
+           # NPU phase 192.4 -> 189.9 ms with all 64 ids bit-exact (block-order
+           # probe A/B). Only changes which domain a weight lives in.
+           "ONPU_BLOCK_DOMAIN_ORDER": "1",
            "ONPU_INT8_REUSE_ACTIVATION": "1",
            "CAPTURING": "1", "PARALLEL": "0", "DEBUG": "0", "PROFILE": "0",
            "VIZ": "0", "PYTHONPATH": str(tree), "PYTHONDONTWRITEBYTECODE": "1",

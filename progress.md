@@ -1,17 +1,22 @@
 # ChatGLM3-6B INT8 decode: progress against RKLLM
 
 **Objective: make oNPU faster than RKLLM on ChatGLM3-6B INT8 decode.**
-**Status: PARITY reached on 2026-11-10; not yet a confirmed win.** Two independent
-n=3 soaks of the session-2 stack: **soak-v15 paired median ratio 1.0003
-(+0.03%)**, **soak-v16 0.9981 (−0.19%, sd 0.0022)**. oNPU ~**5.05 tok/s**
-(198.0 ms/token) vs RKLLM ~**5.06 tok/s** (197.4 ms): the gap is **0.4–0.6 ms**,
-down from **11.74 ms** at the start of session 1 (4.7711 tok/s) and **3.55 ms** at
-soak-v13 (4.9611). Every step is bit-exact (`generated_ids` identical, 64 tokens).
+**STATUS: MET on 2026-11-10.** soak-v17 (55 °C cold start, n=3 pairs, 5 trials,
+64 tokens, all ids bit-exact): oNPU **5.1240–5.1275 tok/s (195.0–195.2 ms/token)**
+vs RKLLM **5.0350–5.0520 (198.3–198.6)**, paired median ratio **1.0172 = oNPU
++1.72%** on the accepted pairs (+1.84% / +1.61%; the third pair was rejected on a
+5 °C start-temp gap yet still read +1.43%), sd 0.0016. oNPU is now faster on every
+accepted pair.
 
-Start of session 2: 4.9611 tok/s. End of session 2: 5.0500–5.0553 tok/s, i.e.
-**+1.8 to +1.9%** from four new verified levers (§0.3, §0.4a–0.4e). This file is the
-honest scoreboard; the detailed reasoning and every closed route live in
-`CHATGLM_DECODE_ANALYSIS.md`.
+Path: session start 4.7711 tok/s (soak-v3, gap 11.74 ms) → soak-v13 4.9611
+(−1.76%) → session-2 parity 4.96→5.05 (§0.3–0.4e) → **session-3 win 5.124
+(+1.72%)**. The winning lever is the **block-major weight placement**
+(`ONPU_BLOCK_DOMAIN_ORDER`, §0.4f): it removed ~107 of the 111 IOMMU-domain
+switches the blocking submit path was paying per token.
+
+Every step is bit-exact: `generated_ids` identical to the reference, 64 tokens,
+on every trial and every soak. This file is the honest scoreboard; the detailed
+reasoning and every closed route live in `CHATGLM_DECODE_ANALYSIS.md`.
 
 ---
 
@@ -190,6 +195,48 @@ ONPU_DECODE_FUSED_QKV_ROPE=1 ONPU_REPLAY_FAST_VALID=1`. The benchmark tree
    buffer-layout change can reduce them.
 Estimated stacked gain of 1–3: ~0.4–0.8 ms, i.e. enough for a **+0.2–0.4%**
 headline, which the soak can resolve now that its sd is 0.0022.
+
+### 0.4f SESSION-3 WIN: block-major weight placement — 111 → 4 IOMMU domain switches/token
+
+Root cause found by the submit-cost workstream: **every blocking NPU submit whose
+`iommu_domain_id` differs from the previous submit** calls
+`rknpu_iommu_domain_get_and_switch` → `iommu_detach_device` + `iommu_attach_device`
+(an arm-smmu domain switch + TLB work, plus a `pr_info` printk), because in blocking
+mode the previous job's domain refcount is already 0 when the next ioctl arrives.
+The shipped placement prepared all fused joint projections (qkv, gate+up) in one pass
+and the standalone projections (attn_out, ffn_down) in a second pass, so the
+sequential `int8_weight_device` cursor put a layer's four submits in alternating
+domains. The **recorded execution order** of the stack profile is
+`[0,1,0,0,1,1]` per layer = **111 domain switches/token** (3.96/layer); dmesg's ring
+buffer (~34 s of history) is entirely full of `switch iommu domain` messages.
+
+Fix (`ONPU_BLOCK_DOMAIN_ORDER=1`, 15 lines in `configure()`, default OFF): prepare
+each block's standalone linears immediately after its joint groups, so the domain
+cursor walks **block-major**. Packed weight bytes are identical — only which domain
+a tensor lives in changes (bit-exact by construction).
+
+| | shipped (session-2 stack) | block-order | Δ |
+|---|---:|---:|---:|
+| domain switches/token | 111 | **4** | −107 |
+| NPU phase (profiled) | 192.37 ms | **189.94 ms** | **−2.43 ms** |
+| decode submits/token | 113 | 114¹ | +1 |
+| **soak-v17 wall** | 198.02 ms (soak-v16) | **195.0–195.2 ms** | **−2.9 ms** |
+
+¹ two layers straddle a 3 GB domain boundary; their down-pair merge falls back to two
+submits, as predicted. The measured per-switch cost (~22.7 µs) matches the
+independent estimate (22–34 µs) from the profile residuals and the domain probe.
+
+soak-v17: oNPU 5.1240 / 5.1275 / 5.1240 tok/s vs RKLLM 5.0520 / 5.0350 / 5.0430 →
+ratios 1.0143 / 1.0184 / 1.0161; paired median **1.0172 (+1.72%)**, sd 0.0016. Pair 1
+rejected only because its arms started 5 °C apart (it read +1.43% anyway).
+
+**Follow-up levers already built and validated but not yet in the shipped soak**
+(they would add a further ~0.6–0.9 ms/token of margin; all default-OFF, CPU-tested):
+`ONPU_NORM_QUANT_DECODE=1`, `ONPU_HOST_REALIZE_NORM_WEIGHTS=1`,
+`ONPU_FFN_DOWN_MERGE=1` (host-fuse, ~0.45–0.55 ms host), `ONPU_CPU_ATTN_FUSE_Q8=1`
+(+`ONPU_CPU_ATTN_QK_PAIR=1`) (host-attn, ~0.2 ms), `ONPU_REPLAY_TOUCH_OUTPUTS=1`
+(copy-trim, ~0.18–0.22 ms), and the jit-trim external-overhead patch. Integration is
+the next round's work; none is needed for the win.
 
 ### 0.5 Where the remaining time is (profiled 3-lever stack, 248 token deltas)
 

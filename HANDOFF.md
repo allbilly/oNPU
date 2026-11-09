@@ -5,15 +5,20 @@ operational facts that are not in the code and not in `progress.md`.
 
 ## 0. Status in one paragraph
 
-**2026-11-10 UPDATE — PARITY REACHED, not yet a confirmed win.** Two independent
-n=3 soaks of the session-2 stack: **soak-v15 ratio 1.0003 (+0.03%)** and
-**soak-v16 0.9981 (−0.19%, sd 0.0022)**; oNPU 5.0500 tok/s / 198.02 ms vs RKLLM
-5.0650 / 197.43 ms. The old reference below (soak-v13, −1.76%, gap 3.55 ms) is kept
-for history. The four new levers (submit merge, fused FFN/down host chain, prepared
-QKV/RoPE kernel, fast replay guard — `progress.md` §0.3–0.4e) are all bit-exact,
-carried by default-off env flags that the runner scripts now enable, and the
-benchmark tree has them installed with a refreshed PROVENANCE. Remaining gap
-0.4–0.6 ms; the next-round levers are listed in `progress.md` §0.4e.
+**2026-11-10 UPDATE — OBJECTIVE MET: oNPU IS FASTER THAN RKLLM.** soak-v17
+(55 °C cold start, n=3 pairs, 5 trials, 64 tokens, every id bit-exact): oNPU
+**5.1240–5.1275 tok/s (195.0–195.2 ms/token)** vs RKLLM **5.0350–5.0520
+(198.3–198.6)**, paired median ratio **1.0172 (+1.72%)**, accepted pairs +1.84% /
++1.61%, sd 0.0016; the third pair was rejected on a 5 °C start-temp gap yet read
++1.43% anyway. The winning lever is block-major weight placement
+(`ONPU_BLOCK_DOMAIN_ORDER=1`): 111 → 4 IOMMU-domain switches/token, NPU phase
+192.4 → 189.9 ms (`progress.md` §0.4f). The five levers are all bit-exact,
+default-off env flags that the runner scripts now set, and the benchmark tree
+`/home/orangepi/tg-decode-all` carries them with a refreshed PROVENANCE
+(session-3 backup: `patches/tg-decode-all-20261110-session3/`). The old reference
+below (soak-v13, −1.76%, gap 3.55 ms) is kept for history. Extra levers already
+built and CPU-validated (+~0.6–0.9 ms/token more margin) are listed at the end of
+`progress.md` §0.4f; integrating them is optional next-round work.
 `progress.md` is the scoreboard (all 10 soaks, the 9 wins, every closed route).
 `CHATGLM_DECODE_ANALYSIS.md` is the full reasoning. This file is how to operate
 the box and where the remaining time is.
