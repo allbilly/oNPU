@@ -239,9 +239,21 @@ Both fixes are gated to the decode geometry (`rows<16`) so **prefill keeps its o
 | soak-v9 (previous best) | 4.9111 | 5.0350 | 0.9754 | −2.46% |
 | **soak-v11 (+ exact RMSNorm)** | **4.9004** | 5.0410 | 0.9721 | **−2.79%** |
 
-The **arm improved** (4.9111 → 4.9004) and soak-v11 is **bit-identical to soak-v9** (same 64 ids), but RKLLM also read 0.12% faster this session, so the *ratio* moved the wrong way. That is session drift on the denominator, not a regression: the same protocol gave RKLLM 5.0350 and 5.0410 on different days. Ratio sd across pairs was 0.0052 this run.
+**CORRECTION (recorded after checking the trial data): the arm did NOT improve.**
+4.9111 → 4.9004 is a **decrease of 0.22%**, and the ratio moved −0.34 pp. An earlier
+revision of this section said "the arm improved"; that was wrong — I read the sign of the
+change off the ratio direction rather than off the arm values. RKLLM also read 0.12%
+faster (5.0350 → 5.0410), so both sides moved, but the arm itself went down.
 
-**Objective still not met.** Best arm is now 4.9004 tok/s. Gap to RKLLM's ~5.04 is ~2.8%.
+So soak-v11 does **not** confirm the +0.52% A/B. Cross-soak comparison is also weak
+evidence either way: ratio sd across the three v11 pairs was 0.0052 ≈ **1.07 ms of wall**,
+which is the same order as the effect. **`rms_all` is UNRESOLVED in soak, not a confirmed
+win**, exactly the status `reuse_activation` has. Its A/B was clean (+0.51/+0.55/+0.51%
+over three interleaved rounds, 6/6 arms bit-exact), so the most likely reading is that the
+soak lacks the power to resolve ~0.75 ms, not that the A/B was spurious.
+
+**Objective still not met.** Best measured arm remains 4.9111 tok/s (soak-v9); soak-v11 read
+4.9004. Wall gap is 5.69 ms, and host must fall from 6.53 ms to 3.57 ms to reach parity.
 
 ## norm_quant exactness: the divergence is a 1-ulp accumulation, not a reordering (2026-11-09)
 
