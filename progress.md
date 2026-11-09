@@ -164,7 +164,7 @@ Each of these was measured, not assumed.
 | `norm_quant` fusion | **not bit-exact** (diverges at token 39, 24/64 ids) |
 | attention micro-opts | label **1.300 ms vs a 1.627 ms 4-core FLOP model** — i.e. 1.25× *faster* than the model, so the modelled headroom was never there |
 | all 5 gate+up `tile_columns` | 24576 is the measured optimum; **16384 and 13696 have no tail and are still slower** |
-| heterogeneous-group kernel | payoff **0.36 ms** (one submit's fixed cost × 28); not worth the build |
+| heterogeneous-group kernel | targeted the 28 `2816` tail submits. Earlier estimate **0.36 ms** assumed 12.8 µs/submit; the fitted cost is **34.8 µs**, so the true payoff is **~0.97 ms** — the only >1 ms lever left, but a substantial build (§8). |
 | single-task wide-K `down` | impossible: needs k=13824 > the **11264** CBUF wall |
 | decode QKV/RoPE prepared path | bit-exact but **+0.289 ms host**; `model.py:324` hardcodes `prefill_attention`, so the prefill-only gate is deliberate |
 | `2816` core rebalance | **impossible**: `n%32==0`, 2816/32=88 units ⇒ best max part is 960 regardless |
@@ -221,30 +221,68 @@ verifiable.
 
 ## 8. Next step
 
-Attack the kernels now at the bottom of the table. Both already receive
-`banks=0xb1` (their parts are ≥1024 wide), so their deficit has a **different
-cause** than win 9 — do not assume the CBUF fix helps them.
+**The per-kernel rate is fully explained by a fixed cost per submit.** Fitting all
+14 measured rows from the soak-v13 profile:
 
-| target | ms/tok | GB/s | %ceil | potential @31.67 GB/s |
-|---|---:|---:|---:|---:|
-| `4608_4096` qkv (528.5 MB) | 17.84 | 29.62 | 87.7% | **1.15 ms** |
-| `4096_4096` attn out (469.7 MB) | 16.04 | 29.28 | 86.5% | **1.21 ms** |
+```
+ms_per_submit = 0.034793 + 0.0312995 * MB_per_submit
+```
 
-Part widths: `4608 → 1536×3` (even), `4096 → 1376/1376/1344` (2.3% off). Both are
-narrower than the 8192-wide parts of the fast `24576` kernel (31.67 GB/s), so the
-open question is whether **part width**, not CBUF, sets efficiency — the
-`2816` result argues part width matters (960-wide parts were slow even *with* the
-wide CBUF: 29.65 vs 31.67 GB/s).
+**34.8 µs fixed cost per submission** plus **31.95 GB/s asymptotic streaming**
+(R² = **0.9998**, worst residual 7.3%, over 6.29–100.7 MB/submit). Summing it:
+171 submits × 34.8 µs = **5.95 ms fixed** + 5991.6 MB / 31.95 GB/s = **187.53 ms
+streamed** = 193.48 ms, against a measured NPU phase of **194.02 ms**.
 
-Together these are **2.36 ms** of potential, comfortably above the soak floor, so
-they can be tested and confirmed as a pair. If retiling to wider parts works, the
-same trick likely applies to `4096_1536` (85.1%, 4.81 ms) as well.
+The unit matters and was previously confused: a profile **submit** is one label
+occurrence and carries **3 tasks** (513 tasks / 171 submits = 3.0, matching the
+interrupt counter's 3.2). The three n-parts of a projection are already tasks
+*inside one submit* — there is nothing to merge there. The runner's own submit
+counter reports **165.7**; the profile counts **171** matmul submits. The two
+counters have always differed by ~5–7; use one consistently, and use 171 for this
+fit.
+
+### What this rules out
+
+* **Retiling `4608`/`4096` is impossible.** `_matmul_parts` caps
+  `n <= 8192*cores`, so a 4608-wide output over 3 cores is forced to 1536-wide
+  parts, and `cores=1` measured −44.8%.
+* **The "potential 1.15 / 1.21 ms" projection was wrong.** It assumed the
+  narrow-part kernels could reach the 8192-part rate (31.67 GB/s), but that rate
+  is itself just the asymptote minus a smaller fixed-cost share. A 6.29 MB submit
+  cannot get there.
+* **Merging n-parts is not available**: they are already tasks in one submit.
+
+### The remaining lever
+
+The submit count itself. With `grouped_down` the runner reports **165.7
+submits/token**; RKLLM's 405.31 tasks is **~126.7 submits** at the same 3.2
+tasks/submit. Surplus **~39 submits**, of which **28 are the `2816` gate+up tail**.
+
+At the fitted **34.8 µs** per submit that surplus is **~1.36 ms — 38% of the 3.55 ms
+gap**, and it is the largest single identified lever. Note this supersedes the
+earlier 0.36 ms estimate, which implicitly used 12.8 µs per submit; re-derive with
+the fitted value before committing to a build.
+
+Every *cheap* merge of that tail is closed (measured or bounded):
+grouping `2816` with `24576` needs padding 2816→24576 (**+80.5 ms** dead
+traffic); `tile_columns=27392` is slower; `13696` exceeds the grouped kernel's
+`n≤4096` cap; `tile_columns=4096` is slower. Removing the 28 tail submits needs a
+grouping kernel that accepts **heterogeneous group shapes**, which does not exist
+in the tree and is a substantial change — not a flag.
+
+Second lever: raise the **31.95 GB/s asymptote** toward the 33.79 GB/s bus. That
+is 10.2 ms of theoretical headroom, but the SDK A16/C4 recipe is register-
+identical to RKLLM's capture and measured null, and CBUF is already `0xb1` for
+every width ≥1024. No mechanism is currently known.
+
+Third: host is ~7.55 ms and serial, but every available reduction is below the
+soak floor; do not lead with it.
 
 ### Required verification for any claim
 
 1. `generated_ids` = `[6181, 290, 267, 1603, 5611, 2116, 1580, 906, ...]`, 64 tokens
 2. `fused_swiglu_ffn_blocks == 28`
-3. submits/tasks via `scripts/count_npu_submits.py`
+3. submits/tasks via `scripts/count_npu_submits.py` (expect ~541 tasks/token to fall)
 4. `run_soak_coldstart.py --tokens 64 --target-c 55 --pairs 3` — nothing else running
 
 ---
@@ -253,9 +291,11 @@ same trick likely applies to `4096_1536` (85.1%, 4.81 ms) as well.
 
 The objective is not met and has not been met at any point. Nine bit-exact wins cut
 the soaked gap from 11.74 ms to 3.55 ms, and the last one (+1.02%) was the largest since
-group=16. But oNPU remains 1.76% behind after ~40 measured experiments, and the
-remaining gap is now distributed across many kernels each ~0.5–0.9 ms off ceiling,
-with the DRAM bus itself (91.4% occupied) as the hard backstop.
+group=16. But oNPU remains 1.76% behind after ~40 measured experiments. The
+remaining gap is now explained rather than mysterious: a 34.8 µs fixed cost per
+submission (5.95 ms/token across 171 submits) on top of a 31.95 GB/s asymptotic
+stream — 94.5% of the 33.79 GB/s DRAM ceiling — plus ~7.55 ms of non-NPU time.
+Closing it needs fewer-or-overlapped submits, not faster kernels.
 
 Two errors in this session's reporting were caught and corrected (§6). Where a
 number above is a projection it is labelled as such; everything in the tables is

@@ -1,0 +1,453 @@
+# HANDOFF: make oNPU beat RKLLM on ChatGLM3-6B INT8 decode
+
+Written 2026-11-09. Read this top to bottom before running anything; it contains
+operational facts that are not in the code and not in `progress.md`.
+
+## 0. Status in one paragraph
+
+**The objective is NOT met and has never been met.** Best measured arm: oNPU
+**4.9611 tok/s** vs RKLLM **5.0500**, ratio **0.9824 (−1.76%)**, wall gap
+**3.55 ms/token** (soak-v13, 55 °C cold start, n=3 pairs, 64 tokens, bit-exact).
+`progress.md` is the scoreboard (all 10 soaks, the 9 wins, every closed route).
+`CHATGLM_DECODE_ANALYSIS.md` is the full reasoning. This file is how to operate
+the box and where the remaining time is.
+
+Read order: **this file → `progress.md` → `CHATGLM_DECODE_ANALYSIS.md`**.
+
+---
+
+## 1. Non-negotiable constraints
+
+These came from the user and are not up for reinterpretation:
+
+1. **W8A8 only.** No speculative/draft model, no reduced precision, no change of
+   algorithm basis, unless the user explicitly signs off.
+2. **Temperature-matched comparisons.** Every arm is cooled to the same start
+   temperature. An n=3 cohort of sequential trials overstates throughput by ~7.7%
+   because later trials are hotter, so unpaired or uncooled numbers are not
+   comparable.
+3. **A win must be bit-exact and soak-confirmed.** `generated_ids` identical to
+   the reference (§3) and `fused_swiglu_ffn_blocks == 28`, then
+   `run_soak_coldstart.py --tokens 64` at **55 °C, n=3 pairs**.
+4. **Single owner.** One benchmark at a time. Do not run tests, other benchmarks,
+   or heavy compiles during a measurement.
+
+---
+
+## 2. Machine prerequisites (do these first)
+
+### 2.1 Pin the clocks — needs root, is a manual user step
+
+```
+sudo /home/orangepi/oNPU/scripts/prepare_clocks_rk3588.sh
+```
+
+`sudo -n` asks for a password on this host, so **ask the user to run it**; you
+cannot do it yourself. Use `--check` to report without changing, `--status` to
+read current state. The script exits non-zero if any domain failed to pin, so a
+partial pin cannot pass silently.
+
+Why: without it the CPU clusters sit on `ondemand` and **CPU6 oscillates between
+408 kHz and 2256 MHz** — a 5.5× swing uncorrelated with the code under test.
+Observed within one arm's ten trials:
+`1200000, 600000, 2256000, 408000, 408000, 600000, 600000, 408000, 600000, 600000`.
+That alone invalidates any A/B.
+
+Verify before a run:
+
+```
+cat /sys/class/devfreq/fdab0000.npu/min_freq                    # 1000000000
+cat /sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq    # 2256000
+```
+
+**The NPU clock still cannot be fully pinned.** The rknpu driver drops
+`cur_freq` to 800 MHz under sustained thermal load, bypassing devfreq, and there
+is no `npu` cooling device. Cost is ~0.5%. **Do not reject a run for it** — bucket
+trials by the clock they finished at and compare arms *within a bucket*. Checking
+`max_freq` alone is not a validity test.
+
+### 2.2 `/tmp` is tmpfs — do not keep work there
+
+`/tmp` is 7.8 GB of RAM. It is lost instantly on reboot/crash. Durable artifacts
+go in `/home/orangepi/oNPU/` (analysis, patches, scripts) or the runs directory.
+`/tmp/opencode` is fine for throwaway probe files only.
+
+### 2.3 Stale locks
+
+Old soak runs left `.lock` files in their `--out` directories (the script now
+removes its lock on exit, but the historical ones remain). If a run aborts with
+"soak run already active" and no benchmark is running, delete that run's `.lock`.
+Never delete a lock while a benchmark is live.
+
+---
+
+## 3. The two trees — the most important operational fact
+
+| tree | role | git? |
+|---|---|---|
+| `/home/orangepi/tinygrad` | the git repo, 295 py files | **yes**, HEAD `3a1b2e1c9` |
+| `/home/orangepi/tg-decode-all` | **every measurement runs from here** | **NO `.git`** |
+
+`TREE` in `run_soak_coldstart.py`, `run_decode_arms.py` and
+`count_npu_submits.py` all point at `/home/orangepi/tg-decode-all`, and the
+benchmark is launched with `PYTHONPATH=<that tree>`.
+
+**The benchmark tree has no git. A destructive edit there is unrecoverable.**
+Never `git checkout`/`stash`/`clean` in it, never bulk-overwrite it, and copy any
+file out before experimenting on it.
+
+Seven files diverge from the main tree by ~450 diff lines. The authoritative copy
+of all seven is committed in this repo:
+
+```
+/home/orangepi/oNPU/patches/tg-decode-all-20261109/
+    rockchip_cpu.py            # contains the RMSNorm "exact" fix — ONLY copy
+    rockchip_int8.py
+    rockchip_norm_quant.py
+    rockchip.py
+    rockchip_replay.py
+    ops_rockchip.py
+    support_rockchip_int8.py
+    main-tree.diff             # unified diff for review / porting
+    PROVENANCE.txt lives in the benchmark tree itself
+```
+
+These are **full-file snapshots**, byte-identical to the benchmark tree. Restore
+with:
+
+```
+cd /home/orangepi/tg-decode-all
+for f in rockchip_cpu.py rockchip_int8.py rockchip_norm_quant.py \
+         rockchip.py rockchip_replay.py; do
+  cp /home/orangepi/oNPU/patches/tg-decode-all-20261109/$f tinygrad/llm/kernels/$f
+done
+cp /home/orangepi/oNPU/patches/tg-decode-all-20261109/ops_rockchip.py      tinygrad/runtime/ops_rockchip.py
+cp /home/orangepi/oNPU/patches/tg-decode-all-20261109/support_rockchip_int8.py tinygrad/runtime/support/rockchip_int8.py
+```
+
+Then verify integrity against the hashes in
+`/home/orangepi/tg-decode-all/PROVENANCE.txt` (`sha256sum` every listed file).
+`PROVENANCE.txt` was refreshed on 2026-11-09 because its old `rockchip_int8.py`
+hash had gone stale after an edit — re-check it before trusting any result.
+
+**Caveat on `main-tree.diff`:** it is generated against the main tree's *working
+copy*, which is dirty (~48 tracked files modified). It applies cleanly to that
+working copy, but against clean `HEAD` two files fail
+(`runtime/ops_rockchip.py`, `runtime/support/rockchip_int8.py`). Use the
+snapshots to restore the benchmark tree; use the diff only as a review aid or to
+re-derive the changes when porting to the main tree.
+
+`test/` is identical between the two trees, so tests can run in either.
+
+---
+
+## 4. Measurement protocol
+
+Two scripts. Screening is cheap, confirmation is expensive and authoritative.
+
+### 4.1 Screen with `run_decode_arms.py` (interleaved A/B)
+
+```bash
+python3 /home/orangepi/oNPU/scripts/run_decode_arms.py \
+  --arm base --arm <candidate> --rounds 3 --runs 2
+```
+
+* Arms are interleaved round-robin (A,B,A,B), so thermal drift hits both equally;
+  each arm is cooled to `--target-c` (default 55 °C) before starting.
+* Writes `analysis/arms/<timestamp>/summary.json` plus a per-arm
+  `*.profile.jsonl` kernel breakdown (`ONPU_REPLAY_PROFILE`).
+* Sign convention: read the delta from the **arm's** tok/s, not from the ratio
+  direction. (An earlier session reported an arm as "improved" when it fell
+  4.9111 → 4.9004 by reading the ratio backwards.)
+
+**`base` now equals the shipped config** (`BASE_ENV` + `grouped_down` +
+`rms_all` + `reuse_activation` + `narrow_cbuf`), and every feature arm is
+"shipped MINUS one feature" (`no_narrow_cbuf`, `no_rms_all`, `no_reuse_act`,
+`no_grouped_down`). This was fixed deliberately: a previous `base` omitted
+`grouped_down`, which manufactured a phantom **"+0.52% rms_all win"** that had to
+be retracted. If you add an arm, put it on top of `SHIPPED_EXTRA`, never on bare
+`BASE_ENV`.
+
+Note: `--max-temp-gap` is accepted by the arms runner but **not enforced**; check
+`temp_start_c` in `summary.json` yourself.
+
+### 4.2 Confirm with `run_soak_coldstart.py` (the only authoritative number)
+
+```bash
+python3 /home/orangepi/oNPU/scripts/run_soak_coldstart.py \
+  --tokens 64 --target-c 55 --pairs 3 --runs 5 \
+  --out /home/orangepi/vlm-bench/rkllm-target-reproduction-20261106/runs/soak-v14-20261110
+```
+
+* **Always pass a fresh `--out`.** The default points at an existing cohort; the
+  script now refuses to overwrite a `soak.json` without `--force`, but do not
+  rely on that.
+* It cools to `--target-c` before *every* measurement of both engines, runs oNPU
+  and RKLLM back to back at the same start temperature, and writes `soak.json`
+  with per-trial tok/s, temperatures, and `generated_ids`.
+* It aborts if another benchmark is live (it scans `/proc/*/cmdline` for the
+  executed module, not for substrings).
+* Pairs whose arms started more than `--max-temp-gap` (default 2) °C apart are
+  now marked `rejected: temp_gap` and excluded from the median.
+* No profiling flag is set here — this is the unprofiled, wall-clock number.
+
+**Resolution floor:** the paired-ratio sd is 0.0027–0.0056, i.e. **0.6–1.1 ms**
+of wall. An effect below that is **UNRESOLVED, not null**. Stack small wins
+before soaking; do not call a sub-floor result a failure.
+
+### 4.3 Do not mix protocols
+
+`soak-v7-256tok` used **256** generated tokens (the other rows used 64). It is
+not comparable to the 64-token rows and is excluded from the scoreboard. If you
+change `--tokens`, start a new comparison table.
+
+---
+
+## 5. Validity gates — run these before believing any number
+
+```bash
+# 1. Clocks are pinned (see 2.1). min_freq, not cur_freq.
+cat /sys/class/devfreq/fdab0000.npu/min_freq
+cat /sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq
+
+# 2. Bit-exactness against the 64-token reference
+python3 - <<'PY'
+import json,glob,os
+ref=[6181,290,267,1603,5611,2116,1580,906,3013,30994,918,2,353,30910,30943,30940,
+     30940,30969,1930,906,3013,30994,1580,6974,422,906,3013,30994,906,3013,30994,293,
+     16429,906,3013,30994,1580,401,3351,291,267,1725,7419,293,1725,2000,30930,353,1930,
+     2684,3621,5982,428,12838,293,401,260,3191,2587,1663,30930,445,30910,30943]
+p=max(glob.glob('/home/orangepi/vlm-bench/rkllm-target-reproduction-20261106/runs/soak-*/soak.json'),
+      key=os.path.getmtime)
+d=json.load(open(p))
+for pair in d['pairs']:
+    for t in pair['onpu']['raw']['trials']:
+        if t.get('generated_ids'):
+            assert t['generated_ids']==ref, (p,pair['pair'],'IDS DIFFER')
+    f=(pair['onpu']['raw'].get('placement') or {}).get('fused_swiglu_ffn_blocks')
+    assert f==28, (p,pair['pair'],'fused_swiglu_ffn_blocks',f)
+print('OK', p)
+PY
+
+# 3. Submission count (no root needed; NPU interrupt counters)
+python3 /home/orangepi/oNPU/scripts/count_npu_submits.py --engine onpu
+python3 /home/orangepi/oNPU/scripts/count_npu_submits.py --engine rkllm
+```
+
+Reference submission counts: oNPU **541.9 tasks/token**, RKLLM **405.3** (both
+measured with the interrupt counter). **RKLLM issues fewer tasks, not more.**
+A change that lowers submits should show it here.
+
+The soak script checks clocks itself, but it deliberately tolerates the 800 MHz
+NPU drop. Do not treat a warmup's lower rate as a failure.
+
+---
+
+## 6. Measurement traps (each one cost real time)
+
+| trap | what to do |
+|---|---|
+| **NPU drops to 800 MHz** under sustained load even when pinned | ~0.5% cost. Bucket trials by finishing clock and compare within a bucket. Never discard a run for it. |
+| **The ioctl tracer's NPU durations are wrong** | Its decode windows sum to 15.3% of a wall that streams 5.98 GB in ~198 ms — physically impossible. `hw_elapse_time_ns` cannot time a GEMM (median 0.593 ms vs a 1.071 ms floor). Trust its *submit counts*, not its durations. |
+| **A/B anchor drift** | `base` must equal the shipped config. This exact mistake produced a retracted "+0.52% win". |
+| **Reading the sign off the ratio** | Read the arm's tok/s. |
+| **Unpaired / uncooled numbers** | Sequential trials overstate throughput ~7.7%. Always cool to the same start temperature. |
+| **Quoting the tail instead of the phase** | In win 9 the 2816 tail fell 1.69 ms but the whole NPU phase fell 1.22 ms; the 0.47 ms difference is noise in other kernels. Quote the phase when reasoning about wall time. |
+| **`23.12 ms` baseline gap** | That is a *pre-soak* number. The earliest **soaked** reference (v3) is **11.74 ms**. Do not compare across protocols. |
+| **`ONPU_REPLAY_PROFILE` timings are per-process** | It accumulates across trials; divide by the trial count before quoting ms/token. |
+
+---
+
+## 7. What is already closed — do not re-run these
+
+Each was measured, not assumed. Details and artifacts in `progress.md` §5.
+
+| route | verdict |
+|---|---|
+| `cores=1` | −44.8% (2.68 vs 4.85 tok/s). RKLLM's 3 single-core jobs are concurrent. |
+| quantize batching (`batch_quant`) | bit-exact but −0.38%: 55.9 ms of new elementwise kernels vs ~35 ms saved. |
+| 2-part wide-K `ffn_down` | faster but **corrupts at token 0** — a k-split changes *activation* scales. |
+| `norm_quant` fusion | **not bit-exact**: diverges at token 39, 24/64 ids differ. |
+| SDK A16/C4 decode recipe (`ONPU_INT8_SDK_DECODE`) | **register-identical to RKLLM's captured task (104/104) yet −0.11% and −0.14%**, reproduced twice. Exact. The command words are not the cause of the rate gap. |
+| 5 gate+up `tile_columns` variants | 24576 is the measured optimum; 16384 and 13696 have no tail and are still slower. |
+| heterogeneous-group kernel | targets the 28 `2816` tail submits. Earlier **0.36 ms** estimate assumed 12.8 µs/submit; the fitted cost is **34.8 µs**, so the true payoff is **~0.97 ms** — the only >1 ms lever left, but a real build (§8.2). |
+| single-task wide-K `down` | impossible: needs k=13824 > the 11264 CBUF wall. |
+| decode QKV/RoPE prepared path | bit-exact but +0.289 ms host; the prefill-only gate is deliberate (`model.py:324` hardcodes `prefill_attention`). |
+| `2816` core rebalance | impossible: `n%32==0`, 2816/32 = 88 units ⇒ best max part is 960 regardless. |
+| attention micro-opts | label 1.300 ms vs a 1.627 ms 4-core FLOP model — already **1.25× faster** than the model, so the modelled headroom never existed. |
+| retiling `4608`/`4096` to wider parts | **impossible**: `_matmul_parts` caps `n <= 8192*cores`; a 4608-wide output across 3 cores is forced to 1536-wide parts. See §8. |
+
+Also retracted and not to be re-asserted: the "+0.52% rms_all win" (bad anchor)
+and "soak-v11 arm improved" (sign error).
+
+---
+
+## 8. Where the remaining time is (and what to do next)
+
+### 8.1 The per-kernel rate is fully explained
+
+Fitting all 14 measured kernel rows from the soak-v13 profile:
+
+```
+ms_per_submit = 0.034793 + 0.0312995 * MB_per_submit
+```
+
+A **34.8 µs fixed cost per submission** plus a **31.95 GB/s asymptotic stream**
+(94.5% of the 33.79 GB/s LPDDR ceiling). **R² = 0.9998**, worst residual 7.3%,
+across a 16× range of submit size. Summing it: 171 submits × 34.8 µs = 5.95 ms
+fixed, plus 5991.6 MB / 31.95 GB/s = 187.53 ms, = **193.48 ms** against a measured
+NPU phase of **194.02 ms**.
+
+**Unit warning, learned the hard way:** a profile *submit* is one label
+occurrence and carries **3 tasks** (513 tasks / 171 submits = 3.0, matching the
+interrupt counter's 3.2 tasks/submit). Bytes per submit are the full `n×k` of one
+layer's matrix — the 3 core-parts are *tasks inside* that submit. Do not
+multiply by a part count again. (The runner's own submit counter reports
+**165.7**; the profile counts **171** matmul submits. The two counters have always
+differed by ~5–7; use one consistently, and use 171 for this fit.)
+
+This **falsifies** the previously recorded "potential 1.15 / 1.21 ms" for
+`4608_4096` and `4096_4096`: those assumed the narrow-part kernels could reach
+the 8192-part rate (31.67 GB/s), but 31.67 is just the asymptote with a *smaller*
+fixed-cost share. A 6.29 MB submit cannot get there. Retiling is also impossible
+per §7. **Do not spend time retiling.**
+
+### 8.2 The one remaining lever: remove the submit surplus
+
+The runner reports **165.7 submits/token** with `grouped_down`. RKLLM's 405.31
+tasks is **~126.7 submits** at the same tasks/submit ratio, so the surplus is
+**~39 submits**, of which **28 are the `2816` gate+up tail** (one per layer).
+
+At 34.8 µs per submit that surplus is **~1.36 ms — 38% of the 3.55 ms gap** and the
+largest single identified lever. This **supersedes the earlier 0.36 ms estimate**,
+which implicitly assumed 12.8 µs/submit; re-derive with the fitted value before
+committing to a build.
+
+Every cheap merge is already closed (measured or bounded):
+
+| route | outcome |
+|---|---|
+| group `2816` with `24576` | needs padding 2816→24576 ⇒ **+80.5 ms** dead traffic |
+| `tile_columns=27392` (one tile) | slower (4.7388 vs 4.8554) |
+| `tile_columns=13696` (2 tiles) | exceeds the grouped kernel's `n≤4096` cap |
+| `tile_columns=4096` (7 tiles) | slower (4.8300 vs 4.9111) |
+| group 4 `down` parts incl. the 1536 tail | pad 1536→4096 ⇒ +9.5 ms dead traffic |
+
+So removing the 28 tail submits requires a grouping kernel that accepts
+**heterogeneous group shapes** — it does not exist in the tree and is a
+substantial change, not a flag. That is the only path with a >1 ms payoff.
+
+### 8.3 What NOT to try again
+
+* **Merging the n-parts of qkv / o_proj.** They are already tasks inside one
+  submit; there is nothing to merge. (This was briefly proposed in this handoff
+  and is wrong — corrected here.)
+* **Overlapping host work behind the NPU.** Attempted; failed. oNPU already runs
+  1.25 cores/wall-second against RKLLM's 0.20, i.e. it overlaps *more* than RKLLM.
+* **Raising the stream asymptote via command words.** The SDK A16/C4 recipe is
+  register-identical to RKLLM's capture (104/104) and measured −0.11% / −0.14%,
+  reproduced twice. CBUF is already `0xb1` for every width ≥1024.
+
+### 8.4 Do not lead with host trimming
+
+Host is ~6.8 ms of the 201.57 ms wall, and removing all of it would cover the
+3.55 ms gap — but every available reduction is 0.18–0.75 ms, at or below the n=3
+floor, so none can be *demonstrated* to help. `rms_all` and `reuse_activation`
+are kept because they are bit-exact and cut thermal load, **not** because they
+were shown to win. Only `grouped_down` (+0.41%) and `narrow_cbuf` (+1.02%) are
+soak-confirmed.
+
+---
+
+## 9. Configuration reference
+
+Shipped config (`SHIPPED` in `run_decode_arms.py`, exactly what soak-v13 ran):
+
+```
+ONPU_WIDE_RAW_SWIGLU=1 ONPU_VECTOR_SIGMOID=1
+ONPU_EXP2_FAST_PATH=1 ONPU_CPU_DECODE_POOL=1 ONPU_HOST_POOL_WFE=1
+ONPU_GROUPED_DECODE_DOWN=1 ONPU_CPU_RMS_ALL_ROWS=1
+ONPU_INT8_REUSE_ACTIVATION=1 ONPU_INT8_DECODE_NARROW_CBUF=1
+ONPU_NPU_DOMAINS=3 ONPU_NPU_DOMAIN_BYTES=3221225472
+DEV=CPU HALF=1 JIT=1
+```
+
+`ONPU_CPU_GROUP_MAX` is **not set by either script** — it defaults to `16` in
+`rockchip_cpu.py:296`, which is the "group=16 fused GQA" win. Setting it
+explicitly to 16 changes nothing; setting it to 1 disables that win.
+
+`ONPU_HOST_POOL_WFE` is **mandatory** whenever `ONPU_CPU_DECODE_POOL=1`: without
+it idle pool workers spin and steal the memory bandwidth the bandwidth-bound
+kernels need (decode 4.7317 → 4.2759 without WFE).
+
+Reference ids (64 tokens, identical across every soak pair and all nine wins):
+
+```
+6181 290 267 1603 5611 2116 1580 906 3013 30994 918 2 353 30910 30943 30940
+30940 30969 1930 906 3013 30994 1580 6974 422 906 3013 30994 906 3013 30994 293
+16429 906 3013 30994 1580 401 3351 291 267 1725 7419 293 1725 2000 30930 353 1930
+2684 3621 5982 428 12838 293 401 260 3191 2587 1663 30930 445 30910 30943
+```
+
+Key paths:
+
+```
+/home/orangepi/oNPU/progress.md                      scoreboard
+/home/orangepi/oNPU/CHATGLM_DECODE_ANALYSIS.md       full reasoning
+/home/orangepi/oNPU/patches/tg-decode-all-20261109/  authoritative source copy
+/home/orangepi/tg-decode-all/                        benchmark tree (NO git)
+/home/orangepi/vlm-bench/rkllm-target-reproduction-20261106/runs/  soak artifacts
+/home/orangepi/tg-decode-all/tinygrad/llm/kernels/rockchip_int8.py
+/home/orangepi/tg-decode-all/tinygrad/runtime/ops_rockchip.py   _matmul_parts at :97
+/home/orangepi/tg-decode-all/tinygrad/llm/kernels/rockchip_grouped_int8.py  :133 shape gate
+```
+
+---
+
+## 10. Tests
+
+CPU goldens, no hardware needed. Run from the main tree; `test/` is identical in
+both trees:
+
+```bash
+cd /home/orangepi/tinygrad
+DEV=CPU ROCKCHIP_TEST=0 /home/orangepi/tinygrad/.venv/bin/python -m pytest \
+  test/runtime/test_rockchip_int8.py \
+  test/runtime/test_rockchip_replay_guards.py \
+  test/runtime/test_rockchip_padding.py \
+  test/runtime/test_attention.py \
+  -x -q -n12
+```
+
+**Use the venv interpreter.** The system `python`/`python3` is 3.10 and fails at
+import (`cannot import name 'Self' from 'typing'`); tinygrad needs 3.12. The
+benchmark scripts invoke the venv themselves, which is why they work from any
+shell.
+
+Last known state (verified 2026-11-09): **70 passed, 7 skipped, 8 subtests
+passed in 17.54s**. Also run `python -m mypy tinygrad/` and
+`python -m ruff check .` before committing (again via the venv).
+
+The benchmark tree is the one under test; do not run these while a benchmark is
+active (single-owner rule).
+
+---
+
+## 11. First 15 minutes for the next agent
+
+1. Ask the user to run `sudo /home/orangepi/oNPU/scripts/prepare_clocks_rk3588.sh`.
+2. Verify the two clock files (§2.1).
+3. `sha256sum` the seven benchmark-tree files against `PROVENANCE.txt`; if they
+   differ, decide whether that is legitimate work or drift before proceeding.
+4. Re-run the validity gates on `soak-v13-20261109/soak.json` (§5) to confirm the
+   reference is intact.
+5. Confirm the hypothesis in §8.1 still holds by re-fitting the current profile
+   before building anything.
+6. Decide on the only >1 ms lever (§8.2): a heterogeneous-group kernel that
+   removes the 28 `2816` tail submits. It is a real build, not a flag — scope it
+   against the fitted 34.8 µs/submit (≈0.97 ms for those 28) before starting.
+   Do **not** start with retiling or n-part merging; both are closed.
+
+If you make a change that wins, add it to `SHIPPED_EXTRA`, update `progress.md`
+in the same turn, and fix any superseded number in place rather than appending a
+correction.

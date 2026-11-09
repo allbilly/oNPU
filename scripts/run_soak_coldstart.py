@@ -199,10 +199,19 @@ def main() -> int:
     ap.add_argument("--tokens", type=int, default=64,
                     help="output tokens per request; 64 is oNPU's best case, 256 is realistic")
     ap.add_argument("--pairs", type=int, default=3)
+    ap.add_argument("--max-temp-gap", type=int, default=2,
+                    help="reject a pair whose arms started more than this many degrees apart")
     ap.add_argument("--out", default=str(ROOT / "runs/soak-coldstart-20261108-v1"))
+    ap.add_argument("--force", action="store_true",
+                    help="overwrite an existing soak.json in --out (refused by default)")
     args = ap.parse_args()
     out_root = Path(args.out)
     out_root.mkdir(parents=True, exist_ok=True)
+    # Refuse to clobber a completed run: --out defaults to a directory that
+    # already holds a real cohort, so a forgotten --out would destroy evidence.
+    if (out_root / "soak.json").exists() and not args.force:
+        say(f"ABORT: {out_root/'soak.json'} exists; pass a new --out or --force")
+        return 2
 
     if benchmark_active():
         say("ABORT: another benchmark is running")
@@ -215,6 +224,11 @@ def main() -> int:
     except FileExistsError:
         say("ABORT: soak run already active (remove .lock if stale)")
         return 2
+    # Always drop the lock, including on the abort paths and on Ctrl-C. Every
+    # completed run before this left its .lock behind, so a re-used --out would
+    # abort on a lock whose owner had long exited.
+    import atexit
+    atexit.register(lambda: lock.unlink(missing_ok=True))
 
     say(f"=== soak cold-start: {args.pairs} pairs, {args.runs} trials each, "
         f"target {args.target_c}C ===")
@@ -254,9 +268,10 @@ def main() -> int:
     say(f"=== written to {out_root/'soak.json'} ===")
 
     ratios = []
+    rejected = []
     print()
-    print(f"{'pair':6s} {'oNPU':>9s} {'RKLLM':>9s} {'ratio':>8s} {'gap%':>7s}")
-    print("-" * 44)
+    print(f"{'pair':6s} {'oNPU':>9s} {'RKLLM':>9s} {'ratio':>8s} {'gap%':>7s} {'dT':>5s}")
+    print("-" * 50)
     for p in results["pairs"]:
         o, k = p.get("onpu"), p.get("rkllm")
         if not o or not k:
@@ -264,8 +279,26 @@ def main() -> int:
             continue
         om = statistics.median(o["trial_tps"])
         km = statistics.median(k["trial_tps"])
+        dt = abs(o.get("temp_before_c", 0) - k.get("temp_before_c", 0))
+        p["temp_gap_c"] = dt
+        if dt > args.max_temp_gap:
+            # Enforce the documented rejection rule instead of merely accepting
+            # the flag: arms that started far apart are not temperature-matched.
+            p["rejected"] = "temp_gap"
+            rejected.append(p["pair"])
+            print(f"{p['pair']:<6d} {om:9.4f} {km:9.4f} {om/km:8.4f} {100*(om/km-1):+7.2f} {dt:5d}"
+                  f"  REJECTED (>{args.max_temp_gap}C)")
+            continue
         ratios.append(om / km)
-        print(f"{p['pair']:<6d} {om:9.4f} {km:9.4f} {om/km:8.4f} {100*(om/km-1):+7.2f}")
+        print(f"{p['pair']:<6d} {om:9.4f} {km:9.4f} {om/km:8.4f} {100*(om/km-1):+7.2f} {dt:5d}")
+    if rejected:
+        print(f"  {len(rejected)} pair(s) rejected on temperature gap: {rejected}")
+    # Re-write now that temp_gap_c/rejected are recorded, so the artifact carries
+    # the same acceptance decision that was printed.
+    results["max_temp_gap_c"] = args.max_temp_gap
+    results["accepted_pairs"] = [p["pair"] for p in results["pairs"] if not p.get("rejected")
+                                 and p.get("onpu") and p.get("rkllm")]
+    (out_root / "soak.json").write_text(json.dumps(results, indent=1))
     if ratios:
         print()
         print(f"  paired median ratio {statistics.median(ratios):.4f} "

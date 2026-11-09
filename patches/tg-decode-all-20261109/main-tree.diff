@@ -1,0 +1,448 @@
+--- a/tinygrad/llm/kernels/rockchip_cpu.py
++++ b/tinygrad/llm/kernels/rockchip_cpu.py
+@@ -486,7 +486,7 @@
+ @shared_program
+ @functools.cache
+ def _rms_norm(out:UOp, source:UOp, weight:UOp, rows:int, width:int, eps:float, parallel:bool|None=None,
+-              active:UOp|None=None) -> UOp:
++              active:UOp|None=None, exact:bool=False) -> UOp:
+   dtype = '__fp16' if weight.dtype is dtypes.half else 'float'
+   load = '__builtin_convertvector(*(const half4*)(weight+c),float4)' if dtype=='__fp16' else '*(const float4*)(weight+c)'
+   if parallel is None: parallel = rows*width>=131072
+@@ -504,6 +504,31 @@
+   worker = '''static void *norm_worker(void *opaque) {
+     Work *w=(Work*)opaque;norm_part(w->out,w->src,w->weight,w->begin,w->end);return (void*)0;
+   }''' if parallel else ''
++  # Two arithmetic variants, chosen by `exact`. The exact one reproduces tinygrad's
++  # generic elementwise decomposition bit for bit, which is the reference the model
++  # uses when this kernel is not selected. Two verified differences from the shipped
++  # variant:
++  #   1. the variance reduces through ONE scalar accumulator with the square multiply
++  #      contracted into an FMA (acc = fma(v,v,acc)). A float4-lane accumulator rounds
++  #      the square separately and drifts 1 ulp on ~25% of rows.
++  #   2. .rsqrt() lowers to a DIVISION (x/sqrt(t)), not x*(1/sqrt(t)). The reciprocal
++  #      rounds twice and differs on ~28% of elements.
++  inv_w, eps_lit = f'{1/width:.17g}f', f'{eps:.17g}f'
++  if exact:
++    body = f'''float acc=0.0f;
++      for(int c=0;c<{width};c+=4) {{float4 v=*(const float4*)(src+r*{width}+c);
++        acc=__builtin_fmaf(v[0],v[0],acc); acc=__builtin_fmaf(v[1],v[1],acc);
++        acc=__builtin_fmaf(v[2],v[2],acc); acc=__builtin_fmaf(v[3],v[3],acc);}}
++      float denominator=__builtin_sqrtf(acc*{inv_w}+{eps_lit});
++      for(int c=0;c<{width};c+=4) {{float4 value=*(const float4*)(src+r*{width}+c),gamma={load};
++        *(float4*)(out+r*{width}+c)=((value/(float4)denominator))*gamma;}}'''
++  else:
++    body = f'''float4 acc=(float4)0;
++      for(int c=0;c<{width};c+=4) {{float4 value=*(const float4*)(src+r*{width}+c);acc=acc+value*value;}}
++      float sum=((acc[0]+acc[1])+acc[2])+acc[3];
++      float inverse=1.0f/__builtin_sqrtf(sum*{inv_w}+{eps_lit});
++      for(int c=0;c<{width};c+=4) {{float4 value=*(const float4*)(src+r*{width}+c),gamma={load};
++        *(float4*)(out+r*{width}+c)=(value*(float4)inverse)*gamma;}}'''
+   text = f'''typedef float float4 __attribute__((aligned(16),ext_vector_type(4)));
+   typedef __fp16 half4 __attribute__((aligned(8),ext_vector_type(4)));
+   static void norm_part(float*,const float*,const {dtype}*,int,int);
+@@ -514,12 +539,7 @@
+   }}
+   static void norm_part(float *out,const float *src,const {dtype} *weight,int begin,int end) {{
+     for(int r=begin;r<end;r++) {{
+-      float4 acc=(float4)0;
+-      for(int c=0;c<{width};c+=4) {{float4 value=*(const float4*)(src+r*{width}+c);acc=acc+value*value;}}
+-      float sum=((acc[0]+acc[1])+acc[2])+acc[3];
+-      float inverse=1.0f/__builtin_sqrtf(sum*{1/width:.17g}f+{eps:.17g}f);
+-      for(int c=0;c<{width};c+=4) {{float4 value=*(const float4*)(src+r*{width}+c),gamma={load};
+-        *(float4*)(out+r*{width}+c)=(value*(float4)inverse)*gamma;}}
++      {body}
+     }}
+   }}
+   {worker}'''
+@@ -541,7 +561,11 @@
+   active = (Tensor([count] if isinstance(count,int) else count,device='CPU',dtype=dtypes.int).reshape(1),) if zero_tail else ()
+   out = Tensor.empty(*x.max_shape,device='CPU',dtype=dtypes.float).custom_kernel(
+     x.pad_to(x.max_shape).contiguous(),weight.contiguous(),*active,
+-    fxn=lambda o,a,w,*n:_rms_norm(o,a,w,rows,width,eps,active=n[0] if n else None))[0]
++    fxn=lambda o,a,w,*n:_rms_norm(o,a,w,rows,width,eps,active=n[0] if n else None,
++                                  # Only the decode geometry takes the exact path: prefill already
++                                  # used this kernel before the fix, so changing it there would alter
++                                  # numerics the reference soak was measured on.
++                                  exact=rows<16))[0]
+   logical = out.shrink(tuple((0,s) for s in x.shape))
+   if ONPU_NORM_QUANT:
+     from tinygrad.llm.kernels.rockchip_norm_quant import register_norm
+--- a/tinygrad/llm/kernels/rockchip_int8.py
++++ b/tinygrad/llm/kernels/rockchip_int8.py
+@@ -1,11 +1,12 @@
+ """Opt-in dynamic per-token/per-channel INT8 matrices with FP32 dequantization."""
+ from __future__ import annotations
+-import copy, functools, struct
++import copy, functools, math, struct
+ from dataclasses import replace
+ from typing import TYPE_CHECKING
+ from tinygrad import Tensor, dtypes
+ from tinygrad.helpers import ContextVar, Target, ceildiv, getenv, round_up
+ from tinygrad.llm.kernels.rockchip import RockchipLinear, RockchipFeedForward, RockchipProjections, RockchipPreparedQKV
++from tinygrad.uop.ops import resolve
+ from tinygrad.llm.kernels.rockchip_cpu import _renderer, ONPU_NORM_QUANT
+ from tinygrad.llm.kernels.rockchip_shared_pool import ONPU_PREFILL_CPU_TUNING, shared_program
+ from tinygrad.llm.kernels.rockchip_padding import capacity_input
+@@ -272,8 +273,14 @@
+   if type(sdk_prefill) is not bool or sdk_prefill and not sdk_prefill_supported(rows,n,k):
+     raise ValueError('Unsupported SDK INT8 matrix geometry')
+   if type(cpu_output) is not bool:raise ValueError('CPU output selection must be a bool')
++  # Core mode: RKLLM issues three SINGLE-core jobs from three threads, while
++  # oNPU issues one three-core job. Measured: 14078/14112 of RKLLM's decode
++  # groups have the three cores overlapping, core_mask in {1,2,4}. Expose the
++  # core count so the scheduling difference can be A/B'd.
++  cores = int(getenv('ONPU_INT8_DECODE_CORES',0)) or 3
++  if cores not in (1,3): raise ValueError('INT8 core count must be 1 or 3')
+   result = Tensor.empty(rows*n,device=weight.device,dtype=dtypes.int32).custom_kernel(payload.to(weight.device),weight,
+-    fxn=lambda o,a,b:_matmul(o,a,b,rows,n,k,column_offset,3,sdk_prefill,payload_offset or 0))[0]
++    fxn=lambda o,a,b:_matmul(o,a,b,rows,n,k,column_offset,cores,sdk_prefill,payload_offset or 0))[0]
+   return result.to('CPU') if cpu_output else result
+ 
+ 
+@@ -316,6 +323,9 @@
+     super().__init__(*args)
+     if self.weight.device!='CPU': raise ValueError('INT8 acceleration requires CPU weights')
+     self.scales:list[Tensor] = []
++    # Dual packing: present only when decode_tile_columns differs from tile_columns.
++    self.decode_packed:list[Tensor] = []
++    self.decode_scales:list[Tensor] = []
+     self.k_parts:list[tuple[Tensor,...]] = []
+     self._prepared = False
+     self.input_scale:Tensor|None = None
+@@ -337,26 +347,27 @@
+       assert isinstance(values,list)
+       if any(not 0<float(value)<float('inf') for value in values): raise ValueError('INT8 input channel scales must be finite and positive')
+       weight = weight.float()*scale
+-    for start in range(0,self.columns,self.tile_columns):
+-      raw,scales = quantize(weight[start:start+self.tile_columns],k,weight=True)
+-      scales = scales.contiguous().realize()
+-      values = scales.tolist()
+-      assert isinstance(values,list)
+-      if any(not 0<s<float('inf') for s in values): raise ValueError('INT8 weights must be finite')
+-      count = len(values)
+-      n = round_up(count,32)
+-      codes = raw[round_up(count*4,64):].bitcast(dtypes.int8).reshape(count,k).pad(((0,n-count),(0,0)))
+-      from tinygrad.runtime.ops_rockchip import int8_weight_device
+-      device = int8_weight_device(n*k)
+-      parts = _k_split_parts(k) if getenv('ONPU_INT8_K_SPLIT',0) else ((0,k),)
+-      if len(parts)>1:
+-        # K-split tasks reuse the original full-depth quantization scale, so the
+-        # INT32 partials can be summed before a single FP32 dequantization.
+-        self.k_parts.append(tuple(codes[:,start:start+count].reshape(n//32,32,count//32,32).permute(0,2,1,3).
+-                                  contiguous().to(device).realize() for start,count in parts))
+-      else:
+-        self.packed.append(codes.reshape(n//32,32,k//32,32).permute(0,2,1,3).contiguous().to(device).realize())
+-      self.scales.append(scales)
++    def pack(width:int) -> tuple[list[Tensor],list[Tensor]]:
++      packed_out:list[Tensor] = []
++      scales_out:list[Tensor] = []
++      for start in range(0,self.columns,width):
++        raw,scales = quantize(weight[start:start+width],k)
++        scales = scales.contiguous().realize()
++        values = scales.tolist()
++        assert isinstance(values,list)
++        if any(not 0<s<float('inf') for s in values): raise ValueError('INT8 weights must be finite')
++        count = len(values)
++        n = round_up(count,32)
++        codes = raw[round_up(count*4,64):].bitcast(dtypes.int8).reshape(count,k).pad(((0,n-count),(0,0)))
++        from tinygrad.runtime.ops_rockchip import int8_weight_device
++        device = int8_weight_device(n*k)
++        packed_out.append(codes.reshape(n//32,32,k//32,32).permute(0,2,1,3).contiguous().to(device).realize())
++        scales_out.append(scales)
++      return packed_out, scales_out
++
++    self.packed, self.scales = pack(self.tile_columns)
++    if self.decode_tile_columns!=self.tile_columns:
++      self.decode_packed, self.decode_scales = pack(self.decode_tile_columns)
+     self._grouped_chunks.clear()
+     if (ONPU_INT8_GROUPED_GATE_UP and self.input_scale is None and self.bias is None
+         and len(self.packed)==2 and self.packed[0].shape[1]*32==padded_depth(self.depth)
+@@ -415,6 +426,11 @@
+     assert total is not None
+     return total
+ 
++  def _phase_tiles(self, phase:str|None) -> tuple[int,list[Tensor],list[Tensor]]:
++    if phase=='decode' and self.decode_tile_columns!=self.tile_columns:
++      return self.decode_tile_columns, self.decode_packed, self.decode_scales
++    return self.tile_columns, self.packed, self.scales
++
+   def npu(self, x:Tensor) -> Tensor:
+     if self.shared_projection is not None:return self.shared_npu(x)
+     if x.device!='CPU': raise ValueError('INT8 acceleration requires CPU activations')
+@@ -459,12 +475,14 @@
+       out = Tensor.cat(*rows,dim=0).reshape(*x.max_shape[:-1],self.columns)
+       out = out.shrink(tuple((0,s) for s in (*shape[:-1],self.columns))).cast(x.dtype)
+       return out if self.bias is None else out+self.bias
++    phase = self.phase or ('decode' if resolve(math.prod(x.shape[:-1])==1,default=False) else 'prefill')
++    tile_columns, packed, scales = self._phase_tiles(phase)
+     tile_rows = 128 if padded_depth(self.depth)<=2048 else 64
+-    if len(self.packed)==1 and self.columns<=12288 and dense.shape[0]>1 and self.bias is None:
++    if len(packed)==1 and self.columns<=12288 and dense.shape[0]>1 and self.bias is None:
+       sdk_enabled = bool(getenv('ONPU_INT8_SDK_PREFILL',0))
+       raw_tiles,tile_scales,counts = self.raw_projection(x,sdk_prefill=sdk_enabled)
+       sdk_tiles = tuple(sdk_enabled and sdk_prefill_supported(m,round_up(self.columns,32),padded_depth(self.depth)) for m in counts)
+-      out = dequantize_tiles(raw_tiles,tile_scales,self.scales[0],counts,self.columns,sdk_tiles=sdk_tiles)
++      out = dequantize_tiles(raw_tiles,tile_scales,scales[0],counts,self.columns,sdk_tiles=sdk_tiles)
+       out = out.reshape(*x.max_shape[:-1],self.columns)
+       out = out.shrink(tuple((0,s) for s in (*shape[:-1],self.columns))).cast(x.dtype)
+       return out if self.bias is None else out+self.bias
+@@ -473,19 +491,19 @@
+       count = part.shape[0]
+       assert isinstance(count,int)
+       columns = []
+-      reuse_activation = bool(ONPU_INT8_REUSE_ACTIVATION) and count==1 and len(self.packed)>1
++      reuse_activation = bool(ONPU_INT8_REUSE_ACTIVATION) and count==1 and len(packed)>1
+       if reuse_activation:
+         payload,activation_scales = quantize(self.scaled_input(part),padded_depth(self.depth))
+-      for index,(weight,scales) in enumerate(zip(self.packed,self.scales)):
+-        width = min(self.tile_columns,self.columns-index*self.tile_columns)
++      for index,(weight,ws) in enumerate(zip(packed,scales)):
++        width = min(tile_columns,self.columns-index*tile_columns)
+         limit = 24576 if count==1 else 12288
+         for col in range(0,width,limit):
+           chunk = min(limit,width-col)
+           if reuse_activation:
+             raw = raw_int8_matmul(payload,weight,count,chunk,column_offset=col)
+-            columns.append(dequantize_tiles([raw],[activation_scales],scales[col:col+chunk],[count],chunk))
++            columns.append(dequantize_tiles([raw],[activation_scales],ws[col:col+chunk],[count],chunk))
+           else:
+-            columns.append(packed_int8_matmul(self.scaled_input(part),weight,scales,chunk,col))
++            columns.append(packed_int8_matmul(self.scaled_input(part),weight,ws,chunk,col))
+       rows.append(Tensor.cat(*columns,dim=1))
+     out = Tensor.cat(*rows,dim=0).reshape(*x.max_shape[:-1],self.columns)
+     out = out.shrink(tuple((0,s) for s in (*shape[:-1],self.columns))).cast(x.dtype)
+@@ -696,6 +714,12 @@
+         from tinygrad.llm.kernels.rockchip_sigmoid import sigmoid_gate_mul
+         try:return self.down(sigmoid_gate_mul(projected,pool=self.pool))
+         except ValueError:pass
++      if getenv('ONPU_VECTOR_SIGMOID',0):
++        # sigmoid_gate is a custom kernel whose C is still scalar-per-lane.
++        # Replace only the sigmoid with a float4 helper, keeping the two
++        # multiplies as-is so the arithmetic order is unchanged.
++        from tinygrad.llm.kernels.rockchip_sigmoid import sigmoid_gate_vector
++        return self.down((projected[...,:depth]*sigmoid_gate_vector(projected))*projected[...,depth:])
+       return self.down((projected[...,:depth]*sigmoid_gate(projected,pool=self.pool))*projected[...,depth:])
+     dense = capacity_input(x).reshape(-1,joint.depth)
+     outputs,output_scales,output_counts = [],[],[]
+--- a/tinygrad/llm/kernels/rockchip_norm_quant.py
++++ b/tinygrad/llm/kernels/rockchip_norm_quant.py
+@@ -20,17 +20,22 @@
+ 
+ 
+ def register_norm(result:Tensor, source:Tensor, weight:Tensor, eps:float) -> Tensor:
++  # Accept any CPU float norm whose last width is 4-aligned and whose row count is
++  # a positive int. The kernel already takes rows/depth/padded as parameters, so
++  # only the gate and the two entry points needed generalising from 128x896.
+   if (ONPU_NORM_QUANT and source.device==weight.device==result.device=='CPU' and source.ndim>=2
+-      and source.dtype is dtypes.float and result.dtype is dtypes.float and source.shape[-1]==896
+-      and all(isinstance(n,int) for n in source.shape) and math.prod(source.shape[:-1])==128
+-      and weight.shape==(896,) and weight.dtype in (dtypes.float,dtypes.half) and math.isfinite(eps) and eps>0):
++      and source.dtype is dtypes.float and result.dtype is dtypes.float
++      and isinstance((depth:=source.shape[-1]),int) and depth%4==0 and 4<=depth<=8192
++      and all(isinstance(n,int) for n in source.shape) and (rows:=math.prod(source.shape[:-1]))>0
++      and rows<=128
++      and weight.shape==(depth,) and weight.dtype in (dtypes.float,dtypes.half) and math.isfinite(eps) and eps>0):
+     _normalizations[result.uop] = source.uop,weight.uop,eps
+   return result
+ 
+ 
+ def _recover(u:UOp) -> tuple[UOp,UOp,float]|None:
+   if (found:=_normalizations.get(u)) is not None:return found
+-  if u.op is Ops.RESHAPE and u.shape[-1]==896 and u.numel()==128*896:return _recover(u.src[0])
++  if u.op is Ops.RESHAPE and u.numel()==u.shape[-1]*max(1,u.numel()//u.shape[-1]):return _recover(u.src[0])
+   return None
+ 
+ 
+@@ -86,18 +91,29 @@
+ 
+ 
+ def try_quantize(x:Tensor, padded:int, *, sdk_prefill:bool=False) -> tuple[Tensor,Tensor]|None:
+-  if not ONPU_NORM_QUANT or x.shape!=(128,896) or padded<896 or padded%16:return None
++  if not ONPU_NORM_QUANT or padded%16 or padded<x.shape[-1]:return None
++  # Decode norms arrive as (1,1,depth); prefill as (rows,depth). The fused kernel
++  # only needs the flattened row count and the width.
++  depth = x.shape[-1]
++  rows = math.prod(x.shape[:-1])
++  if not isinstance(rows,int) or not isinstance(depth,int) or not 1<=rows<=128 or depth%4:return None
+   found,state = _recover(x.uop),_current.get()
++  # The parallel dispatcher is MANDATORY, not optional: with address==0 the
++  # generated body runs all four partitions serially but still partitions by
++  # `rows`, which segfaults when rows==1 (three partitions get an empty range and
++  # the padding loop writes past the row). Measured: ONPU_CPU_RMS_ALL_ROWS=1 with
++  # ONPU_NORM_QUANT=1 segfaults. Require the pool as before.
+   if found is None or state is None or not state.pool.active:return None
++  address = state.address
+   source,gamma,eps = found
+-  a = Tensor(source,device='CPU').reshape(128,896).contiguous()
++  a = Tensor(source,device='CPU').reshape(rows,depth).contiguous()
+   weight = Tensor(gamma,device='CPU').contiguous()
+-  result = Tensor.empty(round_up(128*4,64)+128*padded,device='CPU',dtype=dtypes.uint8).custom_kernel(
+-    a,weight,Tensor.empty(128,device='CPU',dtype=dtypes.float),
+-    fxn=lambda o,a,w,s:_program(o,a,w,s,128,896,padded,sdk_prefill,eps,w.dtype is dtypes.half,state.address))
++  result = Tensor.empty(round_up(rows*4,64)+rows*padded,device='CPU',dtype=dtypes.uint8).custom_kernel(
++    a,weight,Tensor.empty(rows,device='CPU',dtype=dtypes.float),
++    fxn=lambda o,a,w,s:_program(o,a,w,s,rows,depth,padded,sdk_prefill,eps,w.dtype is dtypes.half,address))
+   _traces[sdk_prefill] += 1
+   return result[0],result[3]
+ 
+ 
+ def norm_quant_stats() -> dict[str,Any]:
+-  return {'traces':sum(_traces.values()),'ordinary':_traces[False],'sdk':_traces[True],'rows':128,'width':896}
++  return {'traces':sum(_traces.values()),'ordinary':_traces[False],'sdk':_traces[True]}
+--- a/tinygrad/llm/kernels/rockchip.py
++++ b/tinygrad/llm/kernels/rockchip.py
+@@ -160,11 +160,18 @@
+   Auto decisions include host/device transfers and use the original layer as the
+   timing and numerical reference. Model weights are immutable after preparation.
+   """
+-  def __init__(self, source:nn.Linear, prefill:str, decode:str, tile_columns:int=4096):
++  def __init__(self, source:nn.Linear, prefill:str, decode:str, tile_columns:int=4096,
++               decode_tile_columns:int|None=None):
+     if prefill not in ('off','auto','on') or decode not in ('off','auto','on'): raise ValueError('Invalid NPU placement')
+     if not 32<=tile_columns<=24576 or tile_columns%32: raise ValueError('Invalid NPU column tile')
++    if decode_tile_columns is not None and (not 32<=decode_tile_columns<=24576 or decode_tile_columns%32):
++      raise ValueError('Invalid NPU decode column tile')
+     self.source, self.prefill, self.decode = source, prefill, decode
+     self.tile_columns = tile_columns
++    # Prefill caps each core at n<=4096 (12288 across three cores); a packed width
++    # above that is re-chunked per phase. Decode may therefore pack separately.
++    self.decode_tile_columns = decode_tile_columns if decode_tile_columns is not None else tile_columns
++    self.decode_packed:list[Tensor] = []
+     self.weight, self.bias = source.weight, source.bias
+     self.phase:str|None = None
+     self.batch_prefill = False
+@@ -185,7 +192,18 @@
+       self.packed = [pack_weight(self.weight[start:start+self.tile_columns]).realize()
+                      for start in range(0,self.columns,self.tile_columns)]
+ 
+-  def release_packed(self): self.packed.clear()
++  def _tiles_for(self, phase:str|None) -> tuple[int,list[Tensor]]:
++    """Return (tile width, packed tiles) for the phase about to run."""
++    if phase=='decode' and self.decode_tile_columns!=self.tile_columns:
++      if not self.decode_packed:
++        self.decode_packed = [pack_weight(self.weight[start:start+self.decode_tile_columns]).realize()
++                              for start in range(0,self.columns,self.decode_tile_columns)]
++      return self.decode_tile_columns, self.decode_packed
++    return self.tile_columns, self.packed
++
++  def release_packed(self):
++    self.packed.clear()
++    self.decode_packed.clear()
+ 
+   def npu(self, x:Tensor) -> Tensor:
+     if self.shared_projection is not None:return self.shared_npu(x)
+@@ -193,22 +211,23 @@
+     shape = x.shape
+     dense = x.pad_to(x.max_shape).half().reshape(-1,x.shape[-1])
+     assert isinstance(self.depth,int) and isinstance(self.columns,int)
+-    if self.batch_prefill and x.device=='CPU' and dense.shape[0]==1024 and len(self.packed)==1:
+-      out=unpack_tiles(batched_matmul(dense,self.packed[0],self.columns))[:,:self.columns].reshape(*x.max_shape[:-1],self.columns)
++    tile_columns, packed = self._tiles_for(self.phase)
++    if self.batch_prefill and x.device=='CPU' and dense.shape[0]==1024 and len(packed)==1:
++      out=unpack_tiles(batched_matmul(dense,packed[0],self.columns))[:,:self.columns].reshape(*x.max_shape[:-1],self.columns)
+       out=out.shrink(tuple((0,s) for s in (*shape[:-1],self.columns))).cast(x.dtype)
+       return out if self.bias is None else out+self.bias
+     row_tile = min(64,65536//round_up(self.depth,32))
+-    raw = x.device=='CPU' and dense.shape[0]>1 and len(self.packed)==1 and round_up(self.columns,32)<=12288 \
++    raw = x.device=='CPU' and dense.shape[0]>1 and len(packed)==1 and round_up(self.columns,32)<=12288 \
+       and math.ceil(dense.shape[0]/row_tile)<=64
+     rows = []
+     for start in range(0,dense.shape[0],row_tile):
+       part = dense[start:start+row_tile]
+       if raw:
+-        rows.append(packed_matmul(part,self.packed[0],self.columns,raw_output=True).reshape(round_up(self.columns,32)//4,part.shape[0],4))
++        rows.append(packed_matmul(part,packed[0],self.columns,raw_output=True).reshape(round_up(self.columns,32)//4,part.shape[0],4))
+         continue
+       columns = []
+-      for i,w in enumerate(self.packed):
+-        width = min(self.tile_columns,self.columns-i*self.tile_columns)
++      for i,w in enumerate(packed):
++        width = min(tile_columns,self.columns-i*tile_columns)
+         # Three cores share the packed input and write disjoint output columns in both phases.
+         for col in range(0,width,24576 if part.shape[0]==1 else 12288):
+           end = min(width,col+(24576 if part.shape[0]==1 else 12288))
+@@ -383,6 +402,7 @@
+ 
+ 
+ def configure(model, prefill:str='off', decode:str='off', tile_columns:int=4096, fuse_projections:bool=False,
++              decode_tile_columns:int|None=None,
+               cpu_attention:bool=False, native_replay:bool=False, fused_ffn:bool=False, split_down:bool=False, fused_qkv:bool=False,
+               cpu_norm:bool=False, precision:str='fp16', cpu_pool:bool=False, cpu_fast_softmax:bool=False,
+               cache_cleaning:bool=False, wake_helper:bool=False, input_scales:dict[str,Tensor]|None=None,
+@@ -558,7 +578,8 @@
+         if precision=='int8' and value.weight.shape[1]>4096:
+           from tinygrad.llm.kernels.rockchip_int8 import RockchipInt8SplitLinear
+           selected_type = RockchipInt8SplitLinear
+-        layer = selected_type(value,prefill,decode,tile_columns)
++        layer = (selected_type(value,prefill,decode,tile_columns,decode_tile_columns)
++                 if decode_tile_columns is not None else selected_type(value,prefill,decode,tile_columns))
+         layer.batch_prefill = batch_prefill and precision=='fp16'
+         if input_scales is not None and name in input_scales:
+           setattr(layer,'input_scale',input_scales[name])
+--- a/tinygrad/llm/kernels/rockchip_replay.py
++++ b/tinygrad/llm/kernels/rockchip_replay.py
+@@ -577,6 +577,10 @@
+       # it can say a kernel averages X ms but not how its individual calls spread.
+       # For a tile whose cost may depend on position in the layer (a tail tile
+       # stalling behind a wide sibling) the distribution is the whole question.
++      if path := os.getenv('ONPU_REPLAY_PROFILE_OUT'):
++        with open(path,'a') as output:
++          output.write(json.dumps({'labels':self.labels,'ns':dict(self.profile_ns),'counts':dict(self.profile_counts),
++                                   'submits':stats[0],'tasks':stats[1]})+'\n')
+       if path := os.getenv('ONPU_REPLAY_CALLS_OUT'):
+         with open(path,'a') as output:
+           output.write(json.dumps({'calls':[[label,stats[i+2]]
+--- a/tinygrad/runtime/ops_rockchip.py
++++ b/tinygrad/runtime/ops_rockchip.py
+@@ -180,10 +180,15 @@
+     active_cores = 1 if self.tasks==1 else 3
+     self.core_mask = (1<<active_cores)-1
+     if self.int8:
+-      from tinygrad.runtime.support.rockchip_int8 import int8_body, int8_sdk_bodies
++      from tinygrad.runtime.support.rockchip_int8 import int8_body, int8_sdk_bodies, int8_sdk_decode_body
+       if self.sdk_prefill:
+         bodies = tuple(body for offset,n in parts for body in int8_sdk_bodies(self.m,n,self.k,lhs.dma+self.lhs_offset,
+           rhs.dma+self.rhs_offset+offset*self.k,out.dma+offset*self.m*4,n))
++      elif self.m==1 and int(getenv('ONPU_INT8_SDK_DECODE',0)):
++        # Opt-in: emit the A16/C4 recipe RKLLM uses for decode (register-identical
++        # to its captured task). Off by default pending an A/B on this part.
++        bodies = tuple(int8_sdk_decode_body(self.m,n,self.k,lhs.dma+self.lhs_offset,rhs.dma+self.rhs_offset+offset*self.k,
++                                            out.dma+offset*self.m*4,n) for offset,n in parts)
+       else:
+         bodies = tuple(int8_body(self.m,n,self.k,lhs.dma+self.lhs_offset,rhs.dma+self.rhs_offset+offset*self.k,
+                                  out.dma+offset*self.m*4,n) for offset,n in parts)
+--- a/tinygrad/runtime/support/rockchip_int8.py
++++ b/tinygrad/runtime/support/rockchip_int8.py
+@@ -66,6 +66,31 @@
+   (0x1001,0x4118),(0x1001,0x411c),(0x1001,0x4120),(0x1001,0x4124),(0x1001,0x4128),(0x1001,0x412c),
+ )
+ 
++def int8_sdk_decode_body(m:int,n:int,k:int,lhs:int,rhs:int,dst:int,stride:int) -> tuple[int,...]:
++  """SDK A16/C4 register recipe for single-row decode.
++
++  RKLLM's captured decode task (m=1,n=1536,k=4096) matches this recipe on
++  104/104 command words, while the default int8_body() recipe differs on four
++  registers (0x100c, 0x107c, 0x1080, 0x4038). Those four are exactly the
++  A16/C4 surface controls the SDK prefill path already emits, so the same
++  values apply at m=1; no new geometry is involved.
++
++  Kept behind an env flag so it can be A/B'd against the default recipe: the
++  register recipe being identical does not prove it is faster on this part.
++  """
++  if not (m==1 and supported_depth(k) and 32<=n<=8192 and n%32==0 and stride==n):
++    raise ValueError('Unqualified SDK INT8 decode geometry')
++  values={(w>>48,w&0xffff):(w>>16)&0xffffffff for w in int8_body(m,n,k,lhs,rhs,dst,stride)}
++  values.update({(0x201,0x100c):0,(0x201,0x1010):32,(0x201,0x1020):(m<<16)|1,
++    (0x201,0x1028):m,(0x201,0x1044):m*k//64,(0x201,0x107c):m*4,
++    (0x201,0x1080):(-3*m)&0xfffffff,(0x201,0x1084):(m<<16)|1,
++    (0x801,0x3014):m-1,(0x1001,0x4024):m*16,(0x1001,0x4030):m-1,
++    (0x1001,0x4034):0,(0x1001,0x4038):0,(0x1001,0x405c):m-1,(0x1001,0x40c0):m*128})
++  return tuple(_cmd(w>>48,w&0xffff,values[(w>>48,w&0xffff)])
++               if (w>>48,w&0xffff) in values else w
++               for w in int8_body(m,n,k,lhs,rhs,dst,stride))
++
++
+ def int8_sdk_bodies(m:int,n:int,k:int,lhs:int,rhs:int,dst:int,stride:int) -> tuple[tuple[int,...],...]:
+   if (m,n,k) in ((64,4096,2048),(64,352,2048),(64,320,2048),(128,352,512),(128,320,512)):
+     if stride!=n:raise ValueError('Unqualified half-row SDK INT8 output stride')

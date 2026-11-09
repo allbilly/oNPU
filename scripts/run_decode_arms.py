@@ -62,7 +62,21 @@ BASE_ENV = {
     "PYTHONDONTWRITEBYTECODE": "1",
 }
 
-# Named single-knob arms. "base" repeats the measured best as a control.
+# The shipped configuration (soak-v13, 2026-11-09): BASE_ENV plus the four
+# opt-ins below. `base` MUST equal this exactly. An earlier version of this file
+# had `base` = {} while the shipped arm also enabled grouped_down, and the
+# resulting mismatched anchor manufactured a phantom "+0.52% rms_all win" that
+# had to be retracted. Any new arm is measured against `base`, so `base` drifting
+# from the shipped config corrupts every delta at once.
+SHIPPED_EXTRA = {
+    "ONPU_GROUPED_DECODE_DOWN": "1",
+    "ONPU_CPU_RMS_ALL_ROWS": "1",
+    "ONPU_INT8_REUSE_ACTIVATION": "1",
+    "ONPU_INT8_DECODE_NARROW_CBUF": "1",
+}
+
+# Named single-knob arms. Every non-control arm is "shipped MINUS one feature",
+# so a delta is attributable and the anchor is the thing actually being run.
 ARMS: dict[str, dict] = {
     # The 2816 gate+up tail splits into 960/960/896, and n>=1024 is FALSE for
     # those parts, so they fell through to the NARROW CBUF recipe (banks=0x1b)
@@ -70,60 +84,47 @@ ARMS: dict[str, dict] = {
     # uses. ONPU_INT8_DECODE_NARROW_CBUF extends 0xb1 to the NARROW_DECODE_WIDTHS
     # set (which contains 896 and 960). Measured: 2816 tail 12.55 -> 10.86 ms,
     # 25.71 -> 29.65 GB/s, NPU phase 195.24 -> 194.02.
-    "narrow_cbuf": {"ONPU_INT8_DECODE_NARROW_CBUF": "1",
-                    "ONPU_GROUPED_DECODE_DOWN": "1", "ONPU_CPU_RMS_ALL_ROWS": "1"},
+    # Control: the shipped config. Do not add anything here.
+    "base": dict(SHIPPED_EXTRA),
+    # Each of the four shipped opt-ins as a "shipped MINUS this feature" control,
+    # so re-measuring any one of them uses the correct anchor.
+    "no_narrow_cbuf": {**SHIPPED_EXTRA, "ONPU_INT8_DECODE_NARROW_CBUF": "0"},
+    "no_rms_all":     {**SHIPPED_EXTRA, "ONPU_CPU_RMS_ALL_ROWS": "0"},
+    "no_reuse_act":   {**SHIPPED_EXTRA, "ONPU_INT8_REUSE_ACTIVATION": "0"},
+    "no_grouped_down": {**SHIPPED_EXTRA, "ONPU_GROUPED_DECODE_DOWN": "0"},
     # Calibrated serial-delay probe: N iterations of a dependent float4 FMA chain
     # per float4 column of gated_activation_vector (3424 cols x 28 calls/token).
-    # Used to measure pass-through of KNOWN serial CPU work.
-    "spin4":  {"ONPU_GROUPED_DECODE_DOWN": "1", "ONPU_CPU_RMS_ALL_ROWS": "1", "ONPU_PROBE_SPIN": "4"},
-    "spin12": {"ONPU_GROUPED_DECODE_DOWN": "1", "ONPU_CPU_RMS_ALL_ROWS": "1", "ONPU_PROBE_SPIN": "12"},
-    # Must match the SHIPPED config (soak-v9), i.e. BASE_ENV + grouped_down.
-    # Previously this was {} so base omitted grouped_down and the arm deltas were
-    # measured against a base that was not what the soak runs - the deltas looked
-    # right (+0.54%/+0.67%) but could not be reconciled with soak-v11/v12.
-    "base": {"ONPU_GROUPED_DECODE_DOWN": "1", "ONPU_CPU_RMS_ALL_ROWS": "1"},
+    # Used to measure pass-through of KNOWN serial CPU work, on the shipped config.
+    "spin4":  {**SHIPPED_EXTRA, "ONPU_PROBE_SPIN": "4"},
+    "spin12": {**SHIPPED_EXTRA, "ONPU_PROBE_SPIN": "12"},
     # Replace the 24576+2816 split with 8192-wide decode tiles. Per-call data
     # says the 2816 tail pays a fixed +0.0677 ms it cannot avoid at k=4096, and
     # 8192 is the largest width the m==1 contract allows, so 27392 becomes
     # 8192+8192+8192+2816 -- still a tail, but the model says the wider main
     # tiles should reach the 32.35 GB/s asymptote.
-    "tile8192": {"cli": ["--decode-tile-columns", "8192"]},
+    "tile8192": {**SHIPPED_EXTRA, "cli": ["--decode-tile-columns", "8192"]},
     # Merge the three leading 4096-wide ffn_down parts into one grouped PC chain.
-    # Measured per-kernel data says the 112 n=4096 k=4096 submits run at 30.25 GB/s
-    # against 31.99 for the best kernel, so they carry the largest recoverable
-    # loss (3.29 ms/token). This flag is the existing mechanism for exactly that.
-    "grouped_down": {"ONPU_GROUPED_DECODE_DOWN": "1"},
+    # Now expressed as the control `no_grouped_down` above, because grouped_down
+    # is part of the shipped config.
     # Control for the sixth win: the old per-KV-group pool split.
-    "kvgroup_split": {"ONPU_CPU_HEAD_SLICE": "0"},
+    "kvgroup_split": {**SHIPPED_EXTRA, "ONPU_CPU_HEAD_SLICE": "0"},
     # RKLLM issues three SINGLE-core jobs from three threads; oNPU issues one
     # three-core job. This flag exists solely to expose that scheduling
     # difference and has never been A/B'd. 1 = three single-core jobs.
-    "cores1": {"ONPU_INT8_DECODE_CORES": "1"},
+    # MEASURED AND REJECTED: -44.8% (2.68 vs 4.85 tok/s). Kept only as a probe.
+    "cores1": {**SHIPPED_EXTRA, "ONPU_INT8_DECODE_CORES": "1"},
     # Tested: NOT bit-exact (diverges at token 39, 24/64 ids differ) and A/B was
     # inconsistent (+0.46% / -0.79%). The fused kernel reorders the scale
     # computation. Not a candidate.
     # "norm_quant": {"ONPU_NORM_QUANT": "1", "ONPU_CPU_RMS_ALL_ROWS": "1"},
-    # At decode rows=1 the dedicated vectorised RMSNorm kernel was NOT selected
-    # (the gate required rows>=16); the generic elementwise decomposition
-    # E_1024_4 + r_1024_4 ran instead. ONPU_CPU_RMS_ALL_ROWS extends the gate to
-    # width==4096 at any row count. Profile: E_1024_4 0.483 -> 0.177,
-    # r_1024_4 0.105 -> 0.000, +rockchip_cpu_rmsnorm 0.073; host -0.361 ms.
-    # Both proven-bit-exact host reductions together: rms_all (~0.746 ms of
-    # E_1024_4+r_1024_4) plus reuse_activation (~0.178 ms of rockchip_quantize).
-    # Individually below the ~1.1 ms soak resolution; stacked they should clear it.
-    "stack": {"ONPU_CPU_RMS_ALL_ROWS": "1", "ONPU_INT8_REUSE_ACTIVATION": "1",
-              "ONPU_GROUPED_DECODE_DOWN": "1"},
-    "rms_all": {"ONPU_CPU_RMS_ALL_ROWS": "1", "ONPU_GROUPED_DECODE_DOWN": "1"},
-    # Quantize the gate+up activation once and share it across both output tiles
-    # instead of once per tile: 1.221 -> 1.043 ms of rockchip_quantize, host
-    # 7.407 -> 7.216, tasks unchanged.
-    "reuse_act": {"ONPU_INT8_REUSE_ACTIVATION": "1", "ONPU_GROUPED_DECODE_DOWN": "1"},
     # Batch the four per-layer quantize launches into one stacked launch.
-    "batch_quant": {"ONPU_INT8_BATCH_QUANTIZE": "1"},
+    # MEASURED AND REJECTED: bit-exact but -0.38% (55.9 ms of new elementwise
+    # kernels against ~35 ms saved).
+    "batch_quant": {**SHIPPED_EXTRA, "ONPU_INT8_BATCH_QUANTIZE": "1"},
     # Control for the fifth win.
-    "no_fast_exp2": {"ONPU_EXP2_FAST_PATH": "0"},
+    "no_fast_exp2": {**SHIPPED_EXTRA, "ONPU_EXP2_FAST_PATH": "0"},
     # Control for the pool entirely.
-    "no_pool": {"ONPU_CPU_DECODE_POOL": "0", "ONPU_HOST_POOL_WFE": "0"},
+    "no_pool": {**SHIPPED_EXTRA, "ONPU_CPU_DECODE_POOL": "0", "ONPU_HOST_POOL_WFE": "0"},
 }
 
 
