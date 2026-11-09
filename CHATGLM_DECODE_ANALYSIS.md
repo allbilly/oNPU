@@ -184,7 +184,57 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
-## The remaining 39-submit surplus: both tails are structurally unmergeable (2026-11-09)
+## CORRECTED attribution: oNPU's NPU phase is now FASTER than RKLLM's whole token (2026-11-09)
+
+I restored the aggregate profile writer (destroyed in the earlier overwrite and only partially reconstructed) and re-profiled the *actual* current config. Two of my standing tables were wrong.
+
+### The stale tables
+
+| table | what it said | why it was wrong |
+|---|---|---|
+| `run_dp.py` config | NPU 196.10, host 8.43, `gated_activation_vector` 1.845 ms | **did not set `ONPU_EXP2_FAST_PATH`** — it predated that win, so it profiled the checked exp2 path at 2× cost |
+| host total | 8.43 ms | same reason |
+
+### The true numbers (with fast exp2, grouped_down)
+
+| | ms | GB/s |
+|---|---:|---:|
+| **NPU phase** | **194.826** | **30.75** |
+| host | 7.407 | |
+| unaccounted | 1.387 | |
+| **wall** | **203.62** | |
+
+**RKLLM's whole token is 198.61 ms at 30.17 GB/s. oNPU's NPU phase alone is 194.83 ms at 30.75 GB/s — 3.78 ms faster than RKLLM's entire token.**
+
+### The target, restated
+
+```
+budget for host+unaccounted = 198.61 - 194.83 = 3.78 ms
+actual                       = 8.79 ms
+must fall 57%
+```
+
+**This is materially better than the "96% of host must go" figure I carried for many turns.** It follows from two wins landing since then: `fast exp2` (−0.6 ms of host) and `grouped_down` (−2.1 ms of NPU).
+
+### Host breakdown
+
+| label | ms/token | µs/call | calls/token |
+|---|---:|---:|---:|
+| `rockchip_cpu_attention` | **1.300** | 46.4 | 28 |
+| `rockchip_quantize` | **1.221** | 7.1 | 171 |
+| `gated_activation_vector` | **1.117** | 39.9 | 28 |
+| `E_1024_4` (RoPE) | **1.007** | 8.8 | 114 |
+| `dequantize` | 0.531 | 3.7 | 143 |
+| `E_32_32_2_2` | 0.497 | 17.7 | 28 |
+| COPY (all) | 0.669 | | |
+
+Four labels are ~1.0–1.3 ms each. **Any three of them eliminated closes the gap.** That is a different shape of problem from "everything must go".
+
+### Note on `gated_activation_vector`
+
+At 65.9 µs/call in the stale profile it looked like the worst offender; with fast exp2 it is **39.9 µs** — a 40% improvement already banked. The remaining 39.9 µs for 3424 float4 is ~26 cycles each, close to the ~20-cycle model for exp2 + Newton-Raphson reciprocal. **Little headroom left there.**
+
+## The remaining 39-submit surplus: both tails are structurally unmergeable (2026-11-09)## The remaining 39-submit surplus: both tails are structurally unmergeable (2026-11-09)
 
 With `grouped_down` the runner reports **165.7 submits/token** (5301 over 32 tokens), down from 219.9. Against RKLLM's 405.31 tasks — which at the same 3.2 tasks/submit ratio is **~126.7 submits** — the surplus is **~39 submits/token**.
 
