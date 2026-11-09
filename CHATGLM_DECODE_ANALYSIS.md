@@ -184,6 +184,46 @@ the spread at 3.73 ms — are each individually closed:
 - **The 3.73 ms spread is variance.** Median-vs-minimum per kernel is 0.6–5.2%, which
   is thermal and scheduling jitter, not a defect addressable in code.
 
+## The +0.52% was an artefact of a broken A/B anchor; rms_all is worth ~0 (2026-11-09)
+
+I reported the exact-decode-RMSNorm change as **+0.52%**. That number was wrong, and the reason is a control that was not the shipped config.
+
+### The A/B's `base` arm omitted `grouped_down`
+
+`run_decode_arms.py` built its control from `BASE_ENV`, which does **not** contain `ONPU_GROUPED_DECODE_DOWN`. The soak config does. So in the first A/B, `base` was the shipped config **minus** a known +0.41% win — a base about 0.4% slower than what actually ships. Every arm measured against it inherited that gap.
+
+Re-running the same interleaved A/B with `base` corrected to `BASE_ENV + grouped_down`:
+
+| | A/B #1 (bad anchor) | A/B #2 (correct anchor) |
+|---|---:|---:|
+| `base` | 4.8455 | 4.8648 |
+| `rms_all` vs base | **+0.54%** (4/4 rounds positive) | **−0.05%** (2/4 positive) |
+| `stack` vs base | **+0.67%** (4/4 positive) | **+0.16%** (4/4 positive) |
+
+`base` itself moved **+0.40%** — which is `grouped_down`'s known value, recovered. The `rms_all` increment vanished.
+
+The corrected A/B agrees with the soaks, which is the check that should have caught this earlier:
+
+| | arm | ratio |
+|---|---:|---:|
+| soak-v9 (`grouped_down`) | 4.9111 | 0.9754 |
+| soak-v11 (+`rms_all`) | 4.9004 | 0.9721 |
+| soak-v12 (+`rms_all`+`reuse_activation`) | 4.9043 | 0.9738 |
+
+v11 is **−0.22%** vs v9 and v12 is **−0.14%** — both saying "no win", matching A/B #2's −0.05%. I had recorded v11's sign as "+" by reading the ratio direction instead of the arm, then explained the mismatch as soak resolution. The real explanation was the broken anchor.
+
+### What stands and what does not
+
+**Still true:** the decode RMSNorm kernel was genuinely gated out at decode, the generic `E_1024_4`+`r_1024_4` decomposition really did run, host really did drop 7.276 → 6.530 ms/token, and the kernel really is now bit-exact (0/32768 elements vs `nn.RMSNorm`, via the FMA variance chain and division-form `rsqrt`). That is a correctness improvement and it removes real host work.
+
+**False:** that those 0.746 ms of host buy 0.52% of wall. They buy **~0**. The same is true of `reuse_activation`'s 0.178 ms. This is the fourth host reduction to measure ~0 at the wall, and it now has a consistent explanation rather than a per-case excuse: **this host work overlaps NPU submits**, so removing it does not shorten the critical path. The A/B sees it because shorter interleaved trials have different overlap; the 55 °C soak does not.
+
+Soak-v12 is still bit-identical to soak-v9 (same 64 ids, `fused_swiglu_ffn_blocks=28`), so the stack is safe, just not faster.
+
+### Consequence
+
+Both flags are **left enabled** — they are bit-exact and remove genuine CPU work, which matters for thermal headroom even where it does not move wall — but **neither counts as a win**, and the committed objective is unchanged: best arm 4.9111 tok/s (soak-v9), ratio 0.9754, **−2.46%**, no measurement shows oNPU ahead.
+
 ## EIGHTH BIT-EXACT WIN: the decode RMSNorm kernel is now exact (+0.52%) (2026-11-09)
 
 `E_1024_4` (1.007 ms/token, 114 calls) was the RMSNorm **apply**, and I had recorded it as "fusion not bit-exact, not a candidate". That verdict was wrong in an important way: **the dedicated vectorised RMSNorm kernel was never running at decode at all.**

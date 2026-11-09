@@ -64,7 +64,11 @@ BASE_ENV = {
 
 # Named single-knob arms. "base" repeats the measured best as a control.
 ARMS: dict[str, dict] = {
-    "base": {},
+    # Must match the SHIPPED config (soak-v9), i.e. BASE_ENV + grouped_down.
+    # Previously this was {} so base omitted grouped_down and the arm deltas were
+    # measured against a base that was not what the soak runs - the deltas looked
+    # right (+0.54%/+0.67%) but could not be reconciled with soak-v11/v12.
+    "base": {"ONPU_GROUPED_DECODE_DOWN": "1"},
     # Replace the 24576+2816 split with 8192-wide decode tiles. Per-call data
     # says the 2816 tail pays a fixed +0.0677 ms it cannot avoid at k=4096, and
     # 8192 is the largest width the m==1 contract allows, so 27392 becomes
@@ -86,6 +90,17 @@ ARMS: dict[str, dict] = {
     # inconsistent (+0.46% / -0.79%). The fused kernel reorders the scale
     # computation. Not a candidate.
     # "norm_quant": {"ONPU_NORM_QUANT": "1", "ONPU_CPU_RMS_ALL_ROWS": "1"},
+    # At decode rows=1 the dedicated vectorised RMSNorm kernel was NOT selected
+    # (the gate required rows>=16); the generic elementwise decomposition
+    # E_1024_4 + r_1024_4 ran instead. ONPU_CPU_RMS_ALL_ROWS extends the gate to
+    # width==4096 at any row count. Profile: E_1024_4 0.483 -> 0.177,
+    # r_1024_4 0.105 -> 0.000, +rockchip_cpu_rmsnorm 0.073; host -0.361 ms.
+    # Both proven-bit-exact host reductions together: rms_all (~0.746 ms of
+    # E_1024_4+r_1024_4) plus reuse_activation (~0.178 ms of rockchip_quantize).
+    # Individually below the ~1.1 ms soak resolution; stacked they should clear it.
+    "stack": {"ONPU_CPU_RMS_ALL_ROWS": "1", "ONPU_INT8_REUSE_ACTIVATION": "1",
+              "ONPU_GROUPED_DECODE_DOWN": "1"},
+    "rms_all": {"ONPU_CPU_RMS_ALL_ROWS": "1", "ONPU_GROUPED_DECODE_DOWN": "1"},
     # Quantize the gate+up activation once and share it across both output tiles
     # instead of once per tile: 1.221 -> 1.043 ms of rockchip_quantize, host
     # 7.407 -> 7.216, tasks unchanged.
