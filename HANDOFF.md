@@ -293,7 +293,7 @@ ms_per_submit = 0.034793 + 0.0312995 * MB_per_submit
 ```
 
 A **34.8 µs fixed cost per submission** plus a **31.95 GB/s asymptotic stream**
-(94.5% of the 33.79 GB/s LPDDR ceiling). **R² = 0.9998**, worst residual 7.3%,
+(94.6% of the 33.79 GB/s LPDDR ceiling). **R² = 0.9998**, worst residual 7.3%,
 across a 16× range of submit size. Summing it: 171 submits × 34.8 µs = 5.95 ms
 fixed, plus 5991.6 MB / 31.95 GB/s = 187.53 ms, = **193.48 ms** against a measured
 NPU phase of **194.02 ms**.

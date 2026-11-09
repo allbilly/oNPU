@@ -294,7 +294,7 @@ the soaked gap from 11.74 ms to 3.55 ms, and the last one (+1.02%) was the large
 group=16. But oNPU remains 1.76% behind after ~40 measured experiments. The
 remaining gap is now explained rather than mysterious: a 34.8 µs fixed cost per
 submission (5.95 ms/token across 171 submits) on top of a 31.95 GB/s asymptotic
-stream — 94.5% of the 33.79 GB/s DRAM ceiling — plus ~7.55 ms of non-NPU time.
+stream — 94.6% of the 33.79 GB/s DRAM ceiling — plus ~7.55 ms of non-NPU time.
 Closing it needs fewer-or-overlapped submits, not faster kernels.
 
 Two errors in this session's reporting were caught and corrected (§6). Where a
