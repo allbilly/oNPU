@@ -1,0 +1,16 @@
+--- /home/orangepi/tg-commit/test/stream/test_fast_valid.py	2026-11-10 05:02:15.885466648 +0800
++++ test/stream/test_fast_valid.py	2026-11-10 05:23:21.371852320 +0800
+@@ -105,7 +105,12 @@
+ MUTATIONS: dict[str, object] = {
+   "input_count": lambda inst, inputs: inputs[:2],
+   "input_size": lambda inst, inputs: _mutated_inputs(inst, inputs, 1),
+-  "guard_storage": lambda inst, inputs: setattr(next(iter(inst.guards)), "_storage", object()),
++  # Mutate the RECORDED storage identity, not the Buffer's own `_storage`: writing a
++  # non-BufferStorage into a live Buffer poisons the CPU allocator when that buffer is
++  # garbage collected (`Buffer.__del__` -> deallocate() -> free(object()) -> the size
++  # bucket later hands the bogus object back from alloc()), which is an unrelated test
++  # artifact, not a validity condition.
++  "guard_storage": lambda inst, inputs: inst.guards.__setitem__(next(iter(inst.guards)), object()),
+   "weight_version": lambda inst, inputs: setattr(next(iter(inst.weight_guards.values()))[0], "version", 99),
+   "attention_closed": lambda inst, inputs: setattr(inst.attention_programs[0], "closed", True),
+   "plan_owned": lambda inst, inputs: inst.plans[0][0].owned.clear(),
