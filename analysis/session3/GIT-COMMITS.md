@@ -85,3 +85,11 @@ CPU tests in `analysis/`: `ONPU_NORM_QUANT_DECODE`, `ONPU_HOST_REALIZE_NORM_WEIG
 (jit-trim), plus the task-8 NO-GO report. They are the next round's margin for
 ChatGLM3 (or the MiniCPM3 work now starting) and stay out of the reviewed series
 until hardware-soaked.
+
+### Patch-series replay validation (done)
+
+Applied with `git am` to a fresh worktree at base `3a1b2e1c9`: all 9 patches apply
+cleanly (one pre-existing whitespace-at-EOF warning), and the resulting tree hash
+`8e667eaf3e57a543a8b48b05226ecb55b4957a7d` is **identical** to the branch tree;
+the 6 lever files hash as above. So the exported series reproduces the reviewed
+branch byte-for-byte from the committed base.
