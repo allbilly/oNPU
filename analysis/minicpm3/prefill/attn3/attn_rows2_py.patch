@@ -1,0 +1,59 @@
+--- a/tinygrad/llm/kernels/rockchip_mla_attention.py	2026-11-10 16:22:10.506965986 +0800
++++ b/tinygrad/llm/kernels/rockchip_mla_attention.py	2026-11-10 16:22:10.510299275 +0800
+@@ -20,6 +20,12 @@
+ # once for several heads instead of once per head. Each output keeps its
+ # ascending-c/key accumulation, so results are bit-identical.
+ ONPU_MLA_HEAD_BLOCK = ContextVar('ONPU_MLA_HEAD_BLOCK',0)
++# Opt-in (default 0): row-paired prefill attention fast path. Two rows share every
++# K tile (8-key tiles, 2*4*2 = 16 M4 accumulators) so the K traffic halves and the
++# 10 head-blocks become 20 (block,row-half) work units over the 4 pool workers.
++# Per-output FP order is unchanged, so outputs are bit-identical; only used when the
++# fused attention/qk-softmax path is enabled and the head count is a multiple of 4.
++ONPU_MLA_ATTN_ROWS = ContextVar('ONPU_MLA_ATTN_ROWS',0)
+ # Opt-in (default 0): fuse qk + the exact softmax into one kernel on the prefill
+ # path. The padded FP32 score buffer is never materialised: each row's scores stay
+ # in a small local buffer, removing the 13 MB score write + read + memset per
+@@ -71,7 +77,7 @@
+ @functools.cache
+ def _fused_program(out:UOp, inp:UOp, rope_inp:UOp, cache:UOp, start:UOp, rows:UOp, heads:int, capacity:int,
+                    context:int, width:int, rope_width:int, values:int, stride:int, scale:float, pool:int|None,
+-                   causal_work:bool=True, head_block:int=0, pv:bool=False) -> UOp:
++                   causal_work:bool=True, head_block:int=0, pv:bool=False, attn_rows:int=0) -> UOp:
+   name='rockchip_cpu_mla_fused_attn' if pv else 'rockchip_cpu_mla_qk_softmax'
+   pstride=((context+15)//16*16+4)
+   scratch=('float packed['+str(width*pstride)+'] __attribute__((aligned(16)));\n'
+@@ -93,7 +99,8 @@
+         '  '+work_init+'\n'
+         '  mla_execute_qk_softmax(&work,(mla_parallel_fn)'+(str(pool or 0))+'ULL,'+('1' if pv else '0')+');\n'
+         '}\n')
+-  source=(f'#define MLA_CAUSAL_WORK {int(causal_work)}\n#define MLA_FP16 0\n#define MLA_HEAD_BLOCK {int(head_block)}\n#define MLA_FUSED_QK_SOFTMAX 1\n'
++  source=(f'#define MLA_CAUSAL_WORK {int(causal_work)}\n#define MLA_FP16 0\n#define MLA_HEAD_BLOCK {int(head_block)}\n'
++          f'#define MLA_ATTN_ROWS {int(attn_rows)}\n#define MLA_FUSED_QK_SOFTMAX 1\n'
+           +_vector_exp2_source()+Path(__file__).with_suffix('.c').read_text()+body)
+   inputs=(out,inp,rope_inp,cache,start,rows) if split else (out,inp,cache,start,rows)
+   renderer=_renderer()
+@@ -143,6 +150,10 @@
+     self.fused_query=bool(ONPU_MLA_FUSED_QUERY) and (heads,context,width,values)==(40,512,288,256)
+     self._pool=lambda:pool  # Keep worker-library internals out of state-dict walks.
+ 
++  def _attn_rows(self) -> int:
++    # 2 when the opt-in row-paired kernel should be compiled in, else 0 (shipped path).
++    return 2 if bool(ONPU_MLA_ATTN_ROWS) and self.heads%4==0 else 0
++
+   def _validate(self, x:Tensor, cache:Tensor, start:int|UOp, rope:Tensor|None=None):
+     if (x.device!='CPU' or cache.device!='CPU' or x.dtype is not dtypes.float or cache.dtype is not dtypes.float
+         or x.ndim!=4 or x.shape[:2]!=(1,self.heads) or not 1<=x.max_shape[2]<=128
+@@ -222,11 +233,11 @@
+     if dense_rope is None:
+       full=out.custom_kernel(dense,cache,position,count,fxn=lambda o,a,k,s,n:_fused_program(
+         o,a,a,k,s,n,self.heads,capacity,self.context,self.width,0,self.values,stride,self.scale,address,
+-        self.causal_work,head_block,True))[0]
++        self.causal_work,head_block,True,self._attn_rows()))[0]
+     else:
+       full=out.custom_kernel(dense,dense_rope,cache,position,count,fxn=lambda o,a,r,k,s,n:_fused_program(
+         o,a,r,k,s,n,self.heads,capacity,self.context,self.width,rope_width,self.values,stride,self.scale,address,
+-        self.causal_work,head_block,True))[0]
++        self.causal_work,head_block,True,self._attn_rows()))[0]
+     return mark_zero_tail(full[:,:,:rows,:],full,'mla_fused_attn')
+ 
+   def softmax(self, scores:Tensor, start:int|UOp) -> Tensor:

@@ -1,0 +1,201 @@
+--- a/tinygrad/llm/kernels/rockchip_mla_attention.c	2026-11-10 16:22:10.506965986 +0800
++++ b/tinygrad/llm/kernels/rockchip_mla_attention.c	2026-11-10 16:22:10.510299275 +0800
+@@ -3,6 +3,9 @@
+ #ifndef MLA_CAUSAL_WORK
+ #define MLA_CAUSAL_WORK 1
+ #endif
++#ifndef MLA_ATTN_ROWS
++#define MLA_ATTN_ROWS 0
++#endif
+ typedef float M4 __attribute__((vector_size(16),aligned(1)));
+ typedef __fp16 MLAH4 __attribute__((vector_size(8),aligned(1)));
+ typedef int (*mla_parallel_fn)(void (*)(void**,int,int),void**,int);
+@@ -461,7 +464,188 @@
+    accumulation (causal end, ascending c), the -inf causal mask, the sequential
+    max/sum and the vector exp2 polynomial are reproduced exactly, so the
+    probabilities are bit-identical to running the two reference kernels. */
++static void mla_qk_softmax_part_ref(MLAWork *w,int group,int groups,int pv);
++#if MLA_ATTN_ROWS >= 2
++/* Row-paired fused qk+softmax+pv for a 2-head block: two rows share each K tile
++   (16 keys = 4 M4) with 2*2*4 = 16 M4 accumulators, so the instruction mix per
++   output is identical to the shipped 4-head/1-row kernel while the number of
++   equal-cost work units doubles (20 blocks -> 5/5/5/5 over the 4 workers, no
++   33% imbalance). Per-output FP order is unchanged -> bit-identical. */
++static __attribute__((noinline)) void mla_pv_row2x2(MLAWork *w,
++    const float *pa0,const float *pa1,const float *pb0,const float *pb1,
++    float *oa0,float *oa1,float *ob0,float *ob1,int row) {
++  const int total=w->start+w->rows;
++  int enda=total,endb=total;
++  if(w->causal_safe&&w->start+row+1<total) {
++    int candidate=w->start+row+1,zero_tail=1;
++    for(int key=candidate;key<total&&zero_tail;key++) if(pa0[key]!=0.0f||pa1[key]!=0.0f)zero_tail=0;
++    if(zero_tail)enda=candidate;
++  }
++  if(w->causal_safe&&w->start+row+2<total) {
++    int candidate=w->start+row+2,zero_tail=1;
++    for(int key=candidate;key<total&&zero_tail;key++) if(pb0[key]!=0.0f||pb1[key]!=0.0f)zero_tail=0;
++    if(zero_tail)endb=candidate;
++  }
++  const int shared=enda<endb?enda:endb;
++  for(int c=0;c<w->values;c+=4) {
++    M4 aa0={0,0,0,0},aa1={0,0,0,0},ba0={0,0,0,0},ba1={0,0,0,0};
++    int key=0;
++    for(;key<shared;key++) {
++      M4 value=*(const M4*)(w->cache+(size_t)key*w->width+c);
++      float p;M4 b;
++      p=pa0[key];b=(M4){p,p,p,p};aa0=aa0+b*value;
++      p=pa1[key];b=(M4){p,p,p,p};aa1=aa1+b*value;
++      p=pb0[key];b=(M4){p,p,p,p};ba0=ba0+b*value;
++      p=pb1[key];b=(M4){p,p,p,p};ba1=ba1+b*value;
++    }
++    for(;key<enda;key++) {
++      M4 value=*(const M4*)(w->cache+(size_t)key*w->width+c);
++      float p;M4 b;
++      p=pa0[key];b=(M4){p,p,p,p};aa0=aa0+b*value;
++      p=pa1[key];b=(M4){p,p,p,p};aa1=aa1+b*value;
++    }
++    for(;key<endb;key++) {
++      M4 value=*(const M4*)(w->cache+(size_t)key*w->width+c);
++      float p;M4 b;
++      p=pb0[key];b=(M4){p,p,p,p};ba0=ba0+b*value;
++      p=pb1[key];b=(M4){p,p,p,p};ba1=ba1+b*value;
++    }
++    if(enda<total&&(mla_tail_needed(aa0)||mla_tail_needed(aa1))) {
++      for(int key2=enda;key2<total;key2++) {
++        M4 value=*(const M4*)(w->cache+(size_t)key2*w->width+c);
++        float p;M4 b;
++        p=pa0[key2];b=(M4){p,p,p,p};aa0=aa0+b*value;
++        p=pa1[key2];b=(M4){p,p,p,p};aa1=aa1+b*value;
++      }
++    }
++    if(endb<total&&(mla_tail_needed(ba0)||mla_tail_needed(ba1))) {
++      for(int key2=endb;key2<total;key2++) {
++        M4 value=*(const M4*)(w->cache+(size_t)key2*w->width+c);
++        float p;M4 b;
++        p=pb0[key2];b=(M4){p,p,p,p};ba0=ba0+b*value;
++        p=pb1[key2];b=(M4){p,p,p,p};ba1=ba1+b*value;
++      }
++    }
++    *(M4*)(oa0+c)=aa0;*(M4*)(oa1+c)=aa1;*(M4*)(ob0+c)=ba0;*(M4*)(ob1+c)=ba1;
++  }
++}
++static void mla_qk_softmax_part_rows2(MLAWork *w,int group,int groups,int pv) {
++  const int total=w->start+w->rows;
++  const int pstride=((w->context+15)&~15)+4;
++  float sc[2][2][1024];
++  const int nblocks=w->heads/2;
++  const size_t qstep=(size_t)w->capacity*w->nope,rstep=(size_t)w->capacity*w->rope;
++  for(int blk=group;blk<nblocks;blk+=groups) {
++    const int hb=blk*2;
++    for(int row=0;row<w->rows;row+=2) {
++      const float *p00=w->input+((size_t)(hb+0)*w->capacity+row)*w->nope;
++      const float *p10=p00+qstep;
++      const float *p01=w->input+((size_t)(hb+0)*w->capacity+row+1)*w->nope;
++      const float *p11=p01+qstep;
++      const float *r00=w->rope?w->input_rope+((size_t)(hb+0)*w->capacity+row)*w->rope:p00;
++      const float *r10=w->rope?r00+rstep:p10;
++      const float *s00=w->rope?w->input_rope+((size_t)(hb+0)*w->capacity+row+1)*w->rope:p01;
++      const float *s10=w->rope?s00+rstep:p11;
++      int end0=total,end1=total;
++      if(w->causal_safe&&mla_causal_safe_values(p00,w->nope)&&mla_causal_safe_values(p10,w->nope)
++         &&(w->rope==0||(mla_causal_safe_values(r00,w->rope)&&mla_causal_safe_values(r10,w->rope))))
++        end0=w->start+row+1;
++      if(w->causal_safe&&mla_causal_safe_values(p01,w->nope)&&mla_causal_safe_values(p11,w->nope)
++         &&(w->rope==0||(mla_causal_safe_values(s00,w->rope)&&mla_causal_safe_values(s10,w->rope))))
++        end1=w->start+row+2;
++      const int kend=end0>end1?end0:end1;
++      for(int key=0;key<kend;key+=16) {
++        M4 a00={0,0,0,0},a01={0,0,0,0},a02={0,0,0,0},a03={0,0,0,0};
++        M4 a10={0,0,0,0},a11={0,0,0,0},a12={0,0,0,0},a13={0,0,0,0};
++        M4 b00={0,0,0,0},b01={0,0,0,0},b02={0,0,0,0},b03={0,0,0,0};
++        M4 b10={0,0,0,0},b11={0,0,0,0},b12={0,0,0,0},b13={0,0,0,0};
++        for(int c=0;c<w->nope;c++) {
++          const float *base=w->packed+(size_t)c*pstride+key;
++          M4 k0=*(const M4*)(base),k1=*(const M4*)(base+4),k2=*(const M4*)(base+8),k3=*(const M4*)(base+12);
++          float v;M4 t;
++          v=p00[c];t=(M4){v,v,v,v};a00=a00+t*k0;a01=a01+t*k1;a02=a02+t*k2;a03=a03+t*k3;
++          v=p10[c];t=(M4){v,v,v,v};a10=a10+t*k0;a11=a11+t*k1;a12=a12+t*k2;a13=a13+t*k3;
++          v=p01[c];t=(M4){v,v,v,v};b00=b00+t*k0;b01=b01+t*k1;b02=b02+t*k2;b03=b03+t*k3;
++          v=p11[c];t=(M4){v,v,v,v};b10=b10+t*k0;b11=b11+t*k1;b12=b12+t*k2;b13=b13+t*k3;
++        }
++        for(int c=0;c<w->rope;c++) {
++          const float *base=w->packed+(size_t)(c+w->nope)*pstride+key;
++          M4 k0=*(const M4*)(base),k1=*(const M4*)(base+4),k2=*(const M4*)(base+8),k3=*(const M4*)(base+12);
++          float v;M4 t;
++          v=r00[c];t=(M4){v,v,v,v};a00=a00+t*k0;a01=a01+t*k1;a02=a02+t*k2;a03=a03+t*k3;
++          v=r10[c];t=(M4){v,v,v,v};a10=a10+t*k0;a11=a11+t*k1;a12=a12+t*k2;a13=a13+t*k3;
++          v=s00[c];t=(M4){v,v,v,v};b00=b00+t*k0;b01=b01+t*k1;b02=b02+t*k2;b03=b03+t*k3;
++          v=s10[c];t=(M4){v,v,v,v};b10=b10+t*k0;b11=b11+t*k1;b12=b12+t*k2;b13=b13+t*k3;
++        }
++        for(int lane=0;lane<4;lane++){int idx=key+lane;if(idx<total){
++          sc[0][0][idx]=idx<end0?a00[lane]*w->scale:-__builtin_inff();
++          sc[0][1][idx]=idx<end0?a10[lane]*w->scale:-__builtin_inff();
++          sc[1][0][idx]=idx<end1?b00[lane]*w->scale:-__builtin_inff();
++          sc[1][1][idx]=idx<end1?b10[lane]*w->scale:-__builtin_inff();}}
++        for(int lane=0;lane<4;lane++){int idx=key+4+lane;if(idx<total){
++          sc[0][0][idx]=idx<end0?a01[lane]*w->scale:-__builtin_inff();
++          sc[0][1][idx]=idx<end0?a11[lane]*w->scale:-__builtin_inff();
++          sc[1][0][idx]=idx<end1?b01[lane]*w->scale:-__builtin_inff();
++          sc[1][1][idx]=idx<end1?b11[lane]*w->scale:-__builtin_inff();}}
++        for(int lane=0;lane<4;lane++){int idx=key+8+lane;if(idx<total){
++          sc[0][0][idx]=idx<end0?a02[lane]*w->scale:-__builtin_inff();
++          sc[0][1][idx]=idx<end0?a12[lane]*w->scale:-__builtin_inff();
++          sc[1][0][idx]=idx<end1?b02[lane]*w->scale:-__builtin_inff();
++          sc[1][1][idx]=idx<end1?b12[lane]*w->scale:-__builtin_inff();}}
++        for(int lane=0;lane<4;lane++){int idx=key+12+lane;if(idx<total){
++          sc[0][0][idx]=idx<end0?a03[lane]*w->scale:-__builtin_inff();
++          sc[0][1][idx]=idx<end0?a13[lane]*w->scale:-__builtin_inff();
++          sc[1][0][idx]=idx<end1?b03[lane]*w->scale:-__builtin_inff();
++          sc[1][1][idx]=idx<end1?b13[lane]*w->scale:-__builtin_inff();}}
++      }
++      for(int h=0;h<2;h++) {
++        for(int key=end0;key<total;key++)sc[0][h][key]=-__builtin_inff();
++        for(int key=end1;key<total;key++)sc[1][h][key]=-__builtin_inff();
++      }
++      for(int r=0;r<2;r++)for(int h=0;h<2;h++) {
++        float maximum=-__builtin_inff();
++        for(int k=0;k<total;k++)if(maximum<sc[r][h][k])maximum=sc[r][h][k];
++        float sum=0.0f;
++        int k=0;
++        for(;k+4<=total;k+=4) {
++          float4 x={sc[r][h][k],sc[r][h][k+1],sc[r][h][k+2],sc[r][h][k+3]};
++          x=(x-(float4)maximum)*(float4)1.4426950216293335f;
++          float4 e=rockchip_exp2_vector(x);
++          sc[r][h][k]=e[0];sc[r][h][k+1]=e[1];sc[r][h][k+2]=e[2];sc[r][h][k+3]=e[3];
++          sum+=e[0];sum+=e[1];sum+=e[2];sum+=e[3];
++        }
++        for(;k<total;k++) {
++          float x=(sc[r][h][k]-maximum)*1.4426950216293335f;
++          float4 e4=rockchip_exp2_vector((float4){x,x,x,x});
++          sc[r][h][k]=e4[0];sum+=e4[0];
++        }
++        for(k=0;k<total;k++)sc[r][h][k]/=sum;
++      }
++      if(pv) {
++        mla_pv_row2x2(w,sc[0][0],sc[0][1],sc[1][0],sc[1][1],
++          w->out+((size_t)(hb+0)*w->capacity+row)*w->values,w->out+((size_t)(hb+1)*w->capacity+row)*w->values,
++          w->out+((size_t)(hb+0)*w->capacity+row+1)*w->values,w->out+((size_t)(hb+1)*w->capacity+row+1)*w->values,row);
++      } else {
++        for(int r=0;r<2;r++)for(int h=0;h<2;h++) {
++          float *po=w->out+((size_t)(hb+h)*w->capacity+row+r)*w->stride;
++          int k=0;
++          for(;k<total;k++)po[k]=sc[r][h][k];
++          for(;k<w->stride;k++)po[k]=0.0f;
++        }
++      }
++    }
++  }
++}
++static void mla_qk_softmax_part(MLAWork *w,int group,int groups,int pv) {
++  if((w->heads&1)==0&&(w->rows&3)==0&&MLA_HEAD_BLOCK==4) { mla_qk_softmax_part_rows2(w,group,groups,pv); return; }
++  mla_qk_softmax_part_ref(w,group,groups,pv);
++}
++#else
+ static void mla_qk_softmax_part(MLAWork *w,int group,int groups,int pv) {
++  mla_qk_softmax_part_ref(w,group,groups,pv);
++}
++#endif
++static void mla_qk_softmax_part_ref(MLAWork *w,int group,int groups,int pv) {
+   const int total=w->start+w->rows;
+   const int pstride=((w->context+15)&~15)+4;
+   float sc[4][1024];
