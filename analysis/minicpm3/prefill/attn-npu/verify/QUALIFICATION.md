@@ -479,6 +479,35 @@ argparse error above and the earlier `/tmp/minicpm/final` attempts died at the b
 (no workaround needed; or npu-fuse's gate script patched with the warmups pair). No gate
 classification is possible until the three npz exist.
 
+**Gate-bundle correction ack (17:43).** Verified on disk: `run_gate_captures.sh`
+**`169d7df5...`** (back to the audited version, workaround removed - correct now that
+`capture_logits.py` defaults to `--warmups 1`), `GATE_BUNDLE.md` **`c182ffcc...`**
+(ATTEMPTED/NOT EXECUTED, both argv bugs, retry required, tier-2 pointer); `capture_logits.py`
+`0d48850d...`, `quality_harness.py` `f9d6a3fe...`. The earlier `2249457...`/`07bcbd27...`
+pair is superseded. MANIFEST/REPORT gate_status are amended to ATTEMPTED/NOT EXECUTED; the
+runtime set remains FINAL/frozen 12/12 (frozen runtime files unchanged on disk: `dd00c63...`
+attn, `dce81c87...` npu-attn). **Naming divergence to resolve at capture time:** the
+bundle/capture script name the FP16 arms `fp16.npz`/`fp16b.npz`, the Lead used
+`fp16_1.npz`/`fp16_2.npz`; classification will use the actual files on disk and report their
+exact names + sha256 (still no npz as of 17:43).
+
+**Tier-2 staging preliminary audit** (`wiring/gate/tier2/`, text-only; NOT applied, tree
+frozen): staged hashes verified - `STAGED_TIER2.md 74b7a107...`, T2a file `c0a5b26c...`, T2b
+file `b4317477...`; both diffs (36/39 lines) apply cleanly to the frozen tree
+(`patch --dry-run` rc=0); frozen runtime files on disk unchanged. T2b looks sound: unset env ->
+empty frozenset -> byte-identical; hook returns None for the listed `block_index` (assigned in
+`configure_prefill`) -> shipped exact CPU fallback; the frozen `MLANPUAttention.__init__`
+accepts `pool=None` so the staged construction call remains valid. **T2a needs a fix before
+use:** the deterministic LCG is evaluated in **float32** (`Tensor.arange(n, dtype=float)`;
+intermediate values ~1.4e15), so all integers above 2^24 are rounded and after `%2^31` the
+uniforms collapse to only a few dozen distinct values across the 1.3 M-element field: the
+injected field would be patterned/quantised rather than N(0,rms), invalidating T2a. Replace
+with deterministic `numpy.random.default_rng(<fixed seed>).standard_normal(n)` (or int64 LCG
+arithmetic), and add a smoke assertion that a large `ONPU_ATTN_DEBUG_INJECT_RMS` visibly
+changes the FP32-arm logits (guards the `mark_zero_tail`/`_zeroed` recovery interaction). Also
+exclude `tier2/files/__pycache__` and `.ruff_cache` from the staged delivery (hygiene; not in
+the hashed files).
+
 **MANIFEST FINAL + confirmation arm (npu-fuse, 17:38).** `wiring/merged/{MANIFEST.md,manifest.json}`
 status FINAL; tree frozen, **12/12 unchanged** since the 17:24 audit (independently re-verified
 by npu-fuse and by me at 17:32: cleaned `dce81c87...` attn, `104c0161...` ops; runtime files
