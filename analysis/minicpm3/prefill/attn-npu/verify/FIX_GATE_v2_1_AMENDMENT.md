@@ -30,13 +30,26 @@ Using `diagnostic_v2.step_metrics` (independent math, no shipped-harness import)
 
 ## 2. Amended criteria (all pre-registered; acceptance requires A1-A7)
 
-**A1. Per-stage attention error on real operands** (task-27 dump; independent of ids):
-`rel_rms[b] = rms(ctx_fp16[b] - ctx_fp32[b]) / rms(ctx_fp32[b])` over the captured context
-elements (or `max_abs / rms(ctx_fp32)` if only max_abs is dumped), plus per-head/per-row maxima.
-PASS: blocks **0, 1, 61** each in the fp16-class band **2e-4 .. 3e-3**, every dumped block
-`< 1e-2`, and no per-head/per-row `rel_rms` outlier `>= 1e-2` (an O(1) outlier is a bug).
-Report the full per-block table.
-
+**A1. Per-stage attention error on real operands** (task-27 dump; independent of ids).
+Mechanical checker: `verify/a1_check.py` (sha256 `2456dc3c...`), consuming the dump comparator
+JSON attached to `analysis/minicpm3/prefill/abiaudit/A1_DUMP_CONTRACT.md` (owner stream-diag;
+dump harness owner minicpm-prefill; tags: `q_nope,q_rope,c_kv,k_rope,ctx_npu`, `k_nope,v_exp,
+scores,ctx`, `qa,exp_lhs,ka,va,prob`, `ref_*`, `cache`; per-block `block{N}_meta.json` with
+`block,start,rows,flags{ONPU_ATTN_FP16_NPU,JIT},stages{tag:{shape,dtype,call}},tree_sha256`).
+Command: `a1_check.py --dir <DUMP_DIR> [--blocks 0,1,61] [--json-out ...]`.
+Rules (pre-registered):
+- per-block attention rel-rms = `blocks[i].stages["ctx_npu_vs_ref_ctx"].rms_ratio` (equal to
+  `cross_block.blocks[i].ctx_rms_ratio`);
+- required blocks **0, 1, 61**: rel-rms inside **2e-4 .. 3e-3**; every reported block <=1e-2;
+  context `max_abs >= 1.0` is a hard outlier;
+- no per-head / per-row outlier: max `rms_ratio` < 1e-2 and no 10x-median outlier (dict entries
+  `{"head":h,"rms_ratio":...,"max_abs":...}` preferred; legacy `[index,rms_ratio,max_abs]` parsed);
+- no flags: `CONTEXT:`, `PER-HEAD outlier:`, `PER-ROW outlier:`, `SOFTMAX/MASK:`,
+  `ORIENTATION/LAYOUT:`, `missing <tag>/<ref>`, `<tag>: shape ...`;
+- `cross_block.verdict == HEALTHY` and the rationale contains the fp16-class healthy clause;
+- softmax exactness `stages["prob_vs_exact_softmax_of_npu_scores"].max_abs <= 1e-3` (reported).
+A1 PASS = `a1_check.py` verdict PASS (exit 0); missing required blocks -> INCOMPLETE (exit 2);
+any rule violation -> FAIL (exit 1). The full per-block table + failures are in the JSON.
 **A2. Step-0 / prefill logits on the identical prompt prefix** (no teacher forcing needed - both
 arms see the same 128-token prompt): compare reference row 0 vs the FP16 capture row 0.
 PASS (NOISE band): `d0_max = max_v |Δlogit| <= 2*E.d_step0 + 0.02` **and** top-10 identity.
