@@ -781,3 +781,17 @@ Lead still approves the swap.
    requires a fresh verifier re-audit before use.
 5. No further work this session; box free, window closed, runtime set frozen/unchanged
    (`dd00c63...`/`dce81c87...`).
+
+**Addendum (18:11, stream-diag acknowledgement).** stream-diag accepted the canonical-validation
+log as **delivery-completeness evidence only** - not a swap: the frozen 12-file set keeps
+`f457bf81...` (no re-mint; the Lead's "next mint only" approval for `fcd7b06a...` stands for a
+future fixed-build mint), and they will not request a swap or re-audit. `CANONICAL.md` now
+records the log values (41/5/23, rc 0, `tree_digest 1849f8c9...`, `test_sha256 fcd7b06a...`,
+bench 3.859 ms/layer). The PACK_CHECK limitation is documented as a hard property: eager-only;
+the replay-side finite-error channel would be a new ABI (out of scope for the frozen set, which
+is why protocol (c) - offline pack-finite test + post-hoc `np.isfinite(logits)` - is the adopted
+boundedness path). Runtime set/hashes unchanged (`rockchip_mla_npu_pack.py 516d6f2f...`, etc.);
+no gate classification or reference was recorded from the broken capture; T2 tools remain
+npu-fuse's; native `--logits-out` stays deferred item (d). stream-diag offered an independent
+second look at the future gate-npz aggregates - useful as a cross-check when a valid FP16 pair
+exists, not as a replacement for the pre-registered v2 verdict.
