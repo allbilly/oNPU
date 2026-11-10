@@ -1,0 +1,8 @@
+=== ARM BE-QSHARE2 tree=/home/orangepi/tg-exp-be-q tokens=64 extra=[ONPU_INT8_ROW_FOLD=1 ONPU_MLA_VALUE_ROWMAJOR=1 ONPU_MLA_ATTN_ROWS=2 ONPU_PREFILL_QUANT_SHARE=1] 2026-11-10T21:59:31+08:00
+benchmark rc=0 2026-11-10T22:03:50+08:00
+trials: 4
+ run 0 warmup True ttft_ms 18168.02 decode_tps 1.448 ids_len 64 ids_match_reference True ids_head [59320, 0, 1345, 28191, 1377, 1358, 2017, 59320]
+ run 1 warmup True ttft_ms 13181.68 decode_tps 5.957 ids_len 64 ids_match_reference True ids_head [59320, 0, 1345, 28191, 1377, 1358, 2017, 59320]
+ run 2 warmup True ttft_ms 92209.46 decode_tps 5.995 ids_len 64 ids_match_reference True ids_head [59320, 0, 1345, 28191, 1377, 1358, 2017, 59320]
+ run 3 warmup False ttft_ms 1592.84 decode_tps 5.887 ids_len 64 ids_match_reference True ids_head [59320, 0, 1345, 28191, 1377, 1358, 2017, 59320]
+median_first_token_ms 1592.840985977091 median_decode_tps 5.8874075460414605

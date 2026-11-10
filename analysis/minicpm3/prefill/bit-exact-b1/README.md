@@ -1,8 +1,11 @@
 # bit-exact-b1 — MiniCPM3-4B prefill speedups that keep every token identical
 
-Status: **QUALIFIED bit-exact improvement, measured on hardware 2026-11-10.** Three default-OFF
-levers now cut MiniCPM3 prefill TTFT from **1691.7 ms → 1576.8 ms (−114.9 ms, −6.8 %)** with
-`generated_ids` **bit-identical to the recorded reference on every trial** and decode unchanged.
+Status: **PROVISIONAL bit-exact improvement (cross-window), measured on hardware 2026-11-10.**
+Qualification (paired 55 °C soak, `../PREFILL_PAIRED_SOAK_PROTOCOL.md`) is still pending; the numbers
+below are per-window and the box drifts ±10 % between windows. Three default-OFF levers cut prefill
+TTFT by roughly **−115…−195 ms (≈ −7…−10 %)** against the matching flags-OFF baseline, with
+`generated_ids` **bit-identical to the recorded reference on every trial** and decode algorithm /
+submit count unchanged.
 MiniCPM3 prefill is still ~115 ms behind local RKLLM (1461.6/1462.5 ms) — this bundle does not
 close the last phase yet; it records the qualified progress and the remaining host budget.
 
@@ -35,10 +38,12 @@ reference ids).
 | BE-OFF | merged tree, all new flags OFF (diagnostic) | 1691.7 ms | reference ✓ |
 
 Claim baseline of record is the **clean-tree flags-OFF arms** (same six pinned source hashes as the
-bundle): 1773.2 / 1736.8 ms (n=2, late window; the earlier 1691.7 ms merged-tree arm is the same
-configuration in an earlier, faster window). Session variance is ±10 % between windows (RKLLM's own
-prefill moved 1447→1580 ms median between two same-session cohorts), so the durable number is
-**−115…−175 ms same-window** and a paired 55 °C soak is required for the final claim. The merged-tree arms (`BE-OFF`, `BE-CLEAN2`, and the
+bundle): **1773.2 / 1736.8 ms** (n=2, late window; the earlier 1691.7 ms merged-tree arm is the same
+configuration in an earlier, faster window). Qualified: **1576.8 / 1581.8 / 1601.7 ms** (n=3).
+Near-window pairs: FINAL4(21:54) vs OFF-CLEAN3(22:03) = **−135.1 ms**; OFF-CLEAN2(21:46)→FINAL(21:04)
+is cross-window (−196.4 ms, flagged). Median of medians −173 ms. Session variance ±10 % (RKLLM's own
+prefill moved 1447.3→1580.0 ms median between same-session cohorts), so **a paired 55 °C soak is
+required before quoting any final percentage** (protocol: `../PREFILL_PAIRED_SOAK_PROTOCOL.md`). The merged-tree arms (`BE-OFF`, `BE-CLEAN2`, and the
 exploratory `BE-ALL2` which additionally enabled the not-yet-bit-exact residual-fuse flag) are
 diagnostic only and are **not** cited as the claim baseline.
 
@@ -60,7 +65,10 @@ profiled and overlap NPU/host.
 - Reproduce: `bash ~/oNPU/scripts/probe_prefill_arm.sh <ARM> /home/orangepi/tg-exp-be-clean 64 \
   "ONPU_INT8_ROW_FOLD=1 ONPU_MLA_VALUE_ROWMAJOR=1 ONPU_MLA_ATTN_ROWS=2"`.
   CPU tests: `DEV=CPU ROCKCHIP_TEST=0 pytest test/models/test_rockchip_int8_row_fold.py \
-  test/models/test_cpu_mla_value_rowmajor.py`.
+  test/models/test_cpu_mla_value_rowmajor.py test/models/test_cpu_mla_attn_rows.py`
+  (13 cases; the attn_rows test now sets the production `ONPU_MLA_HEAD_BLOCK=4`, asserts the
+  rows-paired kernel define was generated, and is mutation-proved: a ×1.001f mutant in the paired
+  kernel fails it 10+/13, while the previous version passed the mutant).
 
 ## Remaining budget to beat RKLLM (next work, in profile order)
 
@@ -99,8 +107,9 @@ Two host folds are staged but **not qualified yet** and stay default-OFF / exclu
 - Reference pin: `generated_ids` gate is `~/oNPU/analysis/minicpm3/recorded_reference.json`
   sha256 `69d2b997…`; prompt tokens file sha256 `045dee77…` (both recorded in the arm JSONs'
   `input_ids`/`checkpoint_sha256` fields).
-- Arm evidence: reports + logs are committed under `arms/` (arm logs carry the exact env flags;
-  reports carry `source_sha256`, `initial_clocks`, `generated_ids`).
+- Arm evidence: reports **and arm logs** are git-tracked under `arms/` (logs carry the exact env
+  flags; reports carry `source_sha256`, `initial_clocks`, `generated_ids`). The cin arm logs carry the
+  env flag lists; the round-2 arms (BE-QSHARE*) are under `../bit-exact-b2/arms/`.
 - In-session competitor cohort (7 identical RKLLM runs, same session): prefill ms
   `[1463.2, 1560.4, 1432.9, 1431.8, 1429.2, 1459.7, 1447.3]`, median **1447.3** (recorded
   reference 1461.6, min 1429.2) — RKLLM prefill is noisy on this box, so the final claim needs a

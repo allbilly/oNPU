@@ -44,7 +44,8 @@ files also carry the **not-qualified** `ONPU_PREFILL_RESIDUAL_FUSE` round-2 fold
 | **BE-QSHARE2** | **+ quant-share** | **1592.8 ms** | **reference ✓** |
 
 Same-window adjacent pairs (2026-11-10 late window): baseline 1773.2 → b1+qshare 1565.9 (−207 ms);
-b1+qshare 1592.8 → baseline 1736.8 (−144 ms). b1-only vs the earlier baseline window: 1576.8/1581.8
+b1+qshare 1592.8 → baseline 1736.8 (−144 ms) — **these deltas are baseline-vs-(b1+qshare), i.e. they
+include the b1 levers; they are not qshare's own effect.** b1-only vs the earlier baseline window: 1576.8/1581.8
 vs 1691.7 (−110…−115 ms). Quant-share itself: medians 1579.4 (n=2) vs 1581.8 (n=3) — **not
 distinguishable from noise**, contrary to the label-arithmetic expectation of ~−20 ms; the fold is
 kept because it is provably bit-exact and removes 124 launches + 124 uploads, but no ms are claimed

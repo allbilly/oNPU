@@ -1,0 +1,8 @@
+=== ARM BE-OFF-CLEAN3 tree=/home/orangepi/tg-exp-be-clean tokens=64 extra=[] 2026-11-10T22:03:50+08:00
+benchmark rc=0 2026-11-10T22:08:18+08:00
+trials: 4
+ run 0 warmup True ttft_ms 18156.51 decode_tps 1.431 ids_len 64 ids_match_reference True ids_head [59320, 0, 1345, 28191, 1377, 1358, 2017, 59320]
+ run 1 warmup True ttft_ms 12864.88 decode_tps 5.969 ids_len 64 ids_match_reference True ids_head [59320, 0, 1345, 28191, 1377, 1358, 2017, 59320]
+ run 2 warmup True ttft_ms 100908.72 decode_tps 5.969 ids_len 64 ids_match_reference True ids_head [59320, 0, 1345, 28191, 1377, 1358, 2017, 59320]
+ run 3 warmup False ttft_ms 1736.75 decode_tps 5.862 ids_len 64 ids_match_reference True ids_head [59320, 0, 1345, 28191, 1377, 1358, 2017, 59320]
+median_first_token_ms 1736.7543519940227 median_decode_tps 5.861776921417962

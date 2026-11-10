@@ -15,15 +15,30 @@ from tinygrad.helpers import Context
 from tinygrad.llm.kernels.rockchip_mla_attention import MLAAttention
 
 
+_RECORDED: list[int] = []
+
+
 def _helper() -> MLAAttention:
-  with Context(ONPU_MLA_FUSED_ATTN=1):
+  with Context(ONPU_MLA_FUSED_ATTN=1, ONPU_MLA_HEAD_BLOCK=4):
     return MLAAttention(40, 512, 288, 256, 1 / math.sqrt(96))
 
 
 def _fused(helper, q, rope, cache, start, rows, attn_rows:int):
-  # pass the logical row window (shape[2] == rows, max_shape[2] == capacity) exactly like the model
-  with Context(ONPU_MLA_ATTN_ROWS=attn_rows):
-    return helper.query_key_softmax_value(q[:, :, :rows], cache, start, rope=rope[:, :, :rows]).numpy()
+  # Production recipe is ONPU_MLA_HEAD_BLOCK=4; the C rows-paired path requires it
+  # (rockchip_mla_attention.c: MLA_HEAD_BLOCK==4), otherwise the shipped ref kernel runs even
+  # with ONPU_MLA_ATTN_ROWS set. Record the generated program's attn_rows argument so the test
+  # proves the fast path was actually selected, not just that the output matches.
+  import tinygrad.llm.kernels.rockchip_mla_attention as _attn
+  original = _attn._fused_program
+  def _recording(*args, **kwargs):
+    _RECORDED.append(int(args[-1]))
+    return original(*args, **kwargs)
+  _attn._fused_program = _recording
+  try:
+    with Context(ONPU_MLA_ATTN_ROWS=attn_rows, ONPU_MLA_HEAD_BLOCK=4):
+      return helper.query_key_softmax_value(q[:, :, :rows], cache, start, rope=rope[:, :, :rows]).numpy()
+  finally:
+    _attn._fused_program = original
 
 
 def _operands(rng, start:int, rows:int, capacity:int, context:int, poison_tail:bool):
@@ -50,8 +65,12 @@ def test_attn_rows_matches_single_row_bits(context, start, rows):
   capacity = 128
   for poison_tail in (False, True):
     q, rope, cache = _operands(rng, start, rows, capacity, context, poison_tail)
+    _RECORDED.clear()
     base = _fused(helper, q, rope, cache, start, rows, 0)
+    assert _RECORDED == [0], f'flag-off must generate the shipped kernel define, got {_RECORDED}'
+    _RECORDED.clear()
     paired = _fused(helper, q, rope, cache, start, rows, 2)
+    assert _RECORDED == [2], f'flag-on must select the rows-paired kernel define, got {_RECORDED}'
     assert base.shape == paired.shape == (1, 40, rows, 256) and np.isfinite(base).all()
     np.testing.assert_array_equal(base.view(np.uint32), paired.view(np.uint32),
                                   err_msg=f'rows={rows} context={context} start={start} poison={poison_tail}')
@@ -62,7 +81,11 @@ def test_attn_rows_real_model_path_bits():
   helper = _helper()
   rng = np.random.default_rng(424242)
   q, rope, cache = _operands(rng, 0, 128, 128, 512, poison_tail=False)
+  _RECORDED.clear()
   base = _fused(helper, q, rope, cache, 0, 128, 0)
+  assert _RECORDED == [0]
+  _RECORDED.clear()
   paired = _fused(helper, q, rope, cache, 0, 128, 2)
+  assert _RECORDED == [2]
   assert np.isfinite(base).all()
   np.testing.assert_array_equal(base.view(np.uint32), paired.view(np.uint32))

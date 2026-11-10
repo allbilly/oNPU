@@ -99,8 +99,8 @@ the token-major layout directly, dropping the transpose view + its materialisati
 `ONPU_MLA_ATTN_ROWS=2` (row-paired fused MLA qk+softmax+pv prefill kernel, removes the 33 % pool
 imbalance). Measured on hardware (warm-cache probe, 64 tokens, clocks pinned): clean-tree flags-off
 baseline **1773.2 / 1736.8 ms** → qualified tree **1576.8 / 1581.8 / 1601.7 ms** (three replicates;
-−115…−175 ms same-window; the earlier merged-tree baseline arm 1691.7 vs 1576.8 is the same delta in a
-faster window), **`generated_ids` bit-identical to the recorded reference on every trial**, decode
+near-window pair −135.1 ms, median of medians −173 ms, cross-window pairs flagged; the earlier
+merged-tree baseline arm 1691.7 vs 1576.8 is the same delta in a faster window), **`generated_ids` bit-identical to the recorded reference on every trial**, decode
 algorithm/submit count unchanged (312 submits/token). Session-to-session variance is ±10 % (RKLLM's
 own prefill moved 1447→1580 ms median between two same-session cohorts), so a paired 55 °C soak is
 the qualification step, not a single-window A/B. Round 2 added the structural q_a/kv_a quantize share

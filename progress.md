@@ -760,7 +760,8 @@ memo could not hit because each consumer materialises its own padded copy). It i
 bit-exact (CPU byte/uint32 tests + 15-test suite) and removes 124 quantize launches + 124 CPU→NPU
 payload uploads per prefill, but its measured hardware effect is within this box's ±10 % window
 noise (b1+qshare medians 1579.4 ms vs b1 1581.8 ms). Clean-tree flags-off baseline arms measured
-1773.2/1736.8 ms in the same late window, so the durable b1 delta is −115…−175 ms same-window, with
+1773.2/1736.8 ms in the same late window, so the b1 delta is ~−135 ms on the nearest-window pair
+(median of medians −173 ms; cross-window pairs flagged), with
 `generated_ids` 64/64 identical in every trial of every arm. A paired 55 °C soak is required before
 any "faster than RKLLM" claim: RKLLM's own prefill moved 1447→1580 ms median between two same-session
 cohorts. Bundle: `analysis/minicpm3/prefill/bit-exact-b2/`; remaining identified host levers:
