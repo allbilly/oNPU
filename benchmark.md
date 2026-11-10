@@ -84,6 +84,21 @@ Double-fp16 (hi/lo fp16) expansion operands are the only remaining precision ide
 prefill for the largest single rounding source, with P/v fp16 irreducible in the CNA path) and were
 assessed as a low-ceiling follow-up, not pursued.
 
+**Bit-exact prefill round 3 (2026-11-11 early): FFN residual fold lands, −43.7 ms more.**
+The five-lever config was extended with the **FFN block-output residual fold** (registering the
+per-K-group dequantizers of the SwiGLU-pack down route so the block residual folds into one fused
+kernel, plus a row-major layout descriptor for the wide grouped split-linear route used by other
+models). Same-tree interleaved A/B in one window, ids 64/64 = reference in **both** arms:
+fold ON **1597.1 ms** vs fold OFF **1640.8 ms** = **−43.7 ms** (label sum −42 ms:
+`rockchip_dequantize` 44.2→14.6, `E_28toks2A256029` 35.7→12.4, the new fused kernel 34.3).
+Window-adjusted best config ≈ **1509 ms** (five-lever soak median 1552.6 − 43.7). Bundle:
+`analysis/minicpm3/prefill/ffn-fold/` (arm JSONs + logs + README; tree `/home/orangepi/tg-exp-h1`).
+Two levers were tested and closed in the same round: the **NPU MLA-projection prefill** patch
+(`ONPU_MLA_NPU_PROJECTION_PREFILL`, merged and CPU-tested, `rfproj/`) measured **net-neutral**
+(1568.5 vs 1565.1 control) because the grouped FP16 matmul is task-bound (40 tasks/call,
+111.6 ms for 124 calls) and its pack materialised 95 ms — and it **changed the ids**, so it is a
+numerics lever, not usable in the bit-exact set (`analysis/minicpm3/prefill/npu-proj-hw/`).
+
 **Route forward (bit-exact, no numerics change):** quantize-reuse −11 ms, row-fold/value-row-major
 ~−35 ms, row-paired attention kernel −95 ms (`analysis/minicpm3/prefill/attn3/`), plus the host-side
 targets in `analysis/minicpm3/prefill/` (f16→f32 residual-cast fold ~39 ms, E_* layout reshapes

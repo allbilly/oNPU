@@ -687,6 +687,26 @@ number above is a projection it is labelled as such; everything in the tables is
 measured from a saved artifact.
 
 
+### Round 5 (2026-11-11): FFN residual fold (bit-exact) and the NPU-projection lever (closed)
+
+- **FFN residual fold: WIN, bit-exact.** Diagnosed that the FFN block-output residual never folded
+  because the prefill down route is the fused SwiGLU pack (not the grouped split-linear branch —
+  that branch is dead code for MiniCPM3: `ffn_down` has 2 parts, the grouped path needs ≥4). Registered
+  the pack route's per-K-group dequantizers (plus a row-major layout descriptor for the grouped
+  route used by other models) and folded `E_28toks2A256029` + one `rockchip_dequantize` per block into
+  one fused kernel. Same-tree A/B, ids 64/64 both arms: **1597.1 vs 1640.8 ms = −43.7 ms**; label sum
+  1587 vs 1629. Bundle `analysis/minicpm3/prefill/ffn-fold/`, tree `/home/orangepi/tg-exp-h1`.
+- **NPU MLA-projection prefill: closed as net-neutral + numerics-changing.** Merged the old patch
+  onto the five-lever tree (CPU tests/offline probes green), but hardware says 1568.5 vs 1565.1 ms
+  (+3.4) and the ids differ: the grouped FP16 matmul costs 111.6 ms / 124 calls (40 tasks/call,
+  task-bound) and the pack cost 95 ms, not the projected 53/26/60. Recorded in
+  `analysis/minicpm3/prefill/npu-proj-hw/`; the prefill forecast table was corrected with a
+  case-study note (the −163.5 ms projection was off by 166 ms).
+- Best measured config now ≈ **1509 ms** window-adjusted vs RKLLM 1417–1529: a win only against
+  RKLLM's slower sub-cohorts, still +~90 ms against its best. Remaining host levers: SwiGLU pack
+  76 ms, projection 258 ms, attention 465 ms (issue-bound, most structural ideas measured negative),
+  quantize 46 ms.
+
 ## 10. Session 6 (2026-11-10 evening, MiniCPM3 prefill): FP16 attention lever — measured faster, quality NO-GO, closed
 
 **Objective.** Close the last open benchmark phase (MiniCPM3-4B prefill ≈ −13 % vs
