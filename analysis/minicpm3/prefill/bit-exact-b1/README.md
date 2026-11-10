@@ -34,6 +34,11 @@ reference ids).
 | **BE-FINAL4** | **clean tree, same flags (replicate, later window)** | **1601.7 ms** | **reference ✓** |
 | BE-OFF-CLEAN2 | clean tree, all new flags OFF | 1773.2 ms | reference ✓ |
 | BE-OFF-CLEAN3 | clean tree, all new flags OFF (replicate) | 1736.8 ms | reference ✓ |
+
+Arm home: `arms/BE-OFF`, `arms/BE-CLEAN2`, `arms/BE-FINAL`, `arms/BE-FINAL2`, `arms/BE-ALL2`
+(diagnostic) are under this bundle's `arms/`; the later clean-tree baseline and replicate arms
+(`BE-OFF-CLEAN2`, `BE-OFF-CLEAN3`, `BE-FINAL4`) and the round-2 qshare arms are under
+`../bit-exact-b2/arms/` (reports + logs both git-tracked).
 | BE-CLEAN2 | merged tree, row_fold + attn_rows (diagnostic) | 1625.8 ms | reference ✓ |
 | BE-OFF | merged tree, all new flags OFF (diagnostic) | 1691.7 ms | reference ✓ |
 
