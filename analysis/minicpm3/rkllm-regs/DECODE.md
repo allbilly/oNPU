@@ -406,3 +406,77 @@ address-range-only classification is superseded.
 3. Reconstruct the ordered per-layer dispatch (104 submits/layer/chunk observed:
    ~21 domain-0 matmul submits + ~80 domain-1 helpers + extras) and compare against
    oNPU's 479 submits/prefill (3.74/token).
+
+---
+
+## 8. Exact deep-K M-split recipe (decoded from `bo/` chains)
+
+The deterministic capture resolves the "large-M branch" completely. The vendor's
+deep-K tasks are the same SDK A16/C4 family as the m=2 calibration, with the M
+dimension split **inside a submit** into per-task chunks and the tasks chained with
+oNPU's existing PC-tail mechanism.
+
+### 8.1 Chaining (identical layout to oNPU's `ONPU_MERGE_SUBMITS` PC tails)
+
+Each task's 112-word region = 108 command words + 4 tail words
+(`0x0010` PC base address, `0x0014` PC register-amount, target `0x101`):
+
+| tail word | chained task | chain end |
+|---|---|---|
+| `0x101/0x10` (PC_BASE_ADDRESS) | next task's regcmd IOVA, 16-aligned (`0x0101_<addr>_0010`) | `0` (no jump) |
+| `0x101/0x14` (PC_REGISTER_AMOUNTS) | `ceildiv(next_words,2)+1` (108 words -> 55 = 0x37; 20-word continuation -> 11 = 0xb) | own count (0x37) |
+
+The continuation programs are **incremental patches**: only the registers that change
+for the next M chunk are rewritten (20 words for an m-bucket continuation, 12 for the
+final tail), instead of a full 108-word program. Decoded 20-word continuation example
+(ffn_down m=20, task idx541) writes exactly:
+`0x100c=0x20000000, 0x1020=(m<<16)|1, 0x1028=m, 0x102c=m, 0x1040=banks,
+0x1044=m*k/64, 0x1070=A row address, 0x1080=remaining_rows, 0x1084=(m<<16)|1,
+0x1088=k, 0x1100=0, 0x1104=0, 0x1110=W address, 0x3014=m-1, 0x4004=0xe,
+0x4020=dst row address, 0x4030=m-1, 0x4058=n-1, 0x405c=m-1`.
+
+### 8.2 M-dependent register formulas (verified against every decoded task)
+
+Per task, with `m` = this task's row count, `chunk` = rows of the whole submit's M
+extent (64 in the capture), `n,k` = GEMM geometry:
+
+| reg | value | evidence |
+|---|---|---|
+| 0x100c | `1<<29` when the submit splits M into >1 task, `0` for a single-task chunk | q_a pair (m=14/50) = 0x20000000; q_b single m=64 = 0 |
+| 0x1010 | 0x20 (A16 kernel group) | all |
+| 0x1020, 0x1084 | `(m<<16)    1` (M in the width field) | all |
+| 0x1028, 0x102c | `m` | all |
+| 0x1040 | `((12-banks)<<4)     banks`, `banks=ceildiv(m*k,32768)` | m=64,k=768 -> 0xa2; m=50,k=2560 -> 0x84; m=4,k=2560 -> 0xb1 |
+| 0x1044 | `m*k//64` | m=50,k=2560 -> 0x7d0; m=4,k=6400 -> 0x190 |
+| 0x107c | single-task chunk: `m*4`; split chunk: `64` (chunk rows) | q_b m=64 -> 0x100; split tasks -> 0x40 |
+| 0x1080 | single-task chunk: `-3*m`; split chunk: `chunk - m` | q_a m=14 -> 0x32 (=64-14); m=50 -> 0xe (=64-50) |
+| 0x3014, 0x4030, 0x405c | `m-1` | all |
+| 0x4024 | `chunk*16` | m=14/50 -> 0x400 (=64*16); m=2 single -> 0x20 |
+| 0x40c0 | `chunk*128` | split -> 0x2000 (=64*128); single m=4 -> 0x200 |
+| 0x1070, 0x4020 | A/dst addresses advance by `row_start*16` (A16 surface: 16 bytes per row) | q_a m=14 at +0x320 = 50*16; down m=4 at +0x3c0 = 60*16 |
+
+Everything else matches the calibration table (section 2). So the recipe is fully
+formula-driven; oNPU's `int8_sdk_bodies` already implements the same `banks` formula
+and A16 row-blocked addressing — the missing pieces were (a) the split-mode flag
+`0x100c`, (b) the chunk-relative values `0x4024/0x40c0/0x1080`, (c) `0x107c`, and
+(d) the delta-chain layout. With these, a bit-exact reimplementation of the vendor's
+m<=64 chunks is possible without any m=128 task (and an m=128 task would exceed the
+bank budget the vendor itself respects).
+
+Open semantic question for the Lead's reimplementation: within a split chunk the two
+M tasks reference the **same weight matrix** (same rhs address) but are separate
+chains, so the weight tile is addressed twice; whether the NPU/CBUF retains it between
+chained tasks decides whether the vendor's split is neutral or costs a second weight
+stream. That is measurable with the existing irq/timing probes, and matters for the
+expected NPU-phase saving.
+
+### 8.3 Domain-1 helper programs (still open)
+
+The 69-word `op_idx=1`/`enable=0x18` programs are **two chained DPU/PPU sub-programs**
+(register blocks 0x40xx and 0x50xx, targets 0x1001 and 0x2001) writing into the
+domain-1 weight area (`dst` addresses fall inside gem7 = 188,088,320 B, which is
+exactly lm_head size 73,448x2,560 int8). The second block (`0x50xx`: 0x5004=0xe,
+0x500c=3, 0x5010=0x3f, 0x5014=0x17, 0x5018=dst, 0x5034=1, 0x5044=0x17849,
+0x5048=0x400000, 0x504c=0xffffd0c0, 0x5068=0x01010101) is a DPU pass over the same
+area. They are not matmuls; role to be confirmed (weight transformation/prefetch
+candidate). Their count: ~9,920 executions per prefill (160 per layer).
