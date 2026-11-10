@@ -178,9 +178,12 @@ and pass the FP32 control below.**
 **Cross-reference (2026-11-10 19:36):** the corrected block-0 expectation (~1e-3 band; 2.7e-4
 rounding-point prediction; 5.8e-3 reference-contaminated) and the GREY read are now stated in
 minicpm-prefill's `debug-dump/artifacts/FINAL_STAGE_ANSWER.md` sha256
-`0b07d99f927cb2948421c260fe8b35a3d48cfade623095097712b305d98360ba` (SHA256SUMS refreshed; harness
-`run_attn_dump_arm.py` `aced8539...`, `compare_attn_dump.py` `b12068d1...`), with attribution to
-this amendment §7/§9, commit `fd1ee01`, and `OFFLINE_BLOCK0_ANALYSIS.md` §5 sha `5368c1e2...`.
+`f3a4e0824a8512e4a6b7534f5c2c8bdcc496fb65ac2efea4a39f5e2776d3923b` (tightened clause: the
+1.13x/1.08x envelope ratios are a lower bound on the **fp16-vs-fp32 deviation relative to the
+iid-noise proxy**, *not* an engine-parity measure - competitor parity is the separate 0.05-nat NLL
+band; SHA256SUMS refreshed; harness `run_attn_dump_arm.py` `aced8539...`, `compare_attn_dump.py`
+`b12068d1...`), with attribution to this amendment §7/§9, commits `fd1ee01` + `39526b0`, and
+`OFFLINE_BLOCK0_ANALYSIS.md` §5 sha `5368c1e2...`.
 A1's band is unchanged (2e-4..3e-3 per required block) and the strict A1 verdict still awaits the
 fixed v5 dump (minicpm-prefill produces the comparator JSON for `a1_check.py`).
 
