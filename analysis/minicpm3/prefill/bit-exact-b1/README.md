@@ -53,8 +53,9 @@ exploratory `BE-ALL2` which additionally enabled the not-yet-bit-exact residual-
 diagnostic only and are **not** cited as the claim baseline.
 
 In-session reference: local RKLLM warm **1440.1 / 1462.5 / 1579.1 ms** (median 1462.5); recorded
-RKLLM 1461.6 ms. Decode unchanged (5.9–6.0 tok/s; the 64 `generated_ids` match the reference in
-every trial of every arm). Profile attribution: fused attention −91.6 ms, row-fold copy removal
+RKLLM 1461.6 ms. Decode algorithm + submit count unchanged (312 submits/token; single-trial decode
+tok/s is noisy — 5.72–5.96 measured — and is not claimed); the 64 `generated_ids` match the reference
+in every trial of every arm. Profile attribution: fused attention −91.6 ms, row-fold copy removal
 −32 ms (label sums), value row-major −49 ms (wall A/B) — wall deltas are the claim, label sums are
 profiled and overlap NPU/host.
 
@@ -66,7 +67,9 @@ profiled and overlap NPU/host.
   2,3,4,7,8,16,32,64,128 × start 0/64/128/384 × poisoned tail, uint32 equality; 13 cases).
 - `diffs/` — unified diffs vs `/home/orangepi/tg-exp-stream` (the verified shipped stack).
 - `SHA256SUMS` — hashes of everything above.
-- `../arms/BE-OFF|BE-CLEAN2|BE-FINAL|BE-ALL2/` — hardware arm reports + logs + profiles.
+- `arms/BE-OFF|BE-CLEAN2|BE-FINAL|BE-FINAL2|BE-ALL2/` — this bundle's hardware arm reports + logs
+  (BE-ALL2 = diagnostic); the clean-tree baseline/replicate arms (`BE-OFF-CLEAN2`, `BE-OFF-CLEAN3`,
+  `BE-FINAL4`) and the qshare arms (`BE-QSHARE`, `BE-QSHARE2`) are under `../bit-exact-b2/arms/`.
 - Reproduce: `bash ~/oNPU/scripts/probe_prefill_arm.sh <ARM> /home/orangepi/tg-exp-be-clean 64 \
   "ONPU_INT8_ROW_FOLD=1 ONPU_MLA_VALUE_ROWMAJOR=1 ONPU_MLA_ATTN_ROWS=2"`.
   CPU tests: `DEV=CPU ROCKCHIP_TEST=0 pytest test/models/test_rockchip_int8_row_fold.py \
