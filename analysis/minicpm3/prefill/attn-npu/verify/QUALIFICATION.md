@@ -388,6 +388,32 @@ fix the "canononical" typo. The canonical tree's four test paths all exist and t
 is `fcd7b06a...` (15 test functions + subtests covering the exp2 guard, large-magnitude
 byte-exact, pool bytes and PACK_CHECK) - good coverage for the swap review.
 
+**Gate capture bundle audited** (`../wiring/gate/{GATE_BUNDLE.md,run_gate_captures.sh}`,
+17:28, text-only): inputs verified (checkpoint 4,331,350,208 B; tokens 646 B sha256
+`045dee77...`; capture/gate script hashes `254eb78f...`/`f9d6a3fe...` match), `WIN_ENV` is
+verbatim-equivalent to `scripts/probe_prefill_deepk_ab.sh` `WIN_ENV` (only a duplicated
+`ONPU_HOST_POOL_WFE=1` line differs), the capture `BENCH_FLAGS` list matches the probe flags
+exactly (30 flags; only argument-style `--checkpoint/--input/--tokens/--runs/--warmups` are
+supplied separately), and neither `ONPU_ATTN_FP16_NPU` nor `ONPU_MLA_NPU_PACK_CHECK` appears in
+the shared env -> the two arms are apples-to-apples except the authorized flag. Fixes requested
+before running: (i) add the same explicit `WINDOW_CLOSED=1` + `.hw-lock` guard used in
+stream-diag's validation script - the capture script currently has no programmatic window guard
+and `.hw-lock` is absent while the window is active; (ii) update GATE_BUNDLE's expected-result
+paragraph - "Q1/Q2 should pass comfortably" is stale because the known first-token greedy flip
+makes the v1 no-flip Q1 fail by construction; describe the v2 BUG/NOISE/GREY classification
+instead and state that differing ids is expected (v2 does not require ids equality); (iii) clean
+or timestamp the `OUT` directory at start and record sha256 of the produced npz files in the log
+(guard against stale captures mixing after a retry); (iv) log the CPU4-7/NPU clock state
+before/after (pin evidence). Capture budget note: three JIT=0 captures, each a full prefill +
+64 decode steps plus ~14 GB RSS, run sequentially.
+
+**stream-diag canonical validation script: CLOSED.** All four requested fixes verified
+(`WINDOW_CLOSED=1` guard exercised -> refusal rc=2 with zero kernels run and no lock touched;
+sorted `tree_digest` + per-file sha256/bytes lines; `pytest_rc` immediately after the pytest
+block; deferred-mint context + typo fixed). Their `-n4` choice is accepted (one-shot evidence
+run; the pool test pins 5 workers to CPU5-7, so the modest xdist count is safer and correctness
+is unaffected by parallelism).
+
 ## 4. Hardware protocol (Lead runs; single-owner, clocks pinned)
 
 ```
