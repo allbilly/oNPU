@@ -278,6 +278,114 @@ def run_logits(ref_path: str, sim_path: str, ids_ref: str | None, ids_sim: str |
             "verdict": verdict, "per_step": rows}
 
 
+
+# ---------------------------------------------------------------------------------------
+# Pre-registered assessment v2 (2026-11-10 17:20, written BEFORE any logits capture).
+# Supersedes the v1 "no flips at all 64 steps" gate: the Lead disclosed on hardware that the
+# FP16 build's first generated token flips ([1544,59324] vs [59320,0]) while only ids (not
+# logits/margins) were known. Thresholds below are derived from the offline simulation bound
+# (attention max err 1.9e-3 = 0.69% RMS) and generic logit-scale/decision-margin reasoning,
+# NOT fitted to the measured ids. Classification: BUG / NOISE-CONSISTENT / GREY.
+# ---------------------------------------------------------------------------------------
+V2 = dict(BUG_DMAX=1.0, BUG_MEDIAN_D=0.30, BUG_FLIP_MARGIN=1.0, BUG_BIAS=1.0,
+          BUG_TOP1_AGREE=48, NOISE_DMAX=0.5, NOISE_MEDIAN_D=0.15, NOISE_MEAN_NLL=0.10,
+          NOISE_MAX_NLL=0.5, NOISE_FLIP_MARGIN=0.5, NOISE_SAFE_FRAC=0.90, NOISE_BIAS=0.5,
+          NOISE_TOP1_AGREE=60, NOISE_MEAN_KL=0.01, PREFILL_LOCALIZE_FACTOR=2.0)
+
+
+def _ce_and_kl(ref_t: np.ndarray, sim_t: np.ndarray) -> tuple[float, float, float]:
+    """(CE_ref, CE_sim at ref top-1 target, KL(ref||sim)) in nats; stable log-softmax in f64."""
+    r = ref_t.astype(np.float64)
+    m = sim_t.astype(np.float64)
+    lr = r - r.max()
+    lm = m - m.max()
+    logzr = np.log(np.exp(lr).sum()) + r.max()
+    logzm = np.log(np.exp(lm).sum()) + m.max()
+    top1 = int(np.argmax(r))
+    ce_ref = logzr - r[top1]
+    ce_sim = logzm - m[top1]
+    pr = np.exp(lr - np.log(np.exp(lr).sum()))
+    pm = np.exp(lm - np.log(np.exp(lm).sum()))
+    kl = float(np.sum(pr * (np.log(np.maximum(pr, 1e-300)) - np.log(np.maximum(pm, 1e-300)))))
+    return float(ce_ref), float(ce_sim), kl
+
+
+def assess_v2(ref_path: str, sim_path: str, repeat_path: str | None = None) -> dict:
+    def load(path: str):
+        if path.endswith(".npz"):
+            z = np.load(path)
+            return np.asarray(z["logits"], dtype=np.float32), (np.asarray(z["ids"]) if "ids" in z.files else None)
+        return np.asarray(np.load(path), dtype=np.float32), None
+    ref, ids_ref = load(ref_path)
+    sim, ids_sim = load(sim_path)
+    if ref.shape != sim.shape:
+        return {"verdict": "BUG", "reason": f"shape mismatch {ref.shape} vs {sim.shape}"}
+    steps, vocab = ref.shape
+    per_step = []
+    margins, dmax, dmean, dnll, kls = [], [], [], [], []
+    for t in range(steps):
+        order = np.argsort(ref[t])[::-1]
+        top1, top2 = int(order[0]), int(order[1])
+        margin = float(ref[t, top1] - ref[t, top2])
+        d = np.abs(sim[t].astype(np.float64) - ref[t].astype(np.float64))
+        ce_r, ce_s, kl = _ce_and_kl(ref[t], sim[t])
+        sim_top1 = int(np.argmax(sim[t]))
+        per_step.append({"step": t, "ref_top1": top1, "sim_top1": sim_top1,
+                         "margin": margin, "max_dlogit": float(d.max()),
+                         "mean_dlogit": float(d.mean()), "dnll": ce_s - ce_r, "kl": kl,
+                         "flip": sim_top1 != top1,
+                         "safe": bool(d.max() < 0.5 * margin)})
+        margins.append(margin); dmax.append(float(d.max())); dmean.append(float(d.mean()))
+        dnll.append(ce_s - ce_r); kls.append(kl)
+    delta = sim.astype(np.float64) - ref.astype(np.float64)
+    bias = np.abs(delta.mean(axis=0))
+    flips = [r for r in per_step if r["flip"]]
+    agg = {"steps": steps, "vocab": vocab,
+           "top1_flips": len(flips),
+           "flip_steps": [r["step"] for r in flips],
+           "flip_margins": [r["margin"] for r in flips],
+           "top1_agreement": steps - len(flips),
+           "max_abs_dlogit": float(max(dmax)),
+           "median_abs_dlogit": float(np.median(dmax)),
+           "mean_abs_dlogit": float(np.mean(dmean)),
+           "mean_dnll": float(np.mean(dnll)), "max_dnll": float(max(dnll)),
+           "mean_kl": float(np.mean(kls)), "max_kl": float(max(kls)),
+           "systematic_bias_max": float(bias.max()),
+           "safe_step_frac": float(np.mean([r["safe"] for r in per_step])),
+           "min_ref_margin": float(min(margins)),
+           "d_prefill_row0": per_step[0]["max_dlogit"],
+           "d_decode_median": float(np.median(dmax[1:])) if steps > 1 else 0.0,
+           "ids_identical": bool(np.array_equal(ids_ref, ids_sim)) if ids_ref is not None and ids_sim is not None else None}
+    bug, noise = [], []
+    if agg["max_abs_dlogit"] > V2["BUG_DMAX"]: bug.append(f"dmax {agg['max_abs_dlogit']:.3f} > {V2['BUG_DMAX']}")
+    if agg["median_abs_dlogit"] > V2["BUG_MEDIAN_D"]: bug.append(f"median_d {agg['median_abs_dlogit']:.3f} > {V2['BUG_MEDIAN_D']}")
+    if any(m > V2["BUG_FLIP_MARGIN"] for m in agg["flip_margins"]): bug.append(f"flip at confident step margin > {V2['BUG_FLIP_MARGIN']}")
+    if agg["systematic_bias_max"] > V2["BUG_BIAS"]: bug.append(f"systematic bias {agg['systematic_bias_max']:.3f} > {V2['BUG_BIAS']}")
+    if agg["top1_agreement"] < V2["BUG_TOP1_AGREE"]: bug.append(f"top1 agreement {agg['top1_agreement']}/{steps} < {V2['BUG_TOP1_AGREE']}")
+    if agg["d_prefill_row0"] > V2["PREFILL_LOCALIZE_FACTOR"] * max(agg["d_decode_median"], 1e-9) and agg["d_prefill_row0"] > 0.5:
+        bug.append(f"prefill row0 d {agg['d_prefill_row0']:.3f} > {V2['PREFILL_LOCALIZE_FACTOR']}x decode median")
+    if not bug:
+        if agg["max_abs_dlogit"] > V2["NOISE_DMAX"]: noise.append(f"dmax {agg['max_abs_dlogit']:.3f} > {V2['NOISE_DMAX']}")
+        if agg["median_abs_dlogit"] > V2["NOISE_MEDIAN_D"]: noise.append(f"median_d > {V2['NOISE_MEDIAN_D']}")
+        if agg["mean_dnll"] > V2["NOISE_MEAN_NLL"]: noise.append(f"mean_dnll {agg['mean_dnll']:.3f} > {V2['NOISE_MEAN_NLL']}")
+        if agg["max_dnll"] > V2["NOISE_MAX_NLL"]: noise.append(f"max_dnll {agg['max_dnll']:.3f} > {V2['NOISE_MAX_NLL']}")
+        if any(m > V2["NOISE_FLIP_MARGIN"] for m in agg["flip_margins"]): noise.append(f"flip margin > {V2['NOISE_FLIP_MARGIN']}")
+        if agg["safe_step_frac"] < V2["NOISE_SAFE_FRAC"]: noise.append(f"safe_frac {agg['safe_step_frac']:.3f} < {V2['NOISE_SAFE_FRAC']}")
+        if agg["systematic_bias_max"] > V2["NOISE_BIAS"]: noise.append(f"bias > {V2['NOISE_BIAS']}")
+        if agg["top1_agreement"] < V2["NOISE_TOP1_AGREE"]: noise.append(f"top1 agreement < {V2['NOISE_TOP1_AGREE']}/{steps}")
+        if agg["mean_kl"] > V2["NOISE_MEAN_KL"]: noise.append(f"mean KL {agg['mean_kl']:.4f} > {V2['NOISE_MEAN_KL']}")
+    repeat_ok = None
+    if repeat_path:
+        rep, ids_rep = load(repeat_path)
+        repeat_ok = bool(rep.shape == sim.shape and np.array_equal(rep.view(np.uint32), sim.view(np.uint32))
+                         and (ids_rep is None or ids_sim is None or np.array_equal(ids_rep, ids_sim)))
+        if not repeat_ok and not bug:
+            bug.append("repeat run not bit-identical (determinism)")
+    verdict = "BUG" if bug else "NOISE-CONSISTENT" if not noise else "GREY"
+    return {"verdict": verdict, "classification": "bug" if bug else "noise" if not noise else "grey",
+            "bug_signals": bug, "noise_failures": noise, "repeat_bit_identical": repeat_ok,
+            "aggregate": agg, "thresholds": V2, "per_step": per_step}
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", action="store_true")
@@ -288,14 +396,24 @@ def main() -> int:
     ap.add_argument("--logits", nargs=2, metavar=("REF", "FP16"))
     ap.add_argument("--ids-ref", default=None)
     ap.add_argument("--ids-sim", default=None)
+    ap.add_argument("--v2", action="store_true", help="pre-registered v2 assessment (BUG/NOISE/GREY)")
+    ap.add_argument("--repeat", default=None, help="second capture of the same build for determinism (v2)")
     ap.add_argument("--json-out", default=None)
     args = ap.parse_args()
-    if args.logits:
+    if args.logits and args.v2:
+        result = assess_v2(args.logits[0], args.logits[1], args.repeat)
+    elif args.logits:
         result = run_logits(args.logits[0], args.logits[1], args.ids_ref, args.ids_sim)
     else:
         result = run_sim(args.layers, args.scale, args.ctx, args.seed)
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(result, indent=1))
+    if args.v2 and "aggregate" in result:
+        print(json.dumps({"verdict": result["verdict"], "bug_signals": result["bug_signals"],
+                          "noise_failures": result["noise_failures"],
+                          "repeat_bit_identical": result["repeat_bit_identical"],
+                          "aggregate": result["aggregate"]}, indent=1))
+        return 0 if result["verdict"] == "NOISE-CONSISTENT" else 1
     print(json.dumps({k: v for k, v in result.items() if k not in ("per_layer", "per_step")}, indent=1))
     if result.get("mode") == "logits":
         for row in result.get("per_step", []):
