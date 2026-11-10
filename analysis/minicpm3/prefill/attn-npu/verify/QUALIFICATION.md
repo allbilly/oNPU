@@ -106,24 +106,37 @@ arithmetic (removed budget 553.0+255.7+27.0 = 835.7 ms):
   -112 ms and fail the bar). Re-derived pessimistic (host x1.1, NPU x1.3):
   `-835.7 + 350.2 + 166.4 + 16 = -303 ms` -> still passes by 1.5x. npu-fuse should
   re-base the report's pessimistic column this way.
-* **ABI 9/10 nuance (verified in the staged wiring, `wiring/mine/files/.../rockchip_mla_npu_attn.py`):**
-  the staged MLA attention module calls `_grouped_fp16()`, which passes
-  `validate_finite=False` when the (stream-diag) `grouped_matmul` ABI patch is present and
-  `static_rhs=True` for the two expansions -> expansions ABI 9 (static row-major, no
-  weight scan), QK/PV ABI 10 (dynamic row-major, no scans). On that wired arm the +16 ms
-  scan term is **not** paid, so the expected delta is `-373.4 + 16 = **-389 ms**`; -373 is
-  deliberately retained as the conservative headline. **Correction (npu-fuse, verified):
-  on an unpatched tree the arm still runs** - `_grouped_fp16` only adds the
-  `validate_finite` kwarg when the patched signature advertises it, so QK/PV call the
-  plain `grouped_matmul(..., dynamic_weights=True, row_major=True)` = ABI 8 with
-  per-replay scans; the expansions first try the static call (rejected by the old
-  `ValueError`) and fall back to the same scan-paying ABI 8. The real dependencies are:
-  **(a) hard:** stream-diag's `rockchip_mla_npu_pack.{py,c}` module - the hook imports it,
-  so its absence raises `ImportError` on the first prefill attention call (arm cannot run
-  at all); **(b) set-merge:** the patched `rockchip.py` emits descriptor versions 9/10
-  that an unpatched `ops_rockchip.py` cannot parse, so `rockchip.py` + `ops_rockchip.py`
-  + `rockchip_replay.py` must be applied together. Without the ABI set the arm runs and
-  pays the scans (= -373); -389 requires the complete ABI/plumbing set.
+* **Dependency structure (corrected 2026-11-10 17:20 after the Lead's 2q arm measurement; this
+  replaces both earlier versions of this paragraph).** The shipping hook can only be built on
+  stream-diag's row-major replay exemption, so there are two dependencies:
+  **(1) HARD to run:** stream-diag's `rockchip_mla_npu_pack.{py,c}` module (the hook imports it;
+  absence = `ImportError` on the first prefill attention call).
+  **(2) HARD for the win - one 3-file set applied together:** `rockchip.py` (emits descriptor
+  versions 9/10 + `validate_finite`), `ops_rockchip.py` (parses/metadata for 9/10), and
+  `rockchip_replay.py` (the row-major weight-gate exemption). The replay file is **not optional
+  cost-shaping**: without the exemption the native prefill capture fails with `unverified matrix
+  weights` and the arm falls back to the non-native path - measured **TTFT 2548 ms vs 1695 ms
+  baseline = a regression** (Lead 2q evidence). Partial ABI merge also raises at plan construction
+  (unpatched `ops_rockchip.py` cannot parse versions 9/10).
+  **Superseded:** the earlier "stock tree runs ABI 8 with scans at -373 ms" statement is WRONG for
+  the shipping hook (stock replay rejects row-major plans via the weight-version gate). The scan
+  term (+16 ms) therefore cannot be avoided by reverting to ABI 8; it is only a cost-margin
+  contingency. Expected delta on the complete wired set = **-389 ms**; -373 remains the
+  conservative cost-margin headline that includes the (non-shipping) +16 ms scan term.
+  Canonical hash source: `wiring/merged/{MANIFEST.md,manifest.json}` (12 files). My audit: 10/12
+  hashes match exactly; the 2 differences are the documented mint caveats - `ops_rockchip.py`
+  frozen-tree hash `b04e20e4...` is the Lead's `/tmp/findbg.txt` debug hunk (the **clean canonical
+  hash `104c0161...` was verified against `tg-exp-mlaproj`** and the stream bundle), and the test
+  file differs by design (frozen `f457bf81...` vs canonical updated). One open manifest
+  discrepancy found: the manifest's canonical test-file hash **`6a269b50...` is not present in any
+  staged tree** (bundle `8fe7423b...`, canonical tree `f591ad67...`, frozen `f457bf81...` are all
+  different), so the final mint must pin the exact file it ships.
+  **exp2 guard bug fixed in this set (audit note):** the original pack `mla_exp2v` fast path had
+  no large-|x| guard and produced **84,684 / 655,360 NaN probability elements on the real arm**;
+  the integrated fix (Lead-authored guarded fast path + checked slow path, same polynomial,
+  standalone finite on extreme scores, max err vs fp64 softmax 2.4e-4) is folded into the
+  canonical pack hash. This was a blocker, not a numerical-tolerance issue - it validates that
+  the quality gate's NaN/inf handling must stay in place.
 * **ABI 10 risk to record in the report:** the no-scan variant trusts the in-graph pack
   kernels to produce finite operands; a non-finite value would propagate silently instead
   of being rejected by the replay finite-check. The quality gate (Q2/Q4) and a finite-
@@ -310,10 +323,13 @@ comes from the new prefill, so the whole 64-token sequence changes - record all 
 
 ### 3.5 Hardware status (Lead, before the clean paired sequence)
 
-FP16 arm TTFT **1310.8 ms**, **1180 prefill submits** (= 932 baseline + 248 attention
-submits), decode **6.014 tok/s** (unchanged) - consistent with the -373/-389 ms cost model.
-The trial had a disclosed CPU-contention overlap; the Lead is re-running the clean paired
-sequence. Quality assessment is independent of the timing contention.
+Hardware arm evidence (Lead/npu-fuse, before the clean paired sequence): first FP16 arm
+**TTFT 1543.5 ms** (1180 submits, label sum 1531.1; removed fused_attn 564.6 + projection
+273.9); pooled-softmax arm **TTFT 1310.8 ms** (label sum 1282.8, softmax pack 338 -> 87 ms;
+PRELIMINARY - disclosed CPU-contention overlap, clean paired re-run in progress; noisy
+ATTN2-2s trial discardable); decode **6.014 tok/s** (unchanged). The 1310.8 result is
+consistent with the -373/-389 ms cost model; quality assessment is independent of the timing
+contention.
 
 ## 4. Hardware protocol (Lead runs; single-owner, clocks pinned)
 
@@ -413,11 +429,15 @@ token (npu-fuse/Lead decision); the criterion is unchanged.
 * **Red flag #4**: replay integration (7-input signature, 4 embedded ioctls/layer,
   version-8 weight finiteness scan) is planned but unvalidated; it is the main schedule
   risk, not a cost risk.
-* **Merge-set agreement:** stream-diag's `wiring/stream/README.md` now states the same
-  corrected dependency structure verified here (hard = `rockchip_mla_npu_pack.{py,c}`;
-  set-merge = `rockchip.py`+`ops_rockchip.py`+`rockchip_replay.py`; stock tree runs at
-  ABI-8 with scans = -373; complete set = -389; missing `validate_finite` never raises).
-  One source of truth for the Lead: this document + that README section.
+* **Merge-set agreement (superseded by the 2q measurement):** `wiring/merged/MANIFEST.md`
+  (npu-fuse, canonical hash source) now carries the correct structure: hard-to-run = pack
+  module; **hard-for-the-win = the 3-file ABI/ops/replay set applied together** (replay
+  exemption is mandatory - 2q: native capture rejected with `unverified matrix weights`,
+  non-native fallback TTFT 2548 vs 1695 ms); complete set = -389 ms. The older
+  "stock tree runs ABI-8 at -373" wording is superseded and must not be cited; -373 is only
+  the conservative cost-margin headline. stream-diag's `wiring/stream/README.md` still
+  contains the superseded "Not a dependency" sentence and needs alignment with the merged
+  manifest.
 * **Separate pending patch (not part of this gate):** stream-diag's v-SIMD pack
   (byte-exact transpose, ~6-9 ms/prefill, no API changes) - quality-neutral (byte-exact),
   it only lowers the host pack term once validated; it does not change the -373/-389
