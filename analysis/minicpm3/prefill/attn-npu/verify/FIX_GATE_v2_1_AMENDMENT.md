@@ -416,3 +416,34 @@ on the same reference prefix vs the corrected FP16 TF capture.
 3. **Competitor parity vs RKLLM** (separate 0.05-nat NLL band) stays decisive for benchmark.md:
    faithful + parity pass -> parity claim with documented degeneracy diagnostics; parity fail ->
    do not claim quality parity; fallback/hybrid or precision-fix decision.
+
+## 12. Competitor-parity quality record and lever status (2026-11-10 20:10, verified)
+
+Parity artifacts `/tmp/minicpm/parity` (Lead's parity_engine2; prompt `r1_wikitext`, 128-token
+continuation, from `verify/parity/parity_prompts.json`). Verified by the verifier from the raw files:
+
+| engine | ids (128) | distinct | max freq | max run | attractor | TTFT |
+|---|---:|---:|---:|---:|---|---:|
+| oNPU FP16 build | 128 | **4** | 123 (96.1%) | **123** | **period-1, 0 mismatches** | **1333.2 ms** |
+| RKLLM W8A8 | 128 | 36 | 18 (14.1%) | 2 | none (period-8, 53 mism.) | - |
+
+Both start with token 1496; oNPU degenerates to a repeated single token while RKLLM produces
+coherent English prose (" The Doctor " of the television series Doctor Who ...). => **competitor
+parity FAILS on quality** while the speed result stands. Note: the formal 0.05-nat paired-NLL band
+was not run to completion (it needs FP32 32-token teacher-forced captures for both engines); the
+qualitative divergence at r1 is decisive for the quality wording (r2 still in flight). The RKLLM
+generator initially collected 129 ids because the FINISH callback repeated the final token - the
+verifier fixed the source (sha256 `458be513...`), and all statistics above use the first 128 ids;
+the formal scorer truncates to the protocol window anyway.
+
+**Status: speed-positive / quality-not-parity. GO on speed, NO-GO on quality parity.** Do not ship
+as parity; do not mint a new reference; do not run the soak as a quality reference. The verifier
+accepts npu-fuse's recommendation to **close the lever**: keep the measured speed result documented,
+revert to the shipped exact-FP32 attention, and pursue the bit-exact prefill margins (QUANT_REUSE
+-11 ms; VALUE_ROWMAJOR/INT8_ROW_FOLD ~-35 ms; row-paired attention kernel -95 ms) and/or host-side
+targets. The double-fp16 expansion LHS fix is a low-ceiling option only if the Lead reopens quality
+work; the CPU_EMU teacher-forced capture stays documentation-only. Cross-record:
+`wiring/gate/debug/FINAL_VERDICT_task26.md` sha256 `a4c1c377...`; the QUALIFICATION v2 quality
+criterion is **superseded on quality** - the FP16 lever meets neither the envelope-calibrated A3
+(GREY) nor competitor parity (degenerate). Frozen tree untouched, 12/12; no classification or
+reference minted from the FP16 build.

@@ -23,7 +23,8 @@ static int callback(RKLLMResult *result, void *, LLMCallState state) {
         if (result->token_id >= 0) g_ids.push_back(result->token_id);
         if (result->text) g_text += result->text;
     } else if (state == RKLLM_RUN_FINISH) {
-        if (result->token_id >= 0) g_ids.push_back(result->token_id);
+        // Do not append result->token_id here: some runtimes repeat the last generated token in the
+        // FINISH callback, which produced 129 ids for new_tokens=128 on the r1_wikitext run.
         if (result->text) g_text += result->text;
     } else if (state == RKLLM_RUN_ERROR) {
         g_rc = 1;

@@ -236,3 +236,14 @@ FAITHFUL-CLASS iff aggregate d_max <= 0.5, |mean dNLL| <= 0.05 nats, top-1 agree
 REVIEW. Faithful => precision-limited (speed-positive/quality-not-parity; optional double-fp16
 expansion fix only if parity fails); REVIEW => one more precision-oriented wiring fix attempt.
 Competitor parity remains decisive for quality wording. No classification/reference recorded.
+
+### FINAL QUALITY RECORD (2026-11-10 20:10) - FP16 prefill lever CLOSED: speed-positive, quality-not-parity
+Verified from `/tmp/minicpm/parity` (r1_wikitext, 128-token continuations): oNPU FP16 build has
+4/128 distinct ids, max run 123, period-1 attractor (0 mismatches); RKLLM W8A8 on the same prompt
+has 36/128 distinct, max run 2, no attractor, and coherent English prose. Speed: TTFT 1333.2 ms
+(win intact). => competitor parity FAILS on quality. Root cause: inherent systematic fp16 rounding
+accumulation in the intended math (device plans certified; FLAGOFF bit-identical; FP32+injected
+noise free-run 64/64 reference ids = iid noise alone insufficient; CPU_EMU also degenerates;
+block-0 rounding-point emulation 2.7e-4). Decision: close the lever - document the speed result,
+revert to exact-FP32 attention, pursue bit-exact prefill margins; do NOT mint a reference or soak
+the FP16 build as quality. `FINAL_VERDICT_task26.md` sha a4c1c377...; amendment §12.
