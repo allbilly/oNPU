@@ -139,6 +139,15 @@ arithmetic (removed budget 553.0+255.7+27.0 = 835.7 ms):
   `fcd7b06a`. Binding rule for the deferred swap: the post-window `logs/tests.log` must
   contain the test file sha256 + exact command + tree sha + pytest summary, and the
   manifest must pin that same hash before minting it.
+  **MANIFEST v3 accepted** (2026-11-10 17:24): the final clean set is 12/12 sha256-verified,
+  and both debug strips were independently reproduced from `pre-clean/<file>.measured` - the
+  stored diffs are byte-identical to the actual file deltas (39 lines attn: measured
+  `824ad3e8` -> clean `dce81c87`; 22 lines ops: measured `b04e20e4` -> clean `104c0161`). The
+  strips only remove debug branches/diagnostics and restore the canonical error-message path
+  (ops keeps the same exception on the failure path; attn replaces the env-off debug QK
+  branch with the shipped `_grouped_fp16` call), so the measured 1289.2 ms tree and the
+  minted clean tree differ only on non-shipping code paths. The `pre-clean/` measured copies
+  are kept for audit.
   **exp2 guard bug fixed in this set (audit note):** the original pack `mla_exp2v` fast path had
   no large-|x| guard and produced **84,684 / 655,360 NaN probability elements on the real arm**;
   the integrated fix (Lead-authored guarded fast path + checked slow path, same polynomial,
@@ -341,6 +350,29 @@ exemption is mandatory. The cleaned deliverable tree differs from the measured t
 the documented debug strip; the Lead's confirmation arm is pending. The quality assessment
 is independent of these timing numbers; note the coverage: 1 clean trial, so timing needs
 the paired/soak confirmation before being treated as final.
+
+### 3.6 Gate data hand-off requirements (post-window, before capture runs)
+
+To execute the v2 gate the verifier needs from npu-fuse/Lead, as one bundle (paths + hashes):
+1. **FP32 reference arm:** tree path (same prefill/user stack as the candidate, with
+   `ONPU_ATTN_FP16_NPU` unset) + the exact env/flag list actually used for the candidate.
+2. **FP16 candidate arm:** cleaned tree path (`/home/orangepi/tg-exp-attnnpu` expected) + env
+   list including `ONPU_ATTN_FP16_NPU=1`; same flags as the reference arm except that one, so
+   the logits comparison is apples-to-apples.
+3. **Prompt:** tokens file path and the 64-generated-token configuration (same for both arms).
+4. **Provenance:** build/tree sha256 (the merged manifest hashes are accepted), build
+   identifier, and the exact `capture_logits.py` invocation planned for each arm (JIT=0 eager
+   greedy hook; the native replay path is not used for the gate - no separate native npz
+   exists, as agreed).
+5. **Determinism:** FP16 arm captured **twice** (`fp16.npz` / `fp16b.npz`); the reference arm
+   once is enough.
+6. First FP16 capture only: add `ONPU_MLA_NPU_PACK_CHECK=1` (debug boundedness smoke; off for
+   timing); if it trips, forward the exception text to stream-diag.
+
+Then: `quality_harness.py --logits ref_fp32.npz fp16.npz --v2 --repeat fp16b.npz
+--json-out quality-gate.json`; if NOISE-CONSISTENT and the held-out prompts pass, mint
+`new-reference-fp16-attn.json` from a normal (non-capture) FP16 run and soak with
+`verify_soak_gates.py --profile minicpm3 --ids-ref ...`.
 
 ## 4. Hardware protocol (Lead runs; single-owner, clocks pinned)
 
