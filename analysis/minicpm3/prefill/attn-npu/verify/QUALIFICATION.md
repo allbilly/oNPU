@@ -437,12 +437,41 @@ rc 3) -> tree integrity (line 57, rc 9). Verified the reference-arm pin itself:
 `rockchip_mla_attention.py 6c6ddbe0`, `rockchip.py 9a99f3f6`, `ops_rockchip.py 18c04c1f`,
 `rockchip_replay.py 29a5a701`, `benchmark_inference.py 117b465f`) and the two FP16 wiring files
 are absent from the reference tree, so the FP32 arm is provably the baseline, not a partial
-wiring. `capture_logits.py`/`quality_harness.py` remain bound at `254eb78f`/`f9d6a3fe`.
+wiring. `capture_logits.py` was fixed at 17:38 (new sha256 `0d48850d...`); `quality_harness.py` remains bound at `f9d6a3fe`.
 Candidate tree re-verified **12/12** at 17:32. **Tier-2 ownership confirmed:** npu-fuse owns
 both post-window debug edits (`ONPU_ATTN_DEBUG_INJECT_RMS` in `rockchip_mla_attention.py`,
 `ONPU_ATTN_FP16_NPU_SKIP_LAYERS` in `rockchip_mla_npu_attn.py`; both env-off/byte-identical),
 to be re-audited and hashed before any tier-2 capture. Launch still gated on the Lead's
 "window closed" message + the confirmation-arm result and unchanged-tree statement.
+
+**Hardware capture attempt (17:36-17:37) FAILED in launch plumbing, no data produced.**
+The Lead's three capture invocations exited before the model ran: `/tmp/minicpm/gate/cap_*.log`
+show `capture_logits.py: error: argument --benchmark-flag: expected one argument` (the workaround
+`--benchmark-flag --warmups` is invalid argparse: a value starting with `--` must use the
+`--benchmark-flag=--warmups` form), and the earlier `/tmp/minicpm/final/cap_*.log` show the
+benchmark's own hard rejection `Need prompt, >=2 output tokens, warmup and measured runs` because
+`capture_logits.py`'s default `BENCH_FLAGS` ended with `--warmups 0` while
+`benchmark_inference` requires `warmups>=1` and `runs>=1`. No npz exists and nothing is running.
+**Fix applied** (this file was not used by any live process; no capture data existed, so the hash
+rebind is safe): default is now `--warmups 1`, and the `--benchmark-flag` help documents the `=`
+form. New `capture_logits.py` sha256
+**`0d48850d7977999828e4eabfcc5dc1167b3402749afefd3dcaded16a9e1a7a56`**; `quality_harness.py`
+unchanged at `f9d6a3fe...`. The gate bundle's recorded capture-script hash is stale and will be
+re-issued by npu-fuse; the gate script itself needs no change (it does not verify the capture
+script hash at runtime, only the candidate tree).
+
+**Explicit acceptance statement (pre-registered, answers the Lead's question):** under the
+authorized FP16-attention basis, a changed `generated_ids` sequence **alone is NOT a quality
+failure**. If the v2 classification is **NOISE-CONSISTENT** on the reference prompt and on the
+3 held-out prompts (Q4 sim bound satisfied, determinism bit-identical), the sweep proceeds to
+record the new reference and the `--ids-ref` soak **even though ids differ**. The decisive
+first-token question is D3: the reference margin `m[0]` at the flipped step - `m[0]<=0.5` =
+noise-consistent, `0.5<m[0]<=1.0` = GREY (tier 2), `m[0]>1.0` = BUG. Only a BUG classification
+(or a failed held-out prompt) stops the lever.
+
+**Capture-cost note:** each arm does a full model prepare (~50 s) plus the eager JIT=0
+prefill/decode; the Lead measured ~2 min per capture, so three captures are ~6 min total - no
+budget issue.
 
 **stream-diag canonical validation script: CLOSED.** All four requested fixes verified
 (`WINDOW_CLOSED=1` guard exercised -> refusal rc=2 with zero kernels run and no lock touched;

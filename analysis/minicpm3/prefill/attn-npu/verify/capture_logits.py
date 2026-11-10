@@ -48,7 +48,7 @@ BENCH_FLAGS = [
     "--cpu-norm", "--split-down", "--cpu-pool", "--cpu-prefill-pool", "--cpu-fast-softmax",
     "--cache-cleaning", "--wake-helper", "--cpu-mla-weights", "--cpu-mla-attention",
     "--cpu-mla-projections", "--cpu-mla-pack-once", "--cpu-mla-decode-pool",
-    "--trim-preparation-cache", "--fused-swiglu-ffn", "--fused-swiglu-decode", "--warmups", "0",
+    "--trim-preparation-cache", "--fused-swiglu-ffn", "--fused-swiglu-decode", "--warmups", "1",
 ]
 
 
@@ -61,7 +61,10 @@ def main() -> int:
     ap.add_argument("--runs", type=int, default=1)
     ap.add_argument("--out", required=True)
     ap.add_argument("--extra-env", action="append", default=[], metavar="K=V")
-    ap.add_argument("--benchmark-flag", action="append", default=[], help="extra benchmark CLI flag(s)")
+    ap.add_argument("--benchmark-flag", action="append", default=[],
+                  help="extra benchmark CLI flag(s); for flags that take a value use the '=' form, "
+                       "e.g. --benchmark-flag=--warmups --benchmark-flag=2 (argparse treats a bare '--opt' "
+                       "as option, not value)")
     ap.add_argument("--report", default=None, help="benchmark report path (ids are read from it)")
     args = ap.parse_args()
     tree = Path(args.tree).resolve()
