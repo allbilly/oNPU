@@ -106,6 +106,22 @@ arithmetic (removed budget 553.0+255.7+27.0 = 835.7 ms):
   -112 ms and fail the bar). Re-derived pessimistic (host x1.1, NPU x1.3):
   `-835.7 + 350.2 + 166.4 + 16 = -303 ms` -> still passes by 1.5x. npu-fuse should
   re-base the report's pessimistic column this way.
+* **ABI 9/10 nuance (verified in the staged wiring, `wiring/mine/files/.../rockchip_mla_npu_attn.py`):**
+  the staged MLA attention module calls `_grouped_fp16()`, which passes
+  `validate_finite=False` when the (stream-diag) `grouped_matmul` ABI patch is present and
+  `static_rhs=True` for the two expansions -> expansions ABI 9 (static row-major, no
+  weight scan), QK/PV ABI 10 (dynamic row-major, no scans). On that wired arm the +16 ms
+  scan term is **not** paid, so the expected delta is `-373.4 + 16 = **-389 ms**`; -373 is
+  deliberately retained as the conservative headline (it applies if the ABI patch is
+  missing or the expansions fall back to the dynamic scan path). Note the dependency:
+  without stream-diag's `validate_finite` kwarg, `_grouped_fp16` **raises TypeError for
+  QK/PV** (only the expansions have a scan-paying fallback), i.e. the MLA wiring cannot
+  run on the unpatched tree - the hardware build must contain the ABI patch too.
+* **ABI 10 risk to record in the report:** the no-scan variant trusts the in-graph pack
+  kernels to produce finite operands; a non-finite value would propagate silently instead
+  of being rejected by the replay finite-check. The quality gate (Q2/Q4) and a finite-
+  check smoke test on the pack outputs cover the practical risk; it should still be
+  documented as an assumption of ABI 10.
 
 ### 1.5b Provenance of the measured primitives - VERIFIED (red flag #1 resolved)
 
@@ -268,9 +284,26 @@ JIT=0 taskset -c 4-7 ... capture_logits.py --tree <fp16 tree> \
 /home/orangepi/tinygrad/.venv/bin/python \
   /home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/verify/quality_harness.py \
   --logits /tmp/ref_fp32.npz /tmp/fp16.npz
-# 4) held-out prompts: rerun 1-3 with the tokens file shifted; compare per-prompt margins
-# 5) if accepted: record new-reference-fp16-attn.json, then the cold-start soak + verify_soak_gates --ids-ref
+# 4) capture-mechanism cross-check (acceptance step (d), only if the native capture is merged):
+#    same FP16 build, same prompt/flags: one native --logits-out run and one JIT=0
+#    capture_logits.py run, then
+/home/orangepi/tinygrad/.venv/bin/python   /home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/verify/crosscheck_capture.py   /tmp/minicpm/native.trial0.npz /tmp/minicpm/eager.npz
+#    requires max|dlogit| == 0 and ids equal; PASS -> native becomes protocol of record
+#    (drop JIT=0). The check must run on MiniCPM3 itself: the tiny-model test cannot
+#    exercise the MLA geometry gate. If it fails, send the mismatch rows/max|d| to
+#    stream-diag (likely graph-variant, not numerics).
+# 5) held-out prompts: rerun 1-3 with the tokens file shifted; compare per-prompt margins
+# 6) if accepted: record new-reference-fp16-attn.json, then the cold-start soak + verify_soak_gates --ids-ref
 ```
+**Capture-only patch audited (per my request).** `../wiring/stream/logits-capture/capture-only/`
+contains exactly 3 diffs / 94 lines against the clean `tg-exp-stream`: model.py 2 hunks
+(two `TinyJit(self.logits)` taps + env-gated generate branch), rockchip.py 1 hunk (append
+the two logits taps to the existing `in_phase` list), benchmark_inference.py 3 hunks
+(`--logits-out` flag, env set, per-measured-trial npz write). No projection-phase / ABI
+9/10 content; README explicitly documents the static-prefill-variant replacement and the
+timing warning. Flag OFF: two never-called TinyJit attributes + two no-op `in_phase`
+iterations. This is the patch to merge/validate; the older combined `files/` is a snapshot.
+
 **Preferred once validated: stream-diag's native capture.** A text-complete patch in
 `../wiring/stream/logits-capture/` (README + 3 diffs) adds `--logits-out <prefix>` to
 `benchmark_inference.py`: it keeps the JIT/replay path, wraps `TinyJit(self.logits)` in the
