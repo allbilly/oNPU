@@ -757,3 +757,27 @@ logs/run_canonical_validation.sh` -> 41 passed, 5 skipped, 23 subtests passed, `
 `fcd7b06a...` (16,637 B), `manifest_pin_required fcd7b06a...`; host pack bench 3.859 ms/layer
 (239.3/prefill). This satisfies the deferred-test swap evidence for npu-fuse/stream-diag; the
 Lead still approves the swap.
+
+## 7. Lead decisions at session close (2026-11-10 18:09) - recorded
+
+1. **Test-file swap: APPROVED for the NEXT mint only.** The current frozen 12-file set stays
+   exactly as measured (test file `f457bf81...`) so the 1305.4 ms result remains byte-traceable;
+   **no re-mint now**. When the FP16 attention fix re-manifests, pin the canonical test file
+   `fcd7b06a...` (16,637 B) and attach the canonical-validation log as its binding evidence:
+   41 passed / 5 skipped / 23 subtests / `pytest_rc: 0`, `tree_digest 1849f8c9...`,
+   `wiring/stream/logs/tests.log`, host pack bench 3.859 ms/layer.
+2. **Reference capture reusable**: `ref_fp32.norm.npz` sha256 `afdc0ff8...`, ids = the
+   recorded reference. Next session needs only **two FP16 captures** (~6-10 min each at JIT=0),
+   **without PACK_CHECK**; boundedness via the offline pack-finite test +
+   post-hoc `np.isfinite(logits).all()`.
+3. **Degenerate-ids reading accepted** (period-3 attractor after token 2 = implementation bug,
+   not fp16 noise). v2 is run **as a diagnostic only** (record aggregates + D3 `m[0]`) until a
+   fixed build is NOISE-CONSISTENT on the reference prompt and the 3 held-out prompts; only
+   then mint the new reference and run the `--ids-ref` soak.
+4. **Debug order forwarded to npu-fuse** as given: (i) expansion orientation vs
+   `attn_k_b`/`attn_v_b` semantics; (ii) QK/PV ABI n/k assignment; (iii) softmax mask/scale;
+   (iv) output unpack ordering. **Tier-2 stays frozen and re-audited** for the fixed-build
+   diagnostic: T2a `960472ad...`, T2b `b4317477...` (staged doc `77d5ec9d...`); any edit
+   requires a fresh verifier re-audit before use.
+5. No further work this session; box free, window closed, runtime set frozen/unchanged
+   (`dd00c63...`/`dce81c87...`).
