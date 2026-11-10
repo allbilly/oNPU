@@ -51,6 +51,14 @@ distinguishable from noise**, contrary to the label-arithmetic expectation of ~�
 kept because it is provably bit-exact and removes 124 launches + 124 uploads, but no ms are claimed
 for it.
 
+**Profile-level effect of the fold (measured, not inferred):** the per-label prefill profile shows
+`CPU:rockchip_quantize` **562 → 438 calls** and **57.9 → 46.2 ms** with `ONPU_PREFILL_QUANT_SHARE=1`
+(124 duplicate launches removed exactly as designed), and the prefill label sum 1566 → 1556 ms.
+That is a real −11 ms of host time at the label level; it is simply below the ±10 % window noise
+of the end-to-end TTFT, which is why no TTFT-based ms are claimed for the fold. The fold therefore
+belongs in the qualified bit-exact set (bit-exact + measurably reduces host work), and the honest
+statement is "−11 ms host, end-to-end within noise".
+
 Session variance warning: local RKLLM prefill measured in the same session moved from median
 1447.3 ms (7-run cohort, first window) to median 1580.0 ms (5-run cohort, later window) and the oNPU
 flags-OFF baseline moved 1691.7 → 1736.8/1773.2 ms — the box drifts ±10 % between windows. A final
