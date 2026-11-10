@@ -136,7 +136,7 @@ prefill) if a future model ever needs precision at that layer.
 
 | # | milestone | effort | acceptance |
 |---|---|---|---|
-| M1 | Bit-exact MiniCPM3 prefill margin. **Progress (round 18): row-fold + value-row-major + row-paired attention qualified: 1691.7 → 1576.8 ms, ids bit-exact (`analysis/minicpm3/prefill/bit-exact-b1/`).** Remaining ≈115 ms: residual fuse (bit-exactness fix), structural q_a/kv_a quantize share, swiglu pack fusion, further attention/projection tuning | 1-2 more sessions | prefill ≤1.4616 s vs RKLLM (fair, bit-exact); soak PASS |
+| M1 | Bit-exact MiniCPM3 prefill margin. **Progress (round 18): row-fold + value-row-major + row-paired attention qualified (`bit-exact-b1/`; clean-tree baseline 1736.8/1773.2 → 1576.8/1581.8/1601.7 ms, all ids bit-exact) and the structural q_a/kv_a quantize share qualified but within noise (`bit-exact-b2/`). Session variance ±10 % (RKLLM median moved 1447→1580 ms between windows) ⇒ paired 55 °C soak required.** Remaining levers: residual fold (exactness diagnosis), fused-attention components qk 239/pv 147/softmax 126 ms, projection 259 ms, swiglu pack 77 ms | 1-2 more sessions | prefill ≤1.4616 s vs RKLLM (fair, bit-exact); soak PASS |
 | M2 | Lever library + autotuner skeleton + model registry + onboarding runbook; replay 3 models | 1-2 sessions | 3 models reproduce ±1 %; unseen model ≥ vendor decode ≤1 day |
 | M3 | Batched decode backend (N caches, masks, batched int8 plans) | 2-3 sessions | per-sequence ids bit-exact; ≥2-3× throughput at N=4 |
 | M4 | Beam search on top of M3 | 1 session | quality/speed curve; serving-mode numbers |
