@@ -16,6 +16,30 @@ Checked during skill creation on October 29, 2026. Expand `~` for the actual use
 
 `M` is shorthand in this document, not an environment variable automatically set by the skill.
 
+## November 10 (session 4): MiniCPM3-4B decode wins too — head-blocked MLA kernels
+
+soak-minicpm3-hb-v1 (55 °C cold start, n=3 pairs x3 trials, 64 tokens, every arm
+at 55 °C, all 64 ids bit-exact, gate checker PASS): oNPU **6.0195 tok/s /
+166.1 ms** vs local RKLLM **5.8260 / 171.6 ms**, paired median **1.0389
+(+3.89%)**, pairs 1.0686 / 1.0191 / 1.0389, decode gap -5.5 ms/token, 312
+submits/token (from 438). Trajectory: recorded 5.3807 -> 5.87 (parity) -> 6.02.
+
+The flip lever was the CPU MLA host path (27.2 ms/token). Both dot kernels
+re-read their shared operand once per head: qk re-read the packed K block for
+each of 40 heads, pv the latent-cache row. The opt-in `ONPU_MLA_HEAD_BLOCK=4`
+path loads the shared operand once for four heads with 16 (qk) / 8 (pv) explicit
+accumulators that keep every output's ascending-c / ascending-key order, so it
+is bit-exact by construction (confirmed by the soak's 64-id gate). Measured: qk
+8.09 -> 7.46, pv 8.07 -> **4.11** (pv is load-bound and nearly halves; qk is
+closer to the FMA roofline), CPU total 29.67 -> **25.12 ms/token**.
+
+All three tracked models now win decode: LFM2.5-VL (both phases), ChatGLM3-6B
+(prefill 1.09x, decode soak-v18 +1.15%), MiniCPM3-4B (decode +3.89%). The only
+open phase is **MiniCPM3 prefill (-22.0% TTFT)**, structurally blocked host-side
+(NPU prefill phase 1486.3 ms >= RKLLM's whole 1461.6 ms); see
+`analysis/minicpm3/prefill/PREFILL_BUDGET.md` §6. Evidence:
+`analysis/session3/minicpm3-hb-soak/`, `analysis/minicpm3/mla-head-block/`.
+
 ## November 10: ChatGLM3-6B decode qualifies — one model remains (MiniCPM3-4B)
 
 **Result.** soak-v18 (55 °C cold start, n=3 pairs, 5 trials, 64 output tokens,

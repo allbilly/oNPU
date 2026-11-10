@@ -7,13 +7,15 @@ description: Optimize and qualify oNPU/tinygrad inference on RK3588 against RKLL
 
 Produce a measured improvement in complete inference requests at comparable output quality. A register match, faster matrix kernel, successful model load, or single best timing is an intermediate result, not completion. Never manufacture a win or promise that every model must beat RKLLM.
 
-**Current local status (2026-11-10): ChatGLM3-6B decode now beats local RKLLM
-bit-exactly (soak-v18: 5.1212 vs 5.0630 tok/s, +1.15%, all pairs ahead, gate
-checker PASS; the decisive lever was block-major weight placement removing 107 of
-111 IOMMU domain switches/token). LFM2.5-VL wins both phases and ChatGLM prefill
-already won. **One tracked model remains: MiniCPM3-4B, behind in both phases**
-(best cohorts: prefill 2300–2413 ms vs RKLLM 1461.6; decode 5.309–5.342 vs 5.785
-tok/s). See `~/oNPU/progress.md`, `~/oNPU/benchmark.md` and the local evidence map
+**Current local status (2026-11-10): all three tracked models are now FASTER
+than local RKLLM in decode.** ChatGLM3-6B decode: soak-v18 5.1212 vs 5.0630
+tok/s (+1.15%, gate PASS), decisive lever block-major weight placement (111 -> 4
+IOMMU switches/token). MiniCPM3-4B decode: soak-minicpm3-hb-v1 6.0195 vs 5.8260
+tok/s (+3.89%, gate PASS), decisive lever head-blocked MLA qk/pv kernels
+(ONPU_MLA_HEAD_BLOCK=4). LFM2.5-VL wins both phases and ChatGLM prefill already
+won. **The only remaining phase is MiniCPM3 prefill (-22.0% TTFT)**, which cannot
+be closed host-side (NPU prefill phase 1486.3 ms >= RKLLM's whole 1461.6 ms);
+only SDK-style M128/A16-C4 tiling for k=2560/4096/2304 (multi-week) remains. See `~/oNPU/progress.md`, `~/oNPU/benchmark.md` and the local evidence map
 before proposing work; do not re-litigate the qualified models.
 
 Preserve the product objective: OpenCL GPU first, optional NPU when it improves prefill or decode, and concurrent residency of a GPU model and a different small NPU model. Pick the fastest qualified placement for the model and workload; do not force all operations onto the NPU.
@@ -153,7 +155,7 @@ What to look for, in the order it paid off:
 
 - **Scalar-per-lane work that should be `float4`.** An elementwise kernel that loops four lanes explicitly with a separate `alu` chain per lane is the signature; the generated sigmoid did exactly that, with three NaN/Inf select chains repeated per lane. Replacing it with a vectorisable helper took that FFN activation from 4.661 ms/token to 2.061 (net +1.20%), and the same defect in the Q8 embedding dequant took 2.696 → 0.005 ms. **Two of the five decode wins were this one pattern.**
 - **Redundant IEEE predicate chains.** Generated code often repeats `nan`/`±inf` checks per lane in a single long dependency chain. A range-guarded fast path that falls back to the checked body is bit-exact — but **test the fallback range**, not just typical inputs, because the guard only engages outside a threshold. (+0.47%, `ONPU_EXP2_FAST_PATH`.)
-- **Shapes re-read more times than necessary.** A grouped-query attention loop that re-read each KV row once per query head instead of once per KV head cost 16× the KV traffic. The gate capped `heads//kv_heads` at 8 and ChatGLM needs 16, so the fused path never ran; raising the cap was +2.43%.
+- **Shapes re-read more times than necessary.** A grouped-query attention loop that re-read each KV row once per query head instead of once per KV head cost 16× the KV traffic. The gate capped `heads//kv_heads` at 8 and ChatGLM needs 16, so the fused path never ran; raising the cap was +2.43%. The same pattern won MiniCPM3-4B decode: its CPU MLA qk/pv kernels re-read the shared packed-K block / latent-cache row once per head (40 heads = 40× traffic). A head-blocked variant that loads the shared operand once for four heads (16 accumulators for qk, 8 for pv, each output keeping its ascending-c/key order so it stays bit-exact) cut pv 8.07 -> 4.11 ms/token and qk 8.09 -> 7.46, flipping the model from parity to a +3.89% decode win. Look for "shared operand reloaded inside a per-head loop" in any CPU dot kernel.
 - **Follow the dispatch, do not assume it.** A flag can be a no-op because the code path it guards is never entered. Trace which `enabled()`/`__call__` actually runs — three separate gates held ChatGLM's decode on a scalar path, and a "fused" class was constructed yet never called. Confirm the targeted kernel's label actually changes before believing a measurement.
 
 ### Threads: a spinning idle worker is worse than no worker
