@@ -508,6 +508,22 @@ changes the FP32-arm logits (guards the `mark_zero_tail`/`_zeroed` recovery inte
 exclude `tier2/files/__pycache__` and `.ruff_cache` from the staged delivery (hygiene; not in
 the hashed files).
 
+**Second capture-harness bug found while the retry is live (17:46): warmup rows pollute the
+npz.** With the fixed `--warmups 1` default the benchmark runs one warmup trial before the
+measured trial, and the greedy hook fires for every generate call, so the old save path
+(`np.stack(captured)`) would write `(2*tokens, vocab)` rows and read `ids` from
+`trials[0]` (the warmup trial). Fixed `capture_logits.py` now keeps only the measured trial
+(`_select_measured_rows`, trailing `--tokens` rows) and takes the ids from the non-warmup
+trial (`_measured_ids`); self-tested (select 3/8 -> [5,6,7]; 8/8 unchanged; 0 -> unchanged;
+measured-ids picks the non-warmup row; empty trials -> None). New sha256 **`a87ef7d9...`**
+(supersedes `0d48850d...`). The Lead's live reference run was launched with the previous
+script, so its `ref_fp32.npz` will contain 128 rows: on completion either (a) normalize it
+(verify the warmup and measured halves are bit-identical, then keep the last `--tokens` rows
+and take ids from the measured trial; documented in the log), or (b) rerun the reference arm
+with the fixed script - prefer (a) if the halves match, otherwise (b). The two FP16 arms must
+use the fixed script (`a87ef7d9...`); the gate bundle capture-script hash needs a third
+revision from npu-fuse for completeness.
+
 **Tier-2 re-audit after the T2a fix (17:45): PASS - ready for a GREY contingency.** The fixed
 staged files were re-verified on disk: `STAGED_TIER2.md 77d5ec9d...`, T2a
 `rockchip_mla_attention.py 960472ad...` (supersedes `c0a5b26c...`), T2b

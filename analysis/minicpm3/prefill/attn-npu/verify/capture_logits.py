@@ -52,6 +52,32 @@ BENCH_FLAGS = [
 ]
 
 
+def _select_measured_rows(captured: list[np.ndarray], tokens: int) -> list[np.ndarray]:
+  """Keep only the measured trial's rows.
+
+  benchmark_inference runs `--warmups` warmup trials before the single measured trial and the
+  greedy hook fires for every generate call in every trial, so with the required warmups>=1 the
+  raw list holds warmup_rows + measured_rows (in trial order). The measured trial is the last
+  one, hence the trailing `tokens` rows. (The earlier version saved the whole list and would
+  have produced a (2*tokens, vocab) npz.)
+  """
+  if tokens <= 0 or not captured: return captured
+  return captured[-tokens:] if len(captured) > tokens else captured
+
+
+def _measured_ids(report: Path) -> np.ndarray | None:
+  """Generated ids of the measured (non-warmup) trial, if the report already has trials."""
+  if not report.is_file(): return None
+  try:
+    trials = json.loads(report.read_text()).get("trials", [])
+    measured = [t for t in trials if not t.get("warmup", False)]
+    pick = (measured or trials or [None])[-1]
+    if pick is None or "generated_ids" not in pick: return None
+    return np.asarray(pick["generated_ids"], dtype=np.int32)
+  except Exception:
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--tree", required=True)
@@ -107,15 +133,14 @@ def main() -> int:
     if not captured:
         print("ERROR: no greedy logits captured (greedy path not taken or JIT still active)", file=sys.stderr)
         return 2
-    logits = np.stack(captured, axis=0).astype(np.float32)
-    ids = None
-    if report.is_file():
-        try:
-            ids = np.asarray(json.loads(report.read_text())["trials"][0]["generated_ids"], dtype=np.int32)
-        except Exception:
-            ids = None
+    rows = _select_measured_rows(captured, args.tokens)
+    if len(rows) != args.tokens:
+        print(f"WARNING: captured {len(captured)} greedy-logit rows, expected {args.tokens} "
+              f"measured rows (warmup rows included?); saving {len(rows)}", file=sys.stderr)
+    logits = np.stack(rows, axis=0).astype(np.float32)
+    ids = _measured_ids(report)
     np.savez(out, logits=logits, ids=ids if ids is not None else np.zeros(0, dtype=np.int32))
-    print(f"captured {logits.shape[0]} greedy-logit rows of vocab {logits.shape[1]} -> {out}")
+    print(f"captured {len(captured)} raw rows, saved {logits.shape[0]} measured rows of vocab {logits.shape[1]} -> {out}")
     print(f"ids from report: {None if ids is None else ids.tolist()[:8]}...")
     return 0
 
