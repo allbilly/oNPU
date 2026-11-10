@@ -434,11 +434,11 @@ was not run to completion (it needs FP32 32-token teacher-forced captures for bo
 qualitative divergence at r1 is decisive for the quality wording (r2 still in flight). The RKLLM
 generator initially collected 129 ids because the FINISH callback repeated the final token - the
 verifier fixed the source (sha256 `458be513...`), and all statistics above use the first 128 ids;
-the formal scorer truncates to the protocol window anyway. **r2_wikitext oNPU reproduces the same
-failure** (both warmup trials: 128 ids, distinct 4, max run 123, identical head
-`[1496,59320,72,72,72,73440,...]`) -> the period-1 attractor is prompt-independent; r2 RKLLM was
-still pending at close, so the recorded parity verdict rests on r1 (decisive) with r2 as
-corroboration of the oNPU failure.
+the formal scorer truncates to the protocol window anyway. **r2_wikitext completes the pair (Lead, 20:12):** oNPU 128 ids, distinct **4**, max run **123**,
+identical head `[1496,59320,72,72,72,73440,...]` -> the period-1 attractor is prompt-independent;
+RKLLM r2 128 ids, distinct **14**, max run **1**, no single-token attractor (text is repetitive
+phrasing - "The poems from the period are ..." - but structurally coherent). The r1 pair remains
+decisive; r2 corroborates both the oNPU failure and the competitor's non-degeneracy.
 
 **Status: speed-positive / quality-not-parity. GO on speed, NO-GO on quality parity.** Do not ship
 as parity; do not mint a new reference; do not run the soak as a quality reference. The verifier
@@ -453,3 +453,18 @@ changed); the QUALIFICATION v2 quality
 criterion is **superseded on quality** - the FP16 lever meets neither the envelope-calibrated A3
 (GREY) nor competitor parity (degenerate). Frozen tree untouched, 12/12; no classification or
 reference minted from the FP16 build.
+
+
+## 13. FINAL CLOSURE (2026-11-10 20:15) - TASK-29 CLOSED
+
+The Lead has confirmed the close and committed the final docs (`~/oNPU` commit `3ecfbfb`:
+`benchmark.md` MiniCPM3-prefill CUT record, `progress.md` §10, and the attn-npu
+`wiring/merged/MANIFEST.md` status CLOSED/CUT; the 12-file FP16 patch set stays default-OFF as a
+documented provable-negative). **No formal 0.05-nat NLL band is required** - the r1 qualitative
+divergence (and r2 corroboration) is decisive; the 32-token scoring captures are skipped. The
+verifier-side authoritative gate files are hereby FINAL: `QUALIFICATION.md`,
+`QUALITY_STATUS_20261110.md`, `FIX_GATE_v2_1_AMENDMENT.md` (this document), plus the evidence
+artifacts (`FINAL_VERDICT_task26.md` sha `9975c958...`, `FINAL_STAGE_ANSWER.md`, parity captures,
+`ref/ref_fp32.norm.npz`, `ref/ref_ids16.json`). **Record: speed-positive / quality-not-parity;
+GO on speed, NO-GO on quality; lever closed; exact-FP32 attention retained; no reference or
+quality soak minted.** Task-29 closed; no further changes to the gate files.

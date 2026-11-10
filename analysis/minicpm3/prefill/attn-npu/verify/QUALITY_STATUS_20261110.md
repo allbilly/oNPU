@@ -254,3 +254,14 @@ the FP16 build as quality. `FINAL_VERDICT_task26.md` sha a4c1c377...; amendment 
 warmup trials: 128 ids, distinct 4, max run 123, same head `[1496,59320,72,72,72,73440,...]`), so
 the period-1 attractor is prompt-independent; r2 RKLLM was pending at close, leaving r1 as the
 decisive parity result with r2 corroborating the oNPU failure.
+
+### TASK-29 CLOSED - FINAL RECORD (2026-11-10 20:15)
+Lead confirmed the close and committed final docs (`~/oNPU` commit `3ecfbfb`: benchmark.md
+MiniCPM3-prefill CUT record, progress.md §10, MANIFEST CLOSED/CUT; patch set default-OFF as a
+documented provable-negative). Full r2 pair measured: oNPU 4 distinct/128, max run 123, period-1
+attractor (prompt-independent); RKLLM r2 14 distinct/128, max run 1, no attractor (repetitive but
+coherent prose). r1 pair remains decisive; r2 corroborates. No formal 0.05-nat NLL band (skipped by
+Lead decision - qualitative divergence decisive). **FINAL: speed-positive / quality-not-parity;
+lever closed; exact-FP32 attention retained; no reference or quality soak minted.** The verifier
+gate files (QUALIFICATION.md, QUALITY_STATUS_20261110.md, FIX_GATE_v2_1_AMENDMENT.md) are FINAL;
+no further changes. Task-29 closed.
