@@ -1,0 +1,97 @@
+{
+ "out": "/home/orangepi/oNPU/analysis/minicpm3/prefill/soak-prefill-paired-20261110-222655",
+ "pairs": [
+  {
+   "pair": 1,
+   "ttft_onpu": 1570.4147369833663,
+   "ttft_rkllm": 1704.64,
+   "delta": -134.2252630166338,
+   "ratio": 0.921258879871038,
+   "ids_ok": true,
+   "onpu_start": 56,
+   "rkllm_start": 56,
+   "accepted": true,
+   "npu_800": true,
+   "rk_prefill_ms": 1704.373,
+   "decode_tps": 6.1134301569025675
+  },
+  {
+   "pair": 2,
+   "ttft_onpu": 1573.9319089916535,
+   "ttft_rkllm": 1425.103,
+   "delta": 148.8289089916534,
+   "ratio": 1.1044337910955584,
+   "ids_ok": true,
+   "onpu_start": 56,
+   "rkllm_start": 56,
+   "accepted": true,
+   "npu_800": true,
+   "rk_prefill_ms": 1424.84,
+   "decode_tps": 6.102728046523573
+  },
+  {
+   "pair": 3,
+   "ttft_onpu": 1575.2610299969092,
+   "ttft_rkllm": 1470.557,
+   "delta": 104.70402999690918,
+   "ratio": 1.0712002526912654,
+   "ids_ok": true,
+   "onpu_start": 56,
+   "rkllm_start": 56,
+   "accepted": true,
+   "npu_800": true,
+   "rk_prefill_ms": 1470.294,
+   "decode_tps": 5.950666729138092
+  },
+  {
+   "pair": 4,
+   "ttft_onpu": 1573.3987219864503,
+   "ttft_rkllm": 1417.265,
+   "delta": 156.13372198645015,
+   "ratio": 1.1101655103219583,
+   "ids_ok": true,
+   "onpu_start": 55,
+   "rkllm_start": 56,
+   "accepted": true,
+   "npu_800": true,
+   "rk_prefill_ms": 1417.001,
+   "decode_tps": 6.024061542994381
+  },
+  {
+   "pair": 5,
+   "ttft_onpu": 1569.9507370009087,
+   "ttft_rkllm": 1415.521,
+   "delta": 154.42973700090874,
+   "ratio": 1.1090974538709837,
+   "ids_ok": true,
+   "onpu_start": 56,
+   "rkllm_start": 56,
+   "accepted": true,
+   "npu_800": true,
+   "rk_prefill_ms": 1415.258,
+   "decode_tps": 6.124646527190101
+  }
+ ],
+ "accepted": [
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "n_accepted": 5,
+ "median_delta_ms": 148.8289089916534,
+ "median_ratio": 1.1044337910955584,
+ "sign_test": "1/5",
+ "binomial_p": 0.375,
+ "delta_ci95": [
+  -134.2252630166338,
+  156.13372198645015
+ ],
+ "ratio_ci95": [
+  0.921258879871038,
+  1.1101655103219583
+ ],
+ "same_bucket_delta_ms": null,
+ "rule": "PARITY/INCONCLUSIVE"
+}

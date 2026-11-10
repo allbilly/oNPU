@@ -1,0 +1,15 @@
+pins:
+69d2b9975f53dd0b29130de8194e0ebd288f1a973997c061b727fe5f53211374  /home/orangepi/oNPU/analysis/minicpm3/recorded_reference.json
+045dee778d566ed85cf95ddce32744d9eb847a3167e8e4f7c9ae1a259c865d47  /home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/staged/w8a8-missing-domains-v1/minicpm3-4b.tokens
+tree:
+4f7230104c7fe7b163b5cc9b35315ede707380920781bbe118c31f5c34890649  /home/orangepi/tg-exp-be-clean/tinygrad/llm/model.py
+d1c004b1d04b9ba6f748ccb744c9eea91ebba67dd74d9f56993cc1905d7d6a3d  /home/orangepi/tg-exp-be-clean/tinygrad/llm/kernels/rockchip_int8.py
+d474a00a29fab363017e6d3ca5ce9c0ab1bb6ee27c0fcf5f9216ee86d58d265f  /home/orangepi/tg-exp-be-clean/tinygrad/llm/kernels/rockchip_mla_attention.c
+b08482321ba5eca411ec24dace3d357dea8b85bf26f2392130ed7d2d322b1985  /home/orangepi/tg-exp-be-clean/tinygrad/llm/kernels/rockchip_mla_attention.py
+d583ffbda50da4eab86bdc36544eeb0598791d4a153861e990c48a4f4c193706  /home/orangepi/tg-exp-be-clean/tinygrad/llm/kernels/rockchip_mla_cpu.c
+0d523aa40cbb5f66bdf03fe91f0a8002632d3f7c5bfb45cc642d27eece330338  /home/orangepi/tg-exp-be-clean/tinygrad/llm/kernels/rockchip_mla_cpu.py
+clocks:
+2256000
+2256000
+1000000000
+2112000000

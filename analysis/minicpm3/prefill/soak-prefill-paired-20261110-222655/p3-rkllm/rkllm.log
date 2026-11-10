@@ -1,0 +1,15 @@
+{
+  "complete": true,
+  "median_prefill_ms": 1470.294,
+  "median_first_token_ms": 1470.557,
+  "median_prefill_tps": 87.057,
+  "median_decode_tps": 5.817,
+  "prefill_proxy_tps": 87.05741844828313,
+  "external_prefill_proxy_tps": 87.04184876886785,
+  "npu_hz_measured": [
+    800000000
+  ],
+  "temperature_measured": [
+    84076
+  ]
+}
