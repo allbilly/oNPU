@@ -707,6 +707,25 @@ measured from a saved artifact.
   76 ms, projection 258 ms, attention 465 ms (issue-bound, most structural ideas measured negative),
   quantize 46 ms.
 
+### Round 6 (2026-11-11 05:00–06:30): pre-registered soak v3 — no win; the real gap is ~108 ms
+
+- Pre-registered a 7-pair ABBA cohort (n+2 pairs over v2) *before* collecting data, with a
+  three-part WIN rule (median Δ < −20 ms AND sign ≥ 6/7 AND CI upper bound < 0).
+- Result: 6 accepted pairs, **median Δ +111.0 ms**, ratio 1.0782, sign 1/6, CI [−22.9, +229.9]
+  ⇒ PARITY/INCONCLUSIVE. One pair rejected by the 54–56 °C start gate; two pairs (2–3)
+  contaminated by CPU-side teammate compiles/pytest during the arms (self-inflicted protocol
+  violation, documented in the soak README; the post-hoc exclusion sensitivity still says
+  INCONCLUSIVE).
+- **FFN residual fold did not reproduce end-to-end** (−43.7 ms in-window A/B, but paired medians
+  moved only 1552.6 → 1546.8 = −6 ms). Conclusion: single-window A/Bs of ~40 ms are unreliable;
+  only paired soaks count.
+- **RKLLM's fast sub-cohort is 1414–1428 ms**, so the true remaining gap is **≈+108…+120 ms**, not
+  the ~+30 ms the noisy v2 median implied.
+- New bit-exact host lever ready (CPU-verified, projected −25 ms): `ONPU_MLA_PROJ_KPAIR=1` — MLA
+  projection kernel paired-k (16 loads/32 FMLA vs 24/32), 37 % → 62–64 % of the 2.00-FMLA roofline
+  (blocked 57 %), flag-off compiles to a byte-identical object, cross-tree uint32 equality proven.
+  Bundle `analysis/minicpm3/prefill/l1-proj-kpair/`.
+
 ## 10. Session 6 (2026-11-10 evening, MiniCPM3 prefill): FP16 attention lever — measured faster, quality NO-GO, closed
 
 **Objective.** Close the last open benchmark phase (MiniCPM3-4B prefill ≈ −13 % vs

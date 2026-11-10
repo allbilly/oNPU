@@ -73,14 +73,25 @@ claim; neither alone should be reported as "faster than RKLLM".
 2. **RKLLM variance** (49 % spread in soak v2) means a 5-pair cohort cannot resolve a ~10 ms gap;
    a win claim needs 7–9 pairs or a much larger margin.
 
-## D2. Best measured configuration to date (five levers + FFN fold)
+## D2. Best measured configuration to date — soak v3 says NO WIN (pre-registered)
 
-Same-tree A/B in one window (ids 64/64 both): fold ON **1597.1 ms** vs fold OFF 1640.8 ms
-(**−43.7 ms**). The window was ~35 ms slower than the RFCOMBINED window (fused attention
-483–500 vs 465 ms), so the *comparable* figure is the earlier five-lever soak median **1552.6 ms
-minus 43.7 ≈ 1509 ms**. Against RKLLM: best 1417 (+92 slower), v1 median 1425 (+84 slower),
-v2 median 1529 (**−20 faster**). So this configuration **wins only against RKLLM's slower
-sub-cohorts and loses against its best** — not yet a defensible win.
+Soak v3 (`soak3-prefill-paired-20261111-045856`, pre-registered `78f577a` before the first arm,
+7 ABBA pairs, candidate = five levers + FFN fold, all ids 64/64): 6 pairs accepted (one rejected by
+the temperature gate), **median Δ +111.0 ms**, ratio 1.0782, sign 1/6, CI [−22.9, +229.9]
+⇒ **PARITY/INCONCLUSIVE**. Post-hoc sensitivity excluding the two contaminated pairs: median +107.8,
+CI [−74.0, +139.5] ⇒ still inconclusive.
+
+| | oNPU | RKLLM |
+|---|---:|---:|
+| soak v2 (5 levers) median | 1552.6 | 1529.2 |
+| soak v3 (6 levers) median | **1546.8** | 1419.5 (fast sub-cohort 1414–1428) |
+
+Two hard lessons recorded:
+1. **The FFN fold did not reproduce end-to-end**: its same-window A/B was −43.7 ms but the paired
+   medians moved only −6 ms. Single-window A/Bs of ~40 ms on this box are not trustworthy; only
+   paired soaks count.
+2. **The remaining gap is ≈+108…+120 ms to RKLLM's *fast* sub-cohort** (1414.2/1418.3/1420.5 ms),
+   not the ~+30 ms the noisy soak-v2 median suggested.
 
 ## E. What is measured vs what is projected — summary
 
