@@ -1,0 +1,122 @@
+# FIX_GATE v2.1 AMENDMENT - pre-registered post-fix acceptance (2026-11-10 18:52)
+
+**Status: this amendment is the active post-fix gate.** It is written AFTER the valid reference
+capture existed but BEFORE any fixed-build data exists, using only the reference capture and
+stream-diag's margin analysis (independently re-verified below). The original `FIX_GATE.md`
+remains for the record; its **S2/S4/S5 id-agreement criteria are SUPERSEDED** by this document
+(S1/S3/S6/S7 concepts remain, restated as A1/A4/A7). Ids equality was never an acceptance
+criterion for this authorized lever.
+
+## 1. Factual basis (independently verified by the verifier from `verify/ref/ref_fp32.norm.npz`)
+
+Using `diagnostic_v2.step_metrics` (independent math, no shipped-harness import):
+- `argmax(logits) == ids` 64/64; n=64 steps, vocab 73448.
+- **Margins (top1 - top2), steps 0..11**:
+  `1.0138, 5.0311, 4.0669, 0.0706, 2.6616, 1.3407, 0.4229, 1.9345, 2.5023, 3.7478, 0.9987, 0.6917`.
+- **Thinnest 12 (margin, step)**: `(0.0005,50) (0.0034,25) (0.0567,39) (0.0706,3) (0.1131,13)
+  (0.1477,40) (0.1563,23) (0.1978,31) (0.2564,32) (0.4229,6) (0.4448,26) (0.6917,11)`.
+- Steps with margin < 0.5: **11/64** at steps `[3,6,13,23,25,26,31,32,39,40,50]`; median margin
+  **2.0334**; min **0.000549**; max 10.1779. **Step 0 margin = 1.01379** (top1 59320, top2 1544).
+- Correction recorded: an earlier message attributed 0.001/0.003 to steps 0/1 - that was a
+  mis-attribution; the thin margins are mid/late (step 50/25), and step 0 is 1.014.
+- Consequence: after any flip (at a thin-margin step, or at step 0 if the prefill shift is
+  O(1)), greedy autoregression puts the rest of the trajectory on a different path. **Free-
+  running 64-token id agreement therefore conflates trajectory divergence and cannot be a
+  pass/fail criterion** (the broken build's period-3 ids, and a one-block-only fp16 control's
+  57/64 differences, are diagnostics, not verdicts). At the same time, the observed broken arm's
+  token 0 is the reference runner-up with a gap of 1.014, i.e. an **O(1) logit shift on the
+  identical prompt prefix** - far above a naive fp16-class shift (~0.08) - which is exactly the
+  bug signal the amended gate must catch.
+
+## 2. Amended criteria (all pre-registered; acceptance requires A1-A7)
+
+**A1. Per-stage attention error on real operands** (task-27 dump; independent of ids):
+`rel_rms[b] = rms(ctx_fp16[b] - ctx_fp32[b]) / rms(ctx_fp32[b])` over the captured context
+elements (or `max_abs / rms(ctx_fp32)` if only max_abs is dumped), plus per-head/per-row maxima.
+PASS: blocks **0, 1, 61** each in the fp16-class band **2e-4 .. 3e-3**, every dumped block
+`< 1e-2`, and no per-head/per-row `rel_rms` outlier `>= 1e-2` (an O(1) outlier is a bug).
+Report the full per-block table.
+
+**A2. Step-0 / prefill logits on the identical prompt prefix** (no teacher forcing needed - both
+arms see the same 128-token prompt): compare reference row 0 vs the FP16 capture row 0.
+PASS (NOISE band): `d0_max = max_v |Δlogit| <= 2*E.d_step0 + 0.02` **and** top-10 identity.
+BUG: `d0_max > 1.0` (O(1) shift, flips token 0: ref margin 1.014) or `d0_max > 5*E.d_step0` with
+`d0_max > 0.1`. Anything between = GREY. `E` = tier-2a injected-noise envelope (see 4).
+
+**A3. Teacher-forced per-step comparison on the reference token sequence** (the core criterion):
+run the FP16 build with `capture_logits.py --teacher-force verify/ref/ref_ids.json`, which feeds
+the reference ids as input at every step, so captured row k is the logits after prefix
+`ref_ids[:k]` - the identical prefix as reference row k. Metrics: `d_max`, `median_d`,
+`mean_dNLL` (at ref top-1), `max_dNLL`, `mean KL`, `bias_max = max_v |mean_t Δlogit_t,v|`.
+PASS (NOISE): all of `d_max <= 2*E.d_max+0.02`, `median_d <= 2*E.median_d+0.02`,
+`mean_dNLL <= 2*E.mean_dNLL+0.01`, `bias_max <= 2*E.bias_max+0.02`, `d_step0 <=
+2*E.d_step0+0.02`.
+BUG: `d_max > 1.0` or `d_step0 > 1.0` (O(1) shift) or `d_max > 5*E.d_max` with `d_max > 0.1`
+or `bias_max > 5*E.bias_max` with `bias_max > 0.1` or non-finite logits. Otherwise GREY.
+`E` = tier-2a envelope (injected N(0,1.9e-3) on the FP32 path, teacher-forced) - see 4.
+
+**A4. Determinism:** two teacher-forced FP16 captures must be bit-identical in logits (uint32)
+and ids. (Original S3 concept; still valid.)
+
+**A5. Structure metrics:** free-running 64-token FP16 ids: distinct count, max token frequency,
+max run, best small-period attractor. **Diagnostics only - not pass/fail** (trajectory divergence
+is expected to change the ids); recorded for the report and for debug comparisons.
+
+**A6. Held-out prompts (3 x 128 tokens, pre-registered):** per prompt: one FP32 free-running
+capture (gives reference logits + ids) then one FP16 teacher-forced capture on those ids; apply
+the A3 bands/GREY/BUG rules (same global envelope `E`; a per-prompt envelope would be stricter
+but is not required). PASS iff all three NOISE; any BUG -> FAIL; any GREY -> CONDITIONAL
+(Lead sign-off after tier-2).
+
+**A7. Q4 simulation bound unchanged:** attention max error / ref RMS <= 1.0% and downstream INT8
+code mismatch <= 2% (recorded 0.69% / 1.33%) - necessary, not sufficient.
+After A1-A7 PASS: mint the new reference from a normal non-capture run and run the soak
+(`QUALITY_STATUS_20261110.md` §soak; `--ids-ref` mandatory).
+
+## 3. Explicit supersession
+
+Original `FIX_GATE.md` S2 (non-degenerate greedy as pass/fail), S4 (free-running v2
+NOISE-CONSISTENT incl. top-1 agreement thresholds) and S5 (free-running held-out v2) are
+**SUPERSEDED** by the margin evidence above: with a 1.014 step-0 margin and 11/64 thin steps,
+free-running id agreement is not a measure of implementation quality. Ids remain informational
+under the user's authorization ("generated_ids will change on this lever"); quality parity is
+established by A1-A7 + the new recorded reference + the soak.
+
+## 4. Tier-2a envelope and commands (runtime-injection, no tree edit)
+
+The envelope `E` is measured once on the FP32 tree with an injected N(0, 1.9e-3) perturbation on
+the fused prefill attention output (staged tier2a edit equivalent; implemented at runtime in
+`capture_logits.py --inject-attn-rms`, same method `MLAAttention.query_key_softmax_value`,
+deterministic per-call seed, no shipped-tree change):
+
+```
+# ref ids (committed): verify/ref/ref_ids.json  sha256 dadb3420...
+PY=/home/orangepi/tinygrad/.venv/bin/python; V=.../attn-npu/verify
+# 1) envelope arm: FP32 tree, teacher-forced on ref ids, injected 1.9e-3
+JIT=0 taskset -c 4-7 $PY $V/capture_logits.py --tree /home/orangepi/tg-exp-stream \
+  --checkpoint <ckpt> --input <minicpm3-4b.tokens> --tokens 64 \
+  --teacher-force $V/ref/ref_ids.json --inject-attn-rms 1.9e-3 --inject-seed 20261110 \
+  --out /tmp/minicpm/fixgate/env_injected.npz --report /tmp/minicpm/fixgate/env_injected.report.json <WIN_ENV pairs>
+$PY $V/diagnostic_v2.py --ref $V/ref/ref_fp32.norm.npz --envelope-from /tmp/minicpm/fixgate/env_injected.npz \
+  --json-out /tmp/minicpm/fixgate/envelope.json
+# 2) FP16 candidate: free-running once (A2/A5) + teacher-forced twice (A3/A4)
+JIT=0 taskset -c 4-7 $PY $V/capture_logits.py --tree <FIXED_TREE> ... --out .../fp16_free.npz <WIN_ENV + ONPU_ATTN_FP16_NPU=1>
+JIT=0 taskset -c 4-7 $PY $V/capture_logits.py --tree <FIXED_TREE> ... --teacher-force $V/ref/ref_ids.json --out .../fp16_tf1.npz ...
+JIT=0 taskset -c 4-7 $PY $V/capture_logits.py --tree <FIXED_TREE> ... --teacher-force $V/ref/ref_ids.json --out .../fp16_tf2.npz ...
+$PY $V/diagnostic_v2.py --ref $V/ref/ref_fp32.norm.npz --teacher-fp16 .../fp16_tf1.npz \
+  --teacher-repeat .../fp16_tf2.npz --envelope .../envelope.json --json-out .../fix_gate_v2_1.json
+```
+
+## 5. Teacher-forcing runtime plan (answers the runner-scoping question)
+
+`capture_logits.py` **now supports forcing** (`--teacher-force`, sha256
+`2c5a32dbbc52996abd8f2225013cf9a2d32a99b4b256378c01e253ff9d7fb331`): the greedy hook captures
+the row, then returns the forced reference token instead of the argmax, so row k is exactly the
+same-prefix logits and the model never leaves the reference trajectory. Protocol stays **JIT=0
+eager** (the greedy hook only fires per step outside a captured jit; JIT=1 native replay cannot
+per-step-force). Measured runtime from the session: decode ~5.9 s/token at JIT=0 -> 64 forced
+steps ~6.3 min + prefill ~0.5 min = **~7 min per teacher-forced arm** (~6.3 min without prefill
+amortised). Practical budget: envelope 1 + FP16 TF x2 + FP16 free-run 1 + held-out 6 = 10 runs
+~65-75 min of hardware; A2 can reuse the TF run's row 0, so the free-run arm is optional
+(A5 is diagnostics-only), reducing to 9. **First do a 4-token smoke** (`--tokens 4
+--teacher-force <first 4 ids>`) to validate the forcing plumbing in ~40 s before full runs.

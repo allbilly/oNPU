@@ -52,6 +52,36 @@ BENCH_FLAGS = [
 ]
 
 
+def _install_attn_injection(rms: float, seed: int) -> bool:
+  """Runtime equivalent of the staged tier-2a edit (no tree modification).
+
+  Wraps `MLAAttention.query_key_softmax_value` (the fused FP32 CPU prefill attention context
+  used by the winning stack) with a deterministic per-call N(0, rms) field. Only the prefill
+  fused path is wrapped; decode kernels are untouched - matching the staged tier2a edit. Used
+  with --teacher-force on the FP32 tree to create the injected-noise envelope that calibrates
+  the amended gate bands.
+  """
+  import numpy as np
+  from tinygrad import Tensor
+  import tinygrad.llm.kernels.rockchip_mla_attention as mlm
+  cls = getattr(mlm, "MLAAttention", None)
+  if cls is None:
+    return False
+  orig = cls.query_key_softmax_value
+  state = {"n": 0}
+
+  def patched(self, *args, **kwargs):
+    out = orig(self, *args, **kwargs)
+    if out is None:
+      return out
+    rng = np.random.default_rng(seed + state["n"]); state["n"] += 1
+    noise = np.asarray(rng.standard_normal(tuple(out.shape)), dtype=np.float32) * np.float32(rms)
+    return out + Tensor(noise, device=out.device, dtype=out.dtype)
+
+  cls.query_key_softmax_value = patched
+  return True
+
+
 def _select_measured_rows(captured: list[np.ndarray], tokens: int) -> list[np.ndarray]:
   """Keep only the measured trial's rows.
 
@@ -92,6 +122,15 @@ def main() -> int:
                        "e.g. --benchmark-flag=--warmups --benchmark-flag=2 (argparse treats a bare '--opt' "
                        "as option, not value)")
     ap.add_argument("--report", default=None, help="benchmark report path (ids are read from it)")
+    ap.add_argument("--inject-attn-rms", type=float, default=0.0, metavar="RMS",
+                    help="TIER-2a-equivalent envelope control: add deterministic N(0,RMS) noise to the FP32 "
+                         "fused prefill attention output at runtime (no tree edit); use with --teacher-force "
+                         "on the FP32 tree to create the injected-noise envelope")
+    ap.add_argument("--inject-seed", type=int, default=20261110)
+    ap.add_argument("--teacher-force", default=None, metavar="IDS",
+                    help="teacher-forced capture: feed these reference ids (npy/json list, length == --tokens) "
+                         "instead of the model's own argmax, so every captured logit row is comparable to the "
+                         "FP32 reference row at the same step (required for the v2.1 acceptance gate)")
     args = ap.parse_args()
     tree = Path(args.tree).resolve()
     out = Path(args.out)
@@ -108,14 +147,34 @@ def main() -> int:
         print(f"ERROR: {tree} does not look like a benchmark tree", file=sys.stderr)
         return 2
     sys.path.insert(0, str(tree))
+    if args.inject_attn_rms and args.inject_attn_rms > 0:
+        if not _install_attn_injection(args.inject_attn_rms, args.inject_seed):
+            print("ERROR: could not install attention-noise injection", file=sys.stderr)
+            return 2
+        print(f"TIER-2a runtime injection: N(0,{args.inject_attn_rms}) on fused prefill attention, seed {args.inject_seed}")
     import tinygrad.llm.kernels.rockchip_greedy as rg
     captured: list[np.ndarray] = []
+    teacher: list[int] | None = None
+    if args.teacher_force:
+        tp = Path(args.teacher_force)
+        if tp.suffix == ".npy":
+            teacher = [int(v) for v in np.load(tp).reshape(-1)[: args.tokens]]
+        else:
+            teacher = [int(v) for v in json.loads(tp.read_text())[: args.tokens]]
+        if len(teacher) != args.tokens:
+            print(f"ERROR: --teacher-force needs {args.tokens} ids, got {len(teacher)}", file=sys.stderr)
+            return 2
     original = rg.greedy_argmax
 
     def hook(logits):
         arr = np.array(logits.numpy(), copy=True)
         captured.append(arr[-1].copy() if arr.ndim >= 2 else arr.copy())
-        return original(logits)
+        if teacher is None:
+            return original(logits)
+        step = len(captured) - 1
+        forced = teacher[step] if step < len(teacher) else teacher[-1]
+        from tinygrad import Tensor, dtypes
+        return Tensor(np.asarray([[forced]], dtype=np.int32), device=logits.device, dtype=dtypes.int32)
 
     rg.greedy_argmax = hook
     # The tree imports the symbol inside configure(); patch any already-imported copies too.
@@ -139,7 +198,13 @@ def main() -> int:
               f"measured rows (warmup rows included?); saving {len(rows)}", file=sys.stderr)
     logits = np.stack(rows, axis=0).astype(np.float32)
     ids = _measured_ids(report)
-    np.savez(out, logits=logits, ids=ids if ids is not None else np.zeros(0, dtype=np.int32))
+    if teacher is not None:
+        print(f"teacher-forced capture: fed {len(teacher)} reference ids (provenance sha256 "
+              f"{__import__('hashlib').sha256(','.join(map(str, teacher)).encode()).hexdigest()})")
+    extra = {"inject_attn_rms": np.asarray([args.inject_attn_rms], dtype=np.float32),
+             "inject_seed": np.asarray([args.inject_seed], dtype=np.int64),
+             "teacher_forced": np.asarray([1 if teacher is not None else 0], dtype=np.int8)}
+    np.savez(out, logits=logits, ids=ids if ids is not None else np.zeros(0, dtype=np.int32), **extra)
     print(f"captured {len(captured)} raw rows, saved {logits.shape[0]} measured rows of vocab {logits.shape[1]} -> {out}")
     print(f"ids from report: {None if ids is None else ids.tolist()[:8]}...")
     return 0

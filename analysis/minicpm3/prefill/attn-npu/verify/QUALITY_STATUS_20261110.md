@@ -166,3 +166,28 @@ and the verifier gate verdict (PASS/FAIL lines). Sanity references: local RKLLM 
 1462.5 ms (1440.1/1462.5/1579.1), provisional candidate median 1305.4 ms (1289.2/1305.4/1319.7),
 decode 6.02 tok/s; the recorded pre-fix soak used the same 55 C / 3-pair protocol, so compare
 paired medians, not pooled means.
+
+## v2.1 AMENDMENT ACTIVE (2026-11-10 18:52) - teacher-forced gate supersedes free-running id criteria
+The active post-fix acceptance is `FIX_GATE_v2_1_AMENDMENT.md` (sha256 `a670ec20...`): ids are
+informational only; acceptance uses per-stage attention error on real operands (A1), step-0/
+prefill logits on the identical prefix (A2), teacher-forced per-step logits with bands calibrated
+by the tier-2a N(0,1.9e-3) injected-noise envelope (A3), determinism (A4), held-out prompts via
+FP32-free-run-ref + FP16-teacher-forced (A6), Q4 unchanged (A7). The original `FIX_GATE.md` is
+kept for the record with a banner; its S2/S4/S5 id-agreement criteria are superseded by the
+independently verified margin table (step 0 margin 1.014; thin margins are mid/late; any flip
+cascades the greedy trajectory).
+**Runner command (v2.1):**
+```
+WINDOW_CLOSED=1 FIXED_TREE=/home/orangepi/<fixed-tree> FIX_MANIFEST=<reissued manifest.json> \
+OUT=/tmp/minicpm/fixgate-$(date +%Y%m%d-%H%M%S) \
+/home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/verify/run_fix_gate_captures.sh
+# HELDOUT=1 adds the A6 phase (3 prompts x FP32 free-run ref + FP16 teacher-forced)
+# ENVELOPE_JSON=<path> reuses a precomputed envelope; otherwise the runner creates it from an
+# injected FP32 teacher-forced capture (runtime injection, no tree edit)
+```
+It captures: envelope arm (1), FP16 free-run (1, A2/A5 diagnostics), FP16 teacher-forced x2
+(A3/A4) -> `diagnostic_v2.py --ref ... --teacher-fp16 tf1 --teacher-repeat tf2 --envelope env.json`
+-> `fix_gate_v2_1.json`; exit 0/2/1 = NOISE/GREY/BUG. `capture_logits.py` supports
+`--teacher-force` and `--inject-attn-rms` (sha256 `2c5a32db...`); ref ids `ref/ref_ids.json`
+(sha256 `dadb3420...`). Teacher-forced runtime: JIT=0 eager ~5.9 s/token -> ~6.3 min for 64
+forced steps + prefill ~0.5 min (~7 min/arm); 4-token smoke first.

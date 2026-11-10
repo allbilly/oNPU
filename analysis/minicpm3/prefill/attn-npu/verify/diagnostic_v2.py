@@ -132,14 +132,158 @@ def classify(agg: dict, determinism: bool | None) -> tuple[str, list[str], list[
     return "NOISE-CONSISTENT", bug, noise
 
 
+# --- teacher-forced acceptance mode (v2.1 amendment, 2026-11-10 18:55) -------------------------
+# Rationale: free-running 64-token ids conflate trajectory divergence (a flip at a thin margin
+# sends the model onto its own trajectory), so ids are INFORMATIONAL under v2.1. Acceptance uses
+# (a) step-0 / prefill logits on the identical prompt prefix, (b) per-stage attention errors from
+# the task-27 block dump, (c) teacher-forced per-step logits along the reference token sequence,
+# with bands calibrated by the tier-2a N(0,1.9e-3) noise-injection envelope.
+ENVELOPE_FACTOR = 2.0      # teacher-forced metrics must stay within 2x the injected-noise envelope (+slack)
+ENVELOPE_BUG_FACTOR = 5.0  # >5x envelope AND >O(0.1) absolute => BUG
+TF_ABS_BUG = 1.0           # absolute O(1) guard: d_step0/d_max above this is BUG regardless of envelope
+ENVELOPE_SLACK_D = 0.02    # additive slack for d_max/median/step0 bands
+ENVELOPE_SLACK_NLL = 0.01  # additive slack for mean dNLL band
+
+
+def capture_metrics(ref: np.ndarray, sim: np.ndarray) -> dict:
+    """Per-step and aggregate error metrics for two captures on the SAME prefix (any mode)."""
+    steps = ref.shape[0]
+    per = []
+    for t in range(steps):
+        r = step_metrics(ref[t], sim[t]); r["step"] = t; per.append(r)
+    dmaxs = [r["d_max"] for r in per]
+    delta = sim - ref
+    return {"steps": steps, "vocab": int(ref.shape[1]),
+            "d_max": float(max(dmaxs)), "median_d": float(np.median(dmaxs)),
+            "mean_d": float(np.mean([r["d_mean"] for r in per])),
+            "mean_dnll": float(np.mean([r["dnll"] for r in per])),
+            "max_dnll": float(max(r["dnll"] for r in per)),
+            "mean_kl": float(np.mean([r["kl"] for r in per])),
+            "bias_max": float(np.abs(delta.mean(axis=0)).max()),
+            "d_step0": float(dmaxs[0]), "d_prefill_row0": float(dmaxs[0]),
+            "d_decode_median": float(np.median(dmaxs[1:])) if steps > 1 else 0.0,
+            "top1_flips": sum(r["flip"] for r in per),
+            "flip_steps": [r["step"] for r in per if r["flip"]],
+            "flip_margins": [r["margin"] for r in per if r["flip"]],
+            "min_margin": float(min(r["margin"] for r in per)),
+            "argmax_match": int(len(per) - sum(r["flip"] for r in per)),
+            "per_step": per}
+
+
+def tf_classify(agg: dict, env: dict, determinism: bool | None) -> tuple[str, list[str], list[str]]:
+    bug: list[str] = []
+    noise: list[str] = []
+    env_dmax = max(float(env["d_max"]), 1e-9)
+    env_med = max(float(env["median_d"]), 1e-9)
+    env_nll = max(float(env["mean_dnll"]), 1e-9)
+    env_bias = max(float(env["bias_max"]), 1e-9)
+    env_step0 = max(float(env.get("d_step0", env_dmax)), 1e-9)
+    if determinism is False:
+        bug.append("teacher-forced repeat capture not bit-identical")
+    if agg["d_step0"] > TF_ABS_BUG:
+        bug.append(f"step0 d_max {agg['d_step0']:.4f} > {TF_ABS_BUG} (O(1) shift on the identical prefix)")
+    if agg["d_max"] > TF_ABS_BUG:
+        bug.append(f"d_max {agg['d_max']:.4f} > {TF_ABS_BUG} (O(1) shift)")
+    if agg["d_max"] > ENVELOPE_BUG_FACTOR * env_dmax and agg["d_max"] > 0.1:
+        bug.append(f"d_max {agg['d_max']:.4f} > {ENVELOPE_BUG_FACTOR}x envelope {env_dmax:.4f}")
+    if agg["bias_max"] > ENVELOPE_BUG_FACTOR * env_bias and agg["bias_max"] > 0.1:
+        bug.append(f"bias {agg['bias_max']:.4f} > {ENVELOPE_BUG_FACTOR}x envelope {env_bias:.4f}")
+    if not bug:
+        if agg["d_max"] > ENVELOPE_FACTOR * env_dmax + ENVELOPE_SLACK_D:
+            noise.append(f"d_max > {ENVELOPE_FACTOR}x envelope + {ENVELOPE_SLACK_D}")
+        if agg["median_d"] > ENVELOPE_FACTOR * env_med + ENVELOPE_SLACK_D:
+            noise.append(f"median_d > {ENVELOPE_FACTOR}x envelope + {ENVELOPE_SLACK_D}")
+        if agg["mean_dnll"] > ENVELOPE_FACTOR * env_nll + ENVELOPE_SLACK_NLL:
+            noise.append(f"mean_dnll > {ENVELOPE_FACTOR}x envelope + {ENVELOPE_SLACK_NLL}")
+        if agg["bias_max"] > ENVELOPE_FACTOR * env_bias + ENVELOPE_SLACK_D:
+            noise.append(f"bias > {ENVELOPE_FACTOR}x envelope + {ENVELOPE_SLACK_D}")
+        if agg["d_step0"] > ENVELOPE_FACTOR * env_step0 + ENVELOPE_SLACK_D:
+            noise.append(f"step0 d_max > {ENVELOPE_FACTOR}x envelope step0 + {ENVELOPE_SLACK_D}")
+    if bug: return "BUG", bug, noise
+    if noise: return "GREY", bug, noise
+    return "NOISE-CONSISTENT", bug, noise
+
+def envelope_from(ref_path: str, injected_path: str) -> dict:
+    ref, _ = load_capture(Path(ref_path))
+    inj, _ = load_capture(Path(injected_path))
+    if ref.shape != inj.shape:
+        raise ValueError(f"envelope captures differ in shape {ref.shape} vs {inj.shape}")
+    m = capture_metrics(ref, inj)
+    return {"source": "tier-2a ONPU_ATTN_DEBUG_INJECT_RMS=1.9e-3, teacher-forced on reference ids",
+            "ref": ref_path, "injected": injected_path,
+            "d_max": m["d_max"], "median_d": m["median_d"], "mean_d": m["mean_d"],
+            "mean_dnll": m["mean_dnll"], "max_dnll": m["max_dnll"],
+            "bias_max": m["bias_max"], "d_step0": m["d_step0"],
+            "factor_pass": ENVELOPE_FACTOR, "factor_bug": ENVELOPE_BUG_FACTOR,
+            "per_step": m["per_step"]}
+
+
+def run_teacher_mode(args) -> int:
+    ref, ref_ids = load_capture(Path(args.ref))
+    tf1, tf1_ids = load_capture(Path(args.teacher_fp16))
+    if ref.shape != tf1.shape:
+        print(f"ERROR: shape mismatch ref {ref.shape} vs teacher-forced {tf1.shape}", file=sys.stderr)
+        return 3
+    tf2 = None
+    determinism = None
+    if args.teacher_repeat:
+        tf2, tf2_ids = load_capture(Path(args.teacher_repeat))
+        determinism = bool(tf2.shape == tf1.shape
+                           and np.array_equal(tf1.view(np.uint32), tf2.view(np.uint32))
+                           and (tf2_ids is None or tf1_ids is None or np.array_equal(tf1_ids, tf2_ids)))
+    if args.envelope:
+        env = json.loads(Path(args.envelope).read_text())
+    elif args.envelope_from:
+        env = envelope_from(args.ref, args.envelope_from)
+    else:
+        print("ERROR: teacher mode needs --envelope (env.json) or --envelope-from <injected tf capture>",
+              file=sys.stderr)
+        return 3
+    agg = capture_metrics(ref, tf1)
+    verdict, bug, noise = tf_classify(agg, env, determinism)
+    result = {"mode": "teacher-forced", "verdict": verdict, "bug_signals": bug,
+              "noise_failures": noise, "determinism": determinism,
+              "aggregate": {k: v for k, v in agg.items() if k != "per_step"},
+              "envelope": {k: v for k, v in env.items() if k != "per_step"},
+              "ids_informational": {"free_running_ids_note":
+                                    "ids/top-1 agreement are informational under v2.1 (trajectory divergence)",
+                                    "teacher_forced_ids_equal_ref":
+                                    bool(np.array_equal(tf1_ids, ref_ids)) if tf1_ids is not None else None},
+              "per_step": agg["per_step"]}
+    if args.harness_json and Path(args.harness_json).is_file():
+        result["note"] = "shipped harness reports free-running v2 only; teacher-forced metrics are independent"
+    print(json.dumps({k: v for k, v in result.items() if k != "per_step"}, indent=1))
+    if args.json_out: Path(args.json_out).write_text(json.dumps(result, indent=1))
+    return 0 if verdict == "NOISE-CONSISTENT" else 2 if verdict == "GREY" else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--ref", required=True)
-    ap.add_argument("--fp16", required=True)
+    ap.add_argument("--fp16", default=None, help="FP16 capture (free-running mode; not needed for --envelope-from/teacher modes)")
     ap.add_argument("--repeat", default=None)
     ap.add_argument("--json-out", default=None)
     ap.add_argument("--harness-json", default=None, help="optional shipped quality-gate.json to diff")
+    ap.add_argument("--teacher-fp16", default=None, help="teacher-forced FP16 capture (v2.1 acceptance)")
+    ap.add_argument("--teacher-repeat", default=None, help="second teacher-forced FP16 capture (determinism)")
+    ap.add_argument("--envelope", default=None, help="tier-2a envelope JSON (v2.1 bands)")
+    ap.add_argument("--envelope-from", default=None,
+                    help="injected 1.9e-3 teacher-forced FP32 capture to compute the envelope inline")
     args = ap.parse_args()
+    if args.envelope_from and not args.teacher_fp16:
+        try:
+            env = envelope_from(args.ref, args.envelope_from)
+        except Exception as exc:
+            print(f"ERROR: {exc}", file=sys.stderr); return 3
+        out_obj = {k: v for k, v in env.items() if k != "per_step"}
+        print(json.dumps(out_obj, indent=1))
+        if args.json_out: Path(args.json_out).write_text(json.dumps(env, indent=1))
+        return 0
+    if args.teacher_fp16:
+        return run_teacher_mode(args)
+    if not args.fp16:
+        print("ERROR: free-running mode needs --fp16 (or use --envelope-from / --teacher-fp16)", file=sys.stderr)
+        return 3
     try:
         ref, ref_ids = load_capture(Path(args.ref))
         sim, sim_ids = load_capture(Path(args.fp16))

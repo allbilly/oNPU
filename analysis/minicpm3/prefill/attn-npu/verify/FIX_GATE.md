@@ -1,3 +1,7 @@
+> **v2.1 AMENDMENT (2026-11-10 18:52): S2/S4/S5 id-agreement criteria below are SUPERSEDED by
+> `FIX_GATE_v2_1_AMENDMENT.md` (see also the independently verified margin table there). Original
+> kept for the record; the active gate is A1-A7 in the amendment.**
+
 # FIX_GATE - acceptance criteria for the repaired FP16 NPU attention build (task-29)
 
 Pre-registered 2026-11-10 18:30. A fixed build is **accepted** only if S1-S6 all pass.
