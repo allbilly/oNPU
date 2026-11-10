@@ -26,6 +26,35 @@ architectures (Gemma2, InternLM2, MiniCPM4, RWKV7) were smoke-tested
 successfully on the current benchmark tree. Full report:
 [analysis/regress-20261110/REPORT.md](analysis/regress-20261110/REPORT.md).
 
+## MiniCPM3-4B prefill now WINS on the authorized basis — November 10, 2026 (latest)
+
+**The last open phase flips from −13 % to a win: prefill TTFT 1319.7 ms vs local
+RKLLM 1462.5 ms (in-session paired cohort) and 1697.3 ms for the previous oNPU
+baseline — a 22.2 % prefill improvement, decode unchanged at 6.02 tok/s.**
+This required the vendor's actual mechanism, which the register capture proved and
+which is therefore an *authorized numerics basis*: RKLLM runs MLA attention QK+PV as
+FP16 CNA matmuls on the NPU (250 ms device, softmax on CPU) while oNPU paid 553 ms
+of exact-FP32 CPU attention. The new opt-in `ONPU_ATTN_FP16_NPU=1` path implements
+the vendor's unabsorbed form in the graph: two grouped FP16 expansion matmuls
+(k_nope/v from the latent cache), QK (40 groups, m=128, n=128, k=96) and PV
+(k=128, n=64) as version-9/10 row-major FP16 grouped plans on the NPU, and the
+exact-order CPU softmax (pool-parallel, byte-identical to serial) between them.
+Decode is untouched and remains the verified +3.9 % win.
+Measured: prefill submits 932 -> 1180 (= 932 + 248 attention), label sum
+1738.1 -> 1282.8 ms, softmax pack 338.3 -> 87.3 ms; clean runs 1289.2 / 1319.7 ms.
+**The exact-`generated_ids` gate does not apply to this lever** (FP16 operands change
+the ids: first token [1544,59324] vs [59320,0]); the user authorized the switch and
+the replacement gate is the pre-registered quality criterion v2 in
+`analysis/minicpm3/prefill/attn-npu/verify/QUALIFICATION.md` §3 (per-step logit
+delta vs top1−top2 margin bands, two-capture determinism, held-out 128-token
+prompts, NOISE-CONSISTENT ⇒ new recorded reference + soak with `--ids-ref`).
+Status at this writing: speed Win measured and reproduced; quality gate captures
+executing. Patch set (12 files, hash-locked, both required fixes documented):
+`analysis/minicpm3/prefill/attn-npu/wiring/merged/MANIFEST.md`.
+Bit-exact prefill margin still available if ever needed: quantize-reuse −11 ms,
+row-fold/value-row-major ~−35 ms, row-paired attention kernel −95 ms
+(`analysis/minicpm3/prefill/attn3/`).
+
 ## MiniCPM3-4B decode now WINS too — November 10, 2026 (latest)
 
 **All tracked models are now faster than local RKLLM in decode.** The MLA host
