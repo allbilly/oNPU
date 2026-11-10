@@ -115,6 +115,11 @@ RECIPES: dict[str, dict] = {
             "ONPU_INT8_DECODE_NARROW_CBUF": "0", "ONPU_SWIGLU_K_SPLIT": "0", "ONPU_SHARED_HOST_POOL": "0",
             # model-agnostic session-2/3 levers, expected to transfer (override with --env NAME=0)
             "ONPU_MERGE_SUBMITS": "2", "ONPU_REPLAY_FAST_VALID": "1", "ONPU_BLOCK_DOMAIN_ORDER": "1",
+            # session-4 MiniCPM3 stack (soak-minicpm3-hb-v1 decode win + validated prefill levers)
+            "ONPU_MLA_HEAD_BLOCK": "4", "ONPU_MLA_PROJ_BLOCKED": "1", "ONPU_MLA_QK_SOFTMAX": "1",
+            "ONPU_CPU_RMS_ALL_WIDTHS": "1", "ONPU_HOST_REALIZE_NORM_WEIGHTS": "1",
+            "ONPU_NORM_QUANT_DECODE": "1", "ONPU_FFN_GROUP_POOL_ALL": "1", "ONPU_FFN_DOWN_MERGE": "1",
+            "ONPU_CPU_RMS_ALL_ROWS": "1", "ONPU_CPU_DECODE_POOL": "1", "ONPU_HOST_POOL_WFE": "1",
         },
     },
 }

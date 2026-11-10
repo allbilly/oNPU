@@ -58,3 +58,25 @@ Ranked by measured size (need roughly −300…−390 ms):
 6. copies 51 ms — borrow/alias for the prefill upload/download pattern.
 7. NPU 462 ms — the prefill submits are already batched at m=64 rows; further
    gains need the SDK-style tiling work (unchanged, model-specific).
+
+## Update (2026-11-10, round 9): qk + softmax fused (ONPU_MLA_QK_SOFTMAX=1)
+
+The prefill qk kernel used to write a padded FP32 score buffer (40 heads x 128
+rows x 639 stride = 13 MB, only 2.6 MB used) and the fused softmax kernel then
+read and rewrote it. The new `ONPU_MLA_QK_SOFTMAX=1` path computes each row's
+scores into a small local buffer inside the qk kernel and runs the exact softmax
+there, so the padded score buffer is never written or read.
+
+Measured (prefill probe, bit-exact ids 59320,0; decode untouched):
+- qk+softmax pair: 286.9 + 118.8 = 405.7 ms -> **346.5 ms** (-59 ms)
+- TTFT: 1850.5/1853.1 -> **1799.5/1799.3 ms (-2.8%)**
+- prefill trajectory: 2407 recorded -> 2300 -> 1911 -> 1850 -> **1799 ms**
+
+New ranking of the remaining host work (TTFT ~1799 vs local RKLLM ~1450-1500):
+1. fuse pv into the same kernel (probabilities would never reach memory either:
+   the 13 MB probability buffer write + read, est. -50..-70 ms),
+2. E_* layout folding (~140 ms: q_nope pad copy 27, residual f16->f32 casts 36,
+   rope rotations 58, misc 36),
+3. padded-score/probability stride reduction (tail traffic ~1.3 GB/prefill).
+qk compute itself is now closer to its ~164 ms FMA floor; pv (292 ms) is the
+next compute item.

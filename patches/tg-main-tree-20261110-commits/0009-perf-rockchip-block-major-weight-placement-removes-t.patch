@@ -1,7 +1,7 @@
 From d0fc42b2261b395043182f769e7adb55486f548a Mon Sep 17 00:00:00 2001
 From: allbilly <53866088+allbilly@users.noreply.github.com>
 Date: Tue, 10 Nov 2026 05:05:22 +0800
-Subject: [PATCH 09/14] perf(rockchip): block-major weight placement removes
+Subject: [PATCH 09/16] perf(rockchip): block-major weight placement removes
  the IOMMU domain switches
 
 The rknpu driver detaches and re-attaches the IOMMU domain on every blocking
