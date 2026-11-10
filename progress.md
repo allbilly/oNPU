@@ -19,22 +19,38 @@
 Decisive levers: head-blocked MLA decode kernels (`ONPU_MLA_HEAD_BLOCK=4`, qk
 8.09->7.46, pv 8.07->4.11 ms/token) plus the session-2/3 host stack.
 
-**MiniCPM3-4B prefill — improved from -29.4% to ≈-13%, still the one open
-phase.** TTFT trajectory this session (bit-exact, measured with the warm-cache
-probe; the soak's TTFT metric is corrupted by page-ins between arms):
+**MiniCPM3-4B prefill — improved from -29.4% to ≈-13% bit-exact; the
+vendor-style FP16 attention lever was implemented and measured FASTER than
+RKLLM but is quality NO-GO and has been CLOSED (2026-11-10 evening).**
+TTFT trajectory this session (bit-exact, warm-cache probe):
 **2407 (recorded cohort) -> 2300 -> 1911 -> 1850 -> 1799 -> 1706 -> 1684 ms**
 vs the recorded local RKLLM **1461.6 ms**. Three bit-exact fusion levers got
-most of it: `ONPU_MLA_QK_SOFTMAX=1` (qk+exact softmax in one kernel, the padded
-13 MB score buffer never materialised, -59 ms), `ONPU_MLA_FUSED_ATTN=1` (also
-fuse the weighted value, 638.8 -> 553.0 ms attention, -86 ms), and
-`ONPU_MLA_FUSED_QUERY=1` (q_b output -> padded q_nope + rotated q_rope in one
-kernel, replacing the transpose copy + q_nope pad + rope ops, -21 ms). The
-earlier "structurally blocked / NPU floor 1486 ms" claim was **wrong** — it came
-from a non-native 32-second profile; the native prefill NPU phase is ~462 ms and
-the phase is host-bound. Final assessment + quantified residual plan:
-`analysis/minicpm3/prefill/FINAL_ASSESSMENT.md`. Closing the last ~222 ms needs
-the SDK M128/A16-C4 NPU tiling port for k=2560/4096/2304 (multi-week,
-model-specific); the remaining host levers total ~105 ms optimistically.
+most of it: `ONPU_MLA_QK_SOFTMAX=1` (-59 ms), `ONPU_MLA_FUSED_ATTN=1`
+(638.8 -> 553.0 ms attention, -86 ms), `ONPU_MLA_FUSED_QUERY=1` (-21 ms).
+The earlier "structurally blocked / NPU floor 1486 ms" claim was **wrong** — it
+came from a non-native 32-second profile; the native prefill NPU phase is
+~462 ms and the phase is host-bound.
+The last attempt (the one that would have won prefill): reimplement the vendor's
+FP16 CNA attention QK+PV on the NPU (`ONPU_ATTN_FP16_NPU=1`, 12-file patch set,
+default OFF). It measured TTFT 1289.2/1305.4/1319.7 ms (median 1305.4) vs
+in-session RKLLM 1440.1/1462.5/1579.1 (median 1462.5) and left decode unchanged
+at 6.02 tok/s — a real prefill speed win. But competitor parity FAILS on
+quality: on `r1_wikitext` (128-token continuation) the FP16 build produced 4
+distinct tokens, max run 123, a period-1 attractor, while local RKLLM W8A8
+produced coherent English prose (36 distinct, max run 2) from the same tokens;
+`r2_wikitext` reproduces it prompt-independently. The complete chain is
+certified: device plans/packs correct (QK/PV 1e-7..1e-8, softmax pack
+bit-identical, expansions 1e-7 vs checkpoint), operands fp16-class, exact
+rounding emulation predicts 2.7e-4 per block, flag-OFF is bit-identical to the
+FP32 reference, an iid N(0,1.9e-3) injection control keeps 64/64 reference ids,
+and a CPU-emulated FP16 chain also degenerates — so the lossiness is inherent
+systematic FP16-rounding accumulation, not a wiring/plan bug. **Decision: lever
+closed, exact-FP32 attention retained, no reference/soak minted; the speed
+measurement is retained as a documented CUT/provable-negative.** Next prefill
+work is the bit-exact margin (quantize-reuse -11 ms, row-fold/value-row-major
+~-35 ms, row-paired attention -95 ms) plus the host-side targets — see
+`benchmark.md` and `analysis/minicpm3/prefill/attn-npu/wiring/gate/debug/
+FINAL_VERDICT_task26.md`.
 
 **Remaining benchmark target (not ChatGLM): MiniCPM3-4B prefill only.** Decode
 wins; prefill is ≈-13% and needs the SDK tiling port. See `benchmark.md` and
@@ -669,3 +685,55 @@ Closing it needs fewer-or-overlapped submits, not faster kernels.
 Two errors in this session's reporting were caught and corrected (§6). Where a
 number above is a projection it is labelled as such; everything in the tables is
 measured from a saved artifact.
+
+
+## 10. Session 6 (2026-11-10 evening, MiniCPM3 prefill): FP16 attention lever — measured faster, quality NO-GO, closed
+
+**Objective.** Close the last open benchmark phase (MiniCPM3-4B prefill ≈ −13 % vs
+RKLLM) by implementing the mechanism the RKLLM register capture proved: the vendor
+runs MLA attention QK+PV as FP16 CNA matmuls on the NPU (softmax on CPU), while
+oNPU paid 553 ms of exact-FP32 CPU attention. The user explicitly authorized the
+numerics-basis change (generated_ids may change) with a quality-parity gate.
+
+**Result: speed MET, quality FAILED, lever CUT.**
+- Speed (`ONPU_ATTN_FP16_NPU=1`, 12-file default-OFF patch set): prefill TTFT
+  **1289.2 / 1305.4 / 1319.7 ms** (median 1305.4) vs in-session RKLLM
+  **1440.1 / 1462.5 / 1579.1 ms** (median 1462.5), oNPU baseline 1697.3 ms;
+  decode unchanged **6.02 tok/s**; prefill submits 932→1180, softmax pack
+  338.3→87.3 ms. This is a real ~12 % prefill win over RKLLM.
+- Quality (decisive, competitor parity): on `r1_wikitext` (first 128 tokens of a
+  wikitext span, 128-token greedy continuation) the FP16 build gives **4 distinct
+  tokens / 128, max run 123, period-1 attractor** (text: `" . . .`) while local
+  RKLLM W8A8 gives **36 distinct, max run 2** and coherent English prose from the
+  same tokens; `r2_wikitext` reproduces the identical degenerate head/run, and the
+  benchmark reference prompt shows the same failure. ⇒ **speed-positive /
+  quality-not-parity: GO on speed, NO-GO on quality.**
+
+**Why (root cause, fully cross-checked).** Not a wiring/layout/plan bug — three
+independent reproductions certify the device math (QK `scores == qa@deblock(ka)^T`
+1e-7..6e-7; softmax pack bit-identical to shipped order, 2.44e-4 vs f32 exact; PV
+`ctx == prob@deblock(va)^T` 1e-7..2e-7; pack layouts bit-exact; expansions 1.2e-7
+vs checkpoint-dequantized weights), the operands are fp16-class vs the checkpoint
+(LongRoPE-corrected), and explicit rounding-point emulation predicts only
+2.7e-4 relative per-block error. The lossiness is **systematic FP16-rounding
+accumulation**: flag-OFF on the patched tree is bit-identical to the FP32 reference
+(teacher-forced, 16/16 rows); the teacher-forced same-prefix step-0 delta is 2.50
+vs the injected N(0,1.9e-3) envelope 2.22 (1.13×, noise-class) but multi-step drift
+is GREY (mean dNLL 2.84 nats, mean KL 2.11); an iid-noise free-run control keeps
+64/64 reference ids (iid noise alone cannot cause the attractor); a CPU-emulated
+version of the same FP16 chain (same rounding points, no NPU plans) also
+degenerates. Double-fp16 expansion operands (hi/lo) would remove the largest single
+rounding source at ~+54 ms NPU prefill but P/v FP16 stays irreducible in the CNA
+path — low ceiling, not pursued.
+
+**Outcome / next.** Lever closed: shipped exact-FP32 attention retained, no quality
+reference or soak minted, the speed numbers retained as a documented CUT. Remaining
+bit-exact prefill margin: quantize-reuse −11 ms, row-fold/value-row-major ~−35 ms,
+row-paired attention kernel −95 ms, plus host-side targets (f16→f32 residual-cast
+fold ~39 ms, E_* layout reshapes ~55 ms, SwiGLU pack/quantize fusion) — the route
+from ~1685 ms toward the RKLLM 1461.6 ms target without changing numerics.
+Artifacts: `analysis/minicpm3/prefill/attn-npu/wiring/gate/debug/
+FINAL_VERDICT_task26.md` (`9975c958…`), `.../debug/OFFLINE_BLOCK0_ANALYSIS.md` §5,
+`.../debug-dump/artifacts/FINAL_STAGE_ANSWER.md` (`3402e770…`),
+`.../verify/QUALIFICATION.md` §10–§12 + `FIX_GATE_v2_1_AMENDMENT.md` §12, parity
+inputs/outputs in `/tmp/minicpm/parity/`.

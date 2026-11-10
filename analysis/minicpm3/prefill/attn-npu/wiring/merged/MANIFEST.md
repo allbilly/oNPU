@@ -1,16 +1,31 @@
-# Merged patch set - MLA FP16 NPU attention prefill (MEASURED)
+# Merged patch set - MLA FP16 NPU attention prefill (CLOSED / CUT - quality NO-GO, 2026-11-10)
 
-Final clean tree: `/home/orangepi/tg-exp-attnnpu` (debug blocks stripped; Lead confirmation arm pending). Canonical stream half: `/home/orangepi/tg-exp-mlaproj`. Base: `/home/orangepi/tg-exp-stream`.
+**FINAL STATUS (2026-11-10 evening, supersedes "FINAL/FROZEN" below): CLOSED - CUT.** The patch set
+remains hash-locked and is retained as a documented provable-negative; it is NOT shipped and the
+flag stays default OFF. Speed is a real, reproducible win (TTFT 1289.2/1305.4/1319.7 ms median
+1305.4 vs in-session RKLLM 1440.1/1462.5/1579.1 ms median 1462.5; decode unchanged 6.02 tok/s),
+but competitor parity FAILS on quality: on `r1_wikitext` (128-token greedy continuation) this build
+gives 4 distinct tokens/128, max run 123, a period-1 attractor while local RKLLM W8A8 gives 36
+distinct, max run 2, coherent English prose; `r2_wikitext` reproduces it. Root cause is certified
+inherent systematic FP16-rounding accumulation (no wiring/plan bug). Shipped exact-FP32 attention
+is retained; no reference or quality soak was minted. Detail + evidence chain:
+`../gate/debug/FINAL_VERDICT_task26.md` (sha `9975c958...`), `../../verify/QUALIFICATION.md`
+SS10-SS12, `~/oNPU/benchmark.md` (MiniCPM3 prefill section) and `~/oNPU/progress.md` SS10.
+
+---
+
+
+Final clean tree: `/home/orangepi/tg-exp-attnnpu` (debug blocks stripped; **confirmation arm passed: 1305.37 ms, behaviour-neutral strip verified on hardware**). Canonical stream half: `/home/orangepi/tg-exp-mlaproj`. Base: `/home/orangepi/tg-exp-stream`. **Status FINAL: 12-file set hash-locked and untouched after the verifier audit.**
 Flag: `ONPU_ATTN_FP16_NPU=1` (default OFF). Debug flags removed for the mint.
 
-## Measurement summary
-
-- candidate clean TTFT **1289.2 ms** (uncontended, 1 trial; label sum 1282.8 in the identical previous run; contented preliminary 1310.8)
-- decode 6.020 (unchanged); prefill submits 1180 = 932 baseline + 248 attention (2 expansions + QK + PV per layer)
-- baseline session 1695-1749 (oNPU A2 this session); RKLLM in-session [1467.5, 1524.4] (recorded reference 1461.6)
-- delta vs RKLLM: **-172 to -178 (candidate 1289.2 vs RKLLM 1467.5/1524.4; prefill flips from ~-13% to ~+12% faster)**
-- profile: softmax pack 338.30 -> 87.34 ms (pool); expansions 92.42; QK 31.66; PV 24.84; copies 79.89 + 63.83
-- traceable artifacts: clean candidate `arms/CLEAN-C1` trial 3 (TTFT 1289.2095, decode 6.0199, submits 1180, ids [1544,59324]); first arm `arms/ATTN2-2r` trial 3 1543.4619; non-native fallback **`arms/ATTN2-2q` trial 3 TTFT 2548.1535** (submits 1182, JIT fallback — evidence the replay exemption is mandatory); contended preliminary `arms/ATTN2-2s` 1310.8 (discard)
+## Measurement summary (FINAL, hardware-verified)
+- **clean replicate set on the FINAL cleaned tree: TTFT 1289.2095 / 1305.3700 / 1319.6836 ms** (median **1305.4**; `arms/CLEAN-C1`, `arms/CLEANED-CONFIRM`, `arms/PAIRED-C2`, all trial 3), decode **6.020–6.021 tok/s** unchanged, **1180 prefill submits**, ids **[1544, 59324]** stable across cleaned-tree arms; label sum 1282.8 vs A2 baseline 1738.1.
+- same-session RKLLM warm **1467.5 / 1524.4 ms** (recorded reference 1461.6); oNPU baseline this session 1695–1749 ms → **prefill flips from ~−13 % to ~+12 % faster than RKLLM** (≈ −162…−219 ms vs warm RKLLM, ~−156 ms vs the recorded reference).
+- profile: softmax pack **338.30 → 87.34 ms** (pool), expansions 92.42, QK 31.66, PV 24.84, copies 79.89 + 63.83.
+- The cleaned tree differs from the measured build only by the debug strips, and the confirmation arm (1305.37 ms, identical ids) **hardware-proves the strip is behaviour-neutral**.
+- **Non-native fallback evidence retained:** `arms/ATTN2-2q` trial 3 = **2548.1535 ms** (submits 1182, JIT fallback) — the replay/ops/rockchip 3-file set is HARD for the win.
+- FIRST arm 1543.4619 ms (`arms/ATTN2-2r`); contended preliminary 1310.8 (`arms/ATTN2-2s`, discarded).
+- **Quality-gate captures: ATTEMPTED, NOT YET EXECUTED (corrected 17:40 — no npz on disk).** Two capture-harness arg-form bugs blocked it: (i) `capture_logits.py` defaulted `--warmups 0` (rejected by benchmark_inference) — fixed at 17:38 (`0d48850d…`); (ii) the retry workaround `--benchmark-flag --warmups --benchmark-flag 1` is unparseable — our gate script no longer passes it (back at `169d7df5…`). A third harness bug was found during the retry: the greedy hook also fired in the warmup trial (2×tokens-row npz with warmup ids) — fixed in `cd25527`, current capture-script hash `a87ef7d9…` (lineage `254eb78f`→`0d48850d`→`a87ef7d9`); in-flight reference npz may be 128 rows — normalize with `verify/normalize_capture.py` (`fd01dfe9…`; requires bit-identical warmup/measured halves, keeps last 64 rows + measured ids, rc 2 -> rerun) or rerun the arm; FP16 arms must use `a87ef7d9…`. Retry required with the fixed script; classification + tier-2 blocked until `ref_fp32.npz`/`fp16.npz`/`fp16b.npz` exist. The runtime patch set is unaffected and remains FINAL/frozen.
 
 ## Files (sha256) - final clean set
 
@@ -68,7 +83,7 @@ code is otherwise byte-identical to the tree that measured 1289.2 ms; only Lead/
 - **verifier**: analysis/minicpm3/prefill/attn-npu/verify/QUALIFICATION.md (372fc6e, 68eb83c; dependency wording resolved via the 2q structure; v3 hash audit accepted — 12/12 match, both debug strips independently reproduced, test-file decision (b) accepted)
 - **pack_verification**: independent byte-exact all 6 APIs (minicpm-prefill, wiring/pack/README.md)
 
-## Quality-gate bundle (post-window)
+## Quality-gate bundle (post-window; captures blocked on harness fix, retry required)
 Staged at `../gate/{GATE_BUNDLE.md,run_gate_captures.sh}`: FP32 reference arm + FP16 cleaned arm captured
 twice (determinism), `ONPU_MLA_NPU_PACK_CHECK=1` on the first FP16 capture only, then
 `quality_harness.py --logits ref_fp32.npz fp16.npz --v2 --repeat fp16b.npz`. Inputs/provenance
@@ -77,7 +92,7 @@ re-issues the bundle with new hashes before captures.
 
 ## Mint notes
 
-- **Test-file decision:** the minted set keeps the frozen measured-build `test/runtime/test_rockchip_mla_npu_pack.py` (`f457bf81…`, hash above) to stay byte-identical to the build that measured 1289.2 ms. Updated canonical tests `fcd7b06a…` (16,637 B) are present in `/home/orangepi/tg-exp-mlaproj` and `wiring/stream/files` and are **DEFERRED** until stream-diag posts its post-window pytest log and the Lead approves (runtime does not depend on the test file). Verifier logs cover the older `8fe7423b…` snapshot, which does not justify `fcd7b06a…`.
+- **Test-file decision (FINAL, frozen):** NO SWAP — the mint keeps the frozen measured-build `test/runtime/test_rockchip_mla_npu_pack.py` (`f457bf81…`, hash above) to stay byte-identical to the build that measured the accepted numbers. Updated canonical tests `fcd7b06a…` (16,637 B, present in `/home/orangepi/tg-exp-mlaproj` and `wiring/stream/files`) remain **DEFERRED**; stream-diag's post-window canonical validation log, if it lands, is delivery-completeness evidence only. Swapping the test file would change the frozen 12-file set and require Lead re-approval + verifier re-audit. Verifier logs cover the older `8fe7423b…` snapshot, which does not justify `fcd7b06a…`.
 - **Hash-audit note:** `6a269b50…` (16,550 B) was pinned **transiently in the pre-v3 (17:21) revision** of this manifest and superseded by v3 before any mint — never shipped. All staged locations now: `f457bf81` (frozen tree, minted), `fcd7b06a` (canonical `tg-exp-mlaproj` + stream delivery, deferred).
 - `ops_rockchip.py` is minted from the canonical clean file; the measured build carried the Lead `/tmp/findbg.txt` hunk only.
 - The cleaned tree differs from the 1289.2 ms measured tree ONLY by the debug strip shown above; Lead confirmation arm expected to reproduce 1289.2 ms.

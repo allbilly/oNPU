@@ -26,40 +26,76 @@ architectures (Gemma2, InternLM2, MiniCPM4, RWKV7) were smoke-tested
 successfully on the current benchmark tree. Full report:
 [analysis/regress-20261110/REPORT.md](analysis/regress-20261110/REPORT.md).
 
-## MiniCPM3-4B prefill now WINS on the authorized basis — November 10, 2026 (latest)
+## MiniCPM3-4B prefill: FP16 attention lever is FASTER but quality NO-GO — lever closed, November 10, 2026 (final)
 
-**STATUS: SPEED MEASURED, QUALITY NOT YET PASSED — PROVISIONAL.** The FP16 build's
-64-token greedy output is degenerate (repetition of 73440/1217 after token 2 vs the
-reference's normal sequence), which is a red flag for an implementation bug, not
-fp16 noise; see `analysis/minicpm3/prefill/attn-npu/verify/QUALITY_STATUS_20261110.md`.
-Do not claim MiniCPM3 prefill parity until the bug is fixed and the pre-registered
-v2 quality gate passes. The measured speed result:
-**The last open phase flips from −13 % to a win in speed: prefill TTFT 1319.7 ms vs local
-RKLLM 1462.5 ms (in-session paired cohort) and 1697.3 ms for the previous oNPU
-baseline — a 22.2 % prefill improvement, decode unchanged at 6.02 tok/s.**
-This required the vendor's actual mechanism, which the register capture proved and
-which is therefore an *authorized numerics basis*: RKLLM runs MLA attention QK+PV as
-FP16 CNA matmuls on the NPU (250 ms device, softmax on CPU) while oNPU paid 553 ms
-of exact-FP32 CPU attention. The new opt-in `ONPU_ATTN_FP16_NPU=1` path implements
-the vendor's unabsorbed form in the graph: two grouped FP16 expansion matmuls
-(k_nope/v from the latent cache), QK (40 groups, m=128, n=128, k=96) and PV
-(k=128, n=64) as version-9/10 row-major FP16 grouped plans on the NPU, and the
-exact-order CPU softmax (pool-parallel, byte-identical to serial) between them.
-Decode is untouched and remains the verified +3.9 % win.
-Measured: prefill submits 932 -> 1180 (= 932 + 248 attention), label sum
-1738.1 -> 1282.8 ms, softmax pack 338.3 -> 87.3 ms; clean runs 1289.2 / 1319.7 ms.
-**The exact-`generated_ids` gate does not apply to this lever** (FP16 operands change
-the ids: first token [1544,59324] vs [59320,0]); the user authorized the switch and
-the replacement gate is the pre-registered quality criterion v2 in
-`analysis/minicpm3/prefill/attn-npu/verify/QUALIFICATION.md` §3 (per-step logit
-delta vs top1−top2 margin bands, two-capture determinism, held-out 128-token
-prompts, NOISE-CONSISTENT ⇒ new recorded reference + soak with `--ids-ref`).
-Status at this writing: speed Win measured and reproduced; quality gate captures
-executing. Patch set (12 files, hash-locked, both required fixes documented):
-`analysis/minicpm3/prefill/attn-npu/wiring/merged/MANIFEST.md`.
-Bit-exact prefill margin still available if ever needed: quantize-reuse −11 ms,
-row-fold/value-row-major ~−35 ms, row-paired attention kernel −95 ms
-(`analysis/minicpm3/prefill/attn3/`).
+**STATUS: LEVER CUT — speed measured and reproducible, quality parity FAILS. Not shipped: the
+default-OFF `ONPU_ATTN_FP16_NPU=1` patch set is retained as a documented provable-negative and the
+shipped exact-FP32 attention path is unchanged. No reference, no quality soak was minted.**
+This closes the last open phase of the current benchmark task. MiniCPM3-4B prefill remains
+behind local RKLLM in the shipped configuration; the route from here is the bit-exact host-side
+work listed at the end of this section.
+
+**What was measured (speed, holder only — these are not shipped numbers).** The vendor's actual
+mechanism (proven by register capture: RKLLM runs MLA attention QK+PV as FP16 CNA matmuls on the
+NPU with softmax on CPU) was reimplemented graph-level: two grouped FP16 expansion matmuls
+(k_nope/v from the latent cache), QK (40 groups, m=128, n=128, k=96), PV (k=128, n=64) as
+version-9/10 row-major FP16 grouped plans, plus the exact-order CPU softmax (pool-parallel,
+byte-identical to serial) in between. On the reference prompt: TTFT **1289.2 / 1305.4 / 1319.7 ms**
+(median **1305.4**) vs in-session RKLLM **1440.1 / 1462.5 / 1579.1** (median 1462.5) and the oNPU
+baseline 1697.3 ms; decode unchanged 6.02 tok/s; prefill submits 932 -> 1180, label sum 1738.1 ->
+1282.8 ms, softmax pack 338.3 -> 87.3 ms. The competitor-parity prompt measured TTFT 1333.2 ms.
+Patch set: `analysis/minicpm3/prefill/attn-npu/wiring/merged/MANIFEST.md` (12 files, hash-locked).
+
+**Why it is rejected — competitor parity fails on quality.** Same prompt (`r1_wikitext`, first 128
+tokens of a wikitext span, 128-token greedy continuation): the FP16 build produced **4 distinct
+tokens / 128, max run 123, a period-1 attractor** (`[1496, 59320, 72, 72, 72, 73440, 73440, ...]`,
+decoding to `" . . .`), while local RKLLM W8A8 produced **36 distinct / 128, max run 2** and
+coherent English prose on the same prompt. `r2_wikitext` reproduces the identical degenerate head
+and run (prompt-independent), and the reference prompt shows the same failure mode. Both engines
+start from the same tokens, so the divergence is the engine's numerical path, not the prompt.
+
+**Root cause: inherent systematic FP16-rounding accumulation — no wiring/plan bug remains.** The
+complete evidence chain (three independent reproductions; artifacts listed below):
+- device plans/packs are correct on real data: QK `scores == qa @ deblock(ka)^T` rel 1e-7..6e-7,
+  softmax pack bit-identical to the shipped order (2.44e-4 vs float32 exact), PV `ctx == prob @
+  deblock(va)^T` rel 1e-7..2e-7, `ka`/`deblock(va)`/`exp_lhs` layout checks max|d|=0, expansions
+  vs checkpoint-dequantized weights 1.2e-7;
+- operands reaching the hook are fp16-class against the checkpoint (q_nope 2.1e-3, q_rope 4.0e-3,
+  c_kv 1.0e-2, k_rope 8.0e-3, LongRoPE short factors included) — the fused-query split and padding
+  hand over the intended tensors;
+- explicit emulation of the chain's rounding points predicts block-0 context error **2.7e-4 rel**
+  (the earlier 5.8e-3 figure was a contaminated offline reference and is withdrawn);
+- flag-OFF on the patched tree is **bit-identical to the FP32 reference** on all 16 teacher-forced
+  rows — tree, teacher path and determinism are clean;
+- teacher-forced same-prefix gate: step-0 logit delta 2.50 vs the injected N(0,1.9e-3) envelope
+  2.22 (1.13x, noise-consistent after envelope normalisation), but the multi-step drift is GREY
+  (mean dNLL 2.84 nats, mean KL 2.11, d_max 13.23) — a systematic accumulation, not an iid noise
+  field;
+- FP32 + injected N(0,1.9e-3) free-run control keeps **64/64 reference ids** (iid noise alone does
+  not cause the attractor);
+- a CPU-emulated version of the same intended FP16 chain (same rounding points, no NPU plans) also
+  degenerates (different trajectory), so the lossiness is in the numerical basis, not in NPU plan
+  execution.
+
+**Decision (recorded):** close/revert the FP16 attention lever; keep the exact-FP32 attention as
+the shipped path (MiniCPM3 prefill stays ~13 % behind RKLLM: 1683.9/1685.1 ms vs 1461.6 recorded).
+The lever's measured speed win stays documented as a CUT/provable-negative, so it is not retried.
+Double-fp16 (hi/lo fp16) expansion operands are the only remaining precision idea (~+54 ms NPU
+prefill for the largest single rounding source, with P/v fp16 irreducible in the CNA path) and were
+assessed as a low-ceiling follow-up, not pursued.
+
+**Route forward (bit-exact, no numerics change):** quantize-reuse −11 ms, row-fold/value-row-major
+~−35 ms, row-paired attention kernel −95 ms (`analysis/minicpm3/prefill/attn3/`), plus the host-side
+targets in `analysis/minicpm3/prefill/` (f16→f32 residual-cast fold ~39 ms, E_* layout reshapes
+~55 ms, SwiGLU pack/quantize fusion). Those would take the shipped prefill from ~1685 ms toward
+~1556 ms and, with the host-side items, toward the RKLLM 1462 ms target without changing the
+numerical basis.
+
+Key artifacts: `analysis/minicpm3/prefill/attn-npu/wiring/gate/debug/FINAL_VERDICT_task26.md`
+(sha `9975c958...`), `.../debug/OFFLINE_BLOCK0_ANALYSIS.md` §5, `.../debug-dump/artifacts/
+FINAL_STAGE_ANSWER.md` (sha `3402e770...`), `.../verify/QUALIFICATION.md` §10-§12 and
+`QUALITY_STATUS_20261110.md` (`FIX_GATE_v2_1_AMENDMENT.md` §12), the parity artifacts under
+`/tmp/minicpm/parity/`, and `wiring/merged/MANIFEST.md` (status now CLOSED/CUT).
 
 ## MiniCPM3-4B decode now WINS too — November 10, 2026 (latest)
 
