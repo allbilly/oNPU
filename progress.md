@@ -768,7 +768,7 @@ cohorts. Bundle: `analysis/minicpm3/prefill/bit-exact-b2/`; remaining identified
 fused attention components qk 239 / pv 147 / softmax 126 ms, projection 259 ms, swiglu pack 77 ms,
 and the staged-but-not-qualified residual fold.
 
-**Round 3 (same session): paired 55 °C soak completed — no win yet.** Pre-registered protocol
+**Round 3 (same session): paired 55 °C soak completed — INCONCLUSIVE/no win (independently verified).** Pre-registered protocol
 (`PREFILL_PAIRED_SOAK_PROTOCOL.md`), 5 ABBA pairs, all accepted on temp/ids gates: oNPU b1 TTFT
 1570.4/1573.9/1575.3/1573.4/1570.0 ms vs local RKLLM 1704.6/1425.1/1470.6/1417.3/1415.5 ms; median
 per-pair Δ **+148.8 ms** (ratio 1.104), sign test 1/5. One RKLLM outlier pair (1704.6 ms vs

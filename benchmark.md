@@ -106,16 +106,20 @@ own prefill moved 1447→1580 ms median between two same-session cohorts), so a 
 the qualification step, not a single-window A/B. Round 2 added the structural q_a/kv_a quantize share
 (`ONPU_PREFILL_QUANT_SHARE`; 124 quantize launches + 124 uploads removed, provably bit-exact,
 hardware effect within noise): `analysis/minicpm3/prefill/bit-exact-b2/`.
-**Paired 55 °C, single-window soak (pre-registered protocol, 5 ABBA pairs, all accepted).**
-oNPU b1 TTFT: **1570.4 / 1573.9 / 1575.3 / 1573.4 / 1570.0 ms** (median 1573.4);
-local RKLLM W8A8: **1704.6 / 1425.1 / 1470.6 / 1417.3 / 1415.5 ms** (median 1425.1);
-per-pair Δ = **−134.2 / +148.8 / +104.7 / +156.1 / +154.4 ms**, median **+148.8 ms**
-(oNPU/RKLLM ratio 1.104), sign test 1/5 pairs oNPU faster. Pre-registered rule: the median Δ is
-positive with the bootstrap 95 % CI [−134, +156] including 0 only because of one RKLLM outlier pair
-(pair 1; its RKLLM arm ran 17 % slower than pairs 2–5) ⇒ **no prefill win; on this single-window
-paired evidence the bit-exact oNPU prefill is ~10 % behind RKLLM.** Evidence:
-`analysis/minicpm3/prefill/soak-prefill-paired-20261110-222655/` (`pairs.log`, per-arm reports,
-`soak.json`). Remaining work: close ~100–150 ms bit-exactly (next paragraph/levers) and re-soak. Bundle + arm evidence:
+**Paired 55 °C, single-window soak (5 ABBA pairs, b1 qualified config; every oNPU trial ids 64/64;
+pre-registered protocol and statistic).** oNPU TTFT **1569.95–1575.26 ms (median 1573.40)** vs local
+RKLLM W8A8 **1415.52–1704.64 ms (median 1425.10)**. Paired Δ median **+148.83 ms** (ratio **1.1044**);
+**4/5 pairs slower** by +104.70…+156.13 ms, one pair −134.23 ms. Sign test 1/5 (p=0.375); bootstrap 95 %
+CI of median Δ **[−134.23, +156.13]** includes 0, so the pre-registered rule returns
+**INCONCLUSIVE/no win**. The b1 prefill config is therefore **not faster than RKLLM in this paired
+window; no parity/win claim is made.** Post-hoc sensitivity excluding the one slow RKLLM pair (pair 1;
+its RKLLM arm 1704.6 ms vs 1415.5–1470.6 for the rest; identical thermal/clock state, no protocol
+criterion violated): all four remaining pairs slower, median Δ +151.63 ms (ratio 1.1068) — sensitivity
+only, not acceptance. Clock caveat recorded: RKLLM measured NPU 800 MHz in all 5 pairs and oNPU in 1 of
+5 (oNPU mostly ran at 1 GHz and was still slower), so the direction is robust against the NPU-clock
+caveat. Evidence: `analysis/minicpm3/prefill/soak-prefill-paired-20261110-222655/`. Next: close
+~100–150 ms bit-exactly (qk 8-unit blocking, softmax max-pass, residual/projection/pack folds) and
+re-soak a fresh pre-registered cohort. Bundle + arm evidence:
 `analysis/minicpm3/prefill/bit-exact-b1/` (diffs, files, SHA256SUMS, `BE-OFF/BE-CLEAN2/BE-FINAL/
 BE-ALL2` arm reports). Remaining gap to RKLLM 1461.6 ms ≈ **115 ms**, all host-side: fused MLA
 attention 466 ms, MLA projection 259, swiglu pack 77, quantize 58, dequantize 40, residual adds
