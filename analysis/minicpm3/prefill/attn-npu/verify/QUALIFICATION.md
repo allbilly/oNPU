@@ -112,11 +112,18 @@ arithmetic (removed budget 553.0+255.7+27.0 = 835.7 ms):
   `static_rhs=True` for the two expansions -> expansions ABI 9 (static row-major, no
   weight scan), QK/PV ABI 10 (dynamic row-major, no scans). On that wired arm the +16 ms
   scan term is **not** paid, so the expected delta is `-373.4 + 16 = **-389 ms**`; -373 is
-  deliberately retained as the conservative headline (it applies if the ABI patch is
-  missing or the expansions fall back to the dynamic scan path). Note the dependency:
-  without stream-diag's `validate_finite` kwarg, `_grouped_fp16` **raises TypeError for
-  QK/PV** (only the expansions have a scan-paying fallback), i.e. the MLA wiring cannot
-  run on the unpatched tree - the hardware build must contain the ABI patch too.
+  deliberately retained as the conservative headline. **Correction (npu-fuse, verified):
+  on an unpatched tree the arm still runs** - `_grouped_fp16` only adds the
+  `validate_finite` kwarg when the patched signature advertises it, so QK/PV call the
+  plain `grouped_matmul(..., dynamic_weights=True, row_major=True)` = ABI 8 with
+  per-replay scans; the expansions first try the static call (rejected by the old
+  `ValueError`) and fall back to the same scan-paying ABI 8. The real dependencies are:
+  **(a) hard:** stream-diag's `rockchip_mla_npu_pack.{py,c}` module - the hook imports it,
+  so its absence raises `ImportError` on the first prefill attention call (arm cannot run
+  at all); **(b) set-merge:** the patched `rockchip.py` emits descriptor versions 9/10
+  that an unpatched `ops_rockchip.py` cannot parse, so `rockchip.py` + `ops_rockchip.py`
+  + `rockchip_replay.py` must be applied together. Without the ABI set the arm runs and
+  pays the scans (= -373); -389 requires the complete ABI/plumbing set.
 * **ABI 10 risk to record in the report:** the no-scan variant trusts the in-graph pack
   kernels to produce finite operands; a non-finite value would propagate silently instead
   of being rejected by the replay finite-check. The quality gate (Q2/Q4) and a finite-
@@ -277,9 +284,13 @@ JIT=0 taskset -c 4-7 /home/orangepi/tinygrad/.venv/bin/python \
   --input /home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/staged/w8a8-missing-domains-v1/minicpm3-4b.tokens \
   --tokens 64 --out /tmp/ref_fp32.npz
 # 2) FP16-attention build (after npu-fuse's wiring is in): same command, --tree <new tree>,
-#    extra env ONPU_ATTN_FP16_NPU=1 (and the existing lever env)
+#    extra env ONPU_ATTN_FP16_NPU=1 (and the existing lever env). Add the debug pack
+#    boundedness check for this FIRST capture only: default OFF, zero production cost,
+#    and it raises with bad indices + source value ranges on a non-finite pack output
+#    (the ABI-10 trusted-operand smoke). If it raises, send the exception text to stream-diag.
 JIT=0 taskset -c 4-7 ... capture_logits.py --tree <fp16 tree> \
-  --extra-env ONPU_ATTN_FP16_NPU=1 --out /tmp/fp16.npz ...
+  --extra-env ONPU_ATTN_FP16_NPU=1 --extra-env ONPU_MLA_NPU_PACK_CHECK=1 \
+  --out /tmp/fp16.npz ...
 # 3) quality gate
 /home/orangepi/tinygrad/.venv/bin/python \
   /home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/verify/quality_harness.py \
