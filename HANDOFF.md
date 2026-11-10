@@ -5,7 +5,21 @@ operational facts that are not in the code and not in `progress.md`.
 
 ## 0. Status in one paragraph
 
-**MiniCPM3-4B (2026-11-10, latest).** Decode now **WINS**: soak-minicpm3-hb-v1
+**MiniCPM3-4B (2026-11-10, session-4 final).** Decode **WINS, verified
+twice**: s11 re-verify of the full stack reads oNPU **6.1244/6.1298** vs RKLLM
+5.8915/5.8545 tok/s (paired median **+4.33%**, sd 0.0053, 312 submits/token,
+all trials 1 GHz, gates PASS); the original soak-minicpm3-hb-v1 read +3.89%.
+**Prefill improved from -29.4% to ≈-13%** (TTFT 2407 recorded -> 2300 -> 1911 ->
+1850 -> 1799 -> 1706 -> **1684 ms** vs RKLLM 1461.6), bit-exact, via three
+fusion levers in the reviewed branch (ONPU_MLA_QK_SOFTMAX, ONPU_MLA_FUSED_ATTN,
+ONPU_MLA_FUSED_QUERY). The old "NPU floor 1486 ms" blocker claim was WRONG (it
+came from a non-native 32-s profile): the native prefill NPU phase is ~462 ms and
+the phase is host-bound; the final quantified assessment is in
+`analysis/minicpm3/prefill/FINAL_ASSESSMENT.md`. Closing the last ~222 ms needs
+the SDK M128/A16-C4 NPU tiling port for k=2560/4096/2304 (multi-week,
+model-specific) - the one out-of-scope item.
+
+Historical detail of the decode win: soak-minicpm3-hb-v1
 (55 °C cold start, n=3 pairs x3 trials, 64 tokens, every arm at 55 °C, all 64 ids
 bit-exact, gate checker PASS) oNPU **6.0195 tok/s / 166.1 ms** vs local RKLLM
 **5.8260 / 171.6 ms**, paired median **1.0389 (+3.89%)**, pairs 1.0686 / 1.0191 /

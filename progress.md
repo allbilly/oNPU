@@ -10,18 +10,35 @@
 - soak-v17: +1.72% on its accepted pairs (1.0184/1.0161; third pair rejected on a
   5 °C start gap but +1.43% anyway), sd 0.0016.
 
-**MiniCPM3-4B decode now WINS (2026-11-10).** soak-minicpm3-hb-v1: oNPU
-6.0195 vs RKLLM 5.8260 tok/s, paired median +3.89%, ids bit-exact, gates PASS.
-Lever: opt-in head-blocked MLA kernels (`ONPU_MLA_HEAD_BLOCK=4`) — the qk/pv dots
-re-read shared K/cache once per head (40x traffic); loading it once for 4 heads
-cut pv 8.07->4.11 ms and CPU total 29.67->25.12 ms/token, bit-exact. Record:
-`benchmark.md` latest section. MiniCPM3 prefill remains -22% and structurally
-blocked (NPU floor 1486.3 ms >= RKLLM whole 1461.6 ms).
+**MiniCPM3-4B decode WINS, verified twice (2026-11-10).**
+- soak-minicpm3-hb-v1: oNPU 6.0195 vs RKLLM 5.8260 tok/s, paired median
+  **+3.89%**, ids bit-exact, gates PASS.
+- s11 re-verify of the full stack: oNPU **6.1244/6.1298** vs RKLLM
+  5.8915/5.8545, paired median **1.0433 (+4.33%)**, sd 0.0053, 312
+  submits/token, all trials 1 GHz, gates PASS.
+Decisive levers: head-blocked MLA decode kernels (`ONPU_MLA_HEAD_BLOCK=4`, qk
+8.09->7.46, pv 8.07->4.11 ms/token) plus the session-2/3 host stack.
 
-**Remaining benchmark target (not ChatGLM): MiniCPM3-4B, behind in both
-phases** (prefill 2300.4–2412.5 ms vs RKLLM 1461.6; decode 5.309–5.342 vs 5.785
-tok/s). The team is on it (shared tasks 11–17: model-agnostic levers, harness
-gap, CPU MLA, prefill). See `benchmark.md` and `plan.md`.
+**MiniCPM3-4B prefill — improved from -29.4% to ≈-13%, still the one open
+phase.** TTFT trajectory this session (bit-exact, measured with the warm-cache
+probe; the soak's TTFT metric is corrupted by page-ins between arms):
+**2407 (recorded cohort) -> 2300 -> 1911 -> 1850 -> 1799 -> 1706 -> 1684 ms**
+vs the recorded local RKLLM **1461.6 ms**. Three bit-exact fusion levers got
+most of it: `ONPU_MLA_QK_SOFTMAX=1` (qk+exact softmax in one kernel, the padded
+13 MB score buffer never materialised, -59 ms), `ONPU_MLA_FUSED_ATTN=1` (also
+fuse the weighted value, 638.8 -> 553.0 ms attention, -86 ms), and
+`ONPU_MLA_FUSED_QUERY=1` (q_b output -> padded q_nope + rotated q_rope in one
+kernel, replacing the transpose copy + q_nope pad + rope ops, -21 ms). The
+earlier "structurally blocked / NPU floor 1486 ms" claim was **wrong** — it came
+from a non-native 32-second profile; the native prefill NPU phase is ~462 ms and
+the phase is host-bound. Final assessment + quantified residual plan:
+`analysis/minicpm3/prefill/FINAL_ASSESSMENT.md`. Closing the last ~222 ms needs
+the SDK M128/A16-C4 NPU tiling port for k=2560/4096/2304 (multi-week,
+model-specific); the remaining host levers total ~105 ms optimistically.
+
+**Remaining benchmark target (not ChatGLM): MiniCPM3-4B prefill only.** Decode
+wins; prefill is ≈-13% and needs the SDK tiling port. See `benchmark.md` and
+`analysis/minicpm3/prefill/`.
 
 The gap is now **−2.2 ms/token in oNPU's favour** (195.3 vs 197.5 ms), from +11.74 ms
 against it at session start.
