@@ -1,5 +1,31 @@
 # Model Performance Benchmark
 
+## Regression remeasurement — November 10, 2026
+
+Every current claim in this file was re-run after the session-3 changes; all
+reproduced within tolerance and the ChatGLM/MiniCPM3 wins/parity hold:
+
+| model | metric | recorded | remeasured | verdict |
+|---|---|---|---|---|
+| ChatGLM3-6B | oNPU decode | 5.1212 tok/s | **5.1207 / 5.1206** | no regression |
+| ChatGLM3-6B | paired ratio | 1.0115 | **1.0159** | win holds |
+| MiniCPM3-4B | oNPU decode | 5.7024 tok/s | **5.8484 / 5.8383** | no regression |
+| MiniCPM3-4B | paired ratio | 0.9979 | **1.0093** | parity holds (within noise) |
+| LFM2.5-VL 450M | decode / TTFT | 67.59 tok/s / 70.13 ms | **68.26 / 70.5** | no regression |
+
+One breakage was found and fixed: the recorded LFM production recipe pointed its
+`PYTHONPATH` at the main `/home/orangepi/tinygrad` tree, whose
+`benchmark_inference.py` is newer than its committed `rockchip.py`
+(`TypeError: configure() got an unexpected keyword argument
+'decode_tile_columns'`). The same recipe now runs against the consistent
+benchmark tree (`scripts/run_lfm_prod_benchmark_tree.sh`) and reproduces the
+numbers. Root fix: merge the prepared main-tree branch
+`codex/decode-parity-20261110`. The other 21 tracked models have no touched code
+path (all session levers default-OFF; the oNPU app was not changed); four
+architectures (Gemma2, InternLM2, MiniCPM4, RWKV7) were smoke-tested
+successfully on the current benchmark tree. Full report:
+[analysis/regress-20261110/REPORT.md](analysis/regress-20261110/REPORT.md).
+
 ## MiniCPM3-4B: decode reaches PARITY; prefill remains structurally behind — November 10, 2026
 
 After the session levers (submit merging 438 -> 312 ioctls/token, fast replay
