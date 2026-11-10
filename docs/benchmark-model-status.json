@@ -1,6 +1,6 @@
 {
  "schema": "benchmark-model-status-v1",
- "updated_utc": "2026-11-09T21:14:10Z",
+ "updated_utc": "2026-11-10T01:00:42Z",
  "sources": {
   "benchmark_markdown": {
    "path": "/home/orangepi/oNPU/benchmark.md",
@@ -240,6 +240,15 @@
   "remaining_selected_timing_gaps": 3
  },
  "active_studies": [
+  {
+   "model": "MiniCPM3-4B",
+   "study": "mla-head-block-decode-20261110",
+   "status": "complete - decode win",
+   "arithmetic": "bit-exact (64-id gate PASS); single-row decode path only, prefill untouched",
+   "quality": "paired median 1.0389 vs local RKLLM, 3/3 pairs ahead, sd 0.0249",
+   "copy_optimization": "ONPU_MLA_HEAD_BLOCK=4: 4 heads share one packed-K/cache load; 16/8 explicit accumulators; qk 8.09->7.46, pv 8.07->4.11, CPU total 29.67->25.12 ms/token",
+   "evidence": "analysis/session3/minicpm3-hb-soak/; analysis/minicpm3/mla-head-block/"
+  },
   {
    "model": "ChatGLM3-6B / MiniCPM3-4B",
    "study": "rkllm-target-decode-qualification-20261110",
@@ -3073,7 +3082,7 @@
    "current_runtime_requalification": "Dated measured cohort retained; later erf-GELU/head-gate app plumbing has not been remeasured for this model.",
    "api_status": "Two active-pool API workers;20 requests;40 checks;four native paths/124 projection-pool calls per path;source hashes match;owner restored fresh2.",
    "maximum_context_status": "Context512 active-pool API candidate measured; model maximum32768 unqualified",
-   "next_action": "REMAINING TARGET (both phases). Apply the model-agnostic ChatGLM levers first (block-major weight placement / submit merge / fast replay valid), then the 11.6 ms harness-vs-labels gap and the 27.17 ms CPU MLA path; prefill needs a structural decomposition (NPU-MLA prefill previously regressed - understand why first).",
+   "next_action": "Decode is QUALIFIED (soak-minicpm3-hb-v1 +3.89%, ids bit-exact, gates PASS); do not re-litigate. Remaining: prefill (-22.0% TTFT, structurally blocked host-side; needs SDK M128/A16-C4 tiling for k=2560/4096/2304).",
    "current_api_source_matches": false,
    "preferred_history": [
     {
@@ -5733,9 +5742,9 @@
    }
   }
  ],
- "update_scope": "ChatGLM3-6B decode qualification (soak-v18, +1.15%, all gates PASS) and the session-3 levers/commits; explicit remaining-target status for MiniCPM3-4B. Selected counts for the broader 21-model survey are unchanged; no all-model completion claim.",
+ "update_scope": "MiniCPM3-4B decode qualification (head-blocked MLA kernels, +3.89% vs local RKLLM, gates PASS) and the session-4 lever; all three tracked models now win decode; MiniCPM3 prefill remains the only open phase (multi-week NPU tiling dependency). No all-model completion claim.",
  "rkllm_target_status": {
-  "date": "2026-11-10",
+  "date": "2026-11-10 (latest: MiniCPM3 decode win)",
   "scope": "3-model local RKLLM target (W8A8, bit-exact ids, 55 C cold-start paired soaks)",
   "models": {
    "LFM2.5-VL 450M": {
@@ -5766,22 +5775,20 @@
     "decisive_lever": "block-major weight placement (ONPU_BLOCK_DOMAIN_ORDER): 111 -> 4 IOMMU domain switches/token, NPU phase 192.37 -> 189.94 ms"
    },
    "MiniCPM3-4B": {
-    "verdict": "REMAINING TARGET - behind in both phases",
+    "verdict": "decode now WINS (soak-minicpm3-hb-v1: paired median 1.0389, +3.89%, ids bit-exact, gates PASS); prefill remains open at -22.0% TTFT (structurally blocked host-side)",
     "prefill_ms": {
-     "onpu_range": [
-      2300.4,
-      2412.5
-     ],
+     "onpu": 2300.4,
      "rkllm": 1461.6
     },
     "decode_tok_s": {
-     "onpu_range": [
-      5.309,
-      5.342
-     ],
-     "rkllm": 5.785
+     "onpu": 6.0195,
+     "rkllm": 5.826
     },
-    "open_work": "submission/domain/harness decomposition, CPU MLA 27.17 ms, prefill structural gap; team tasks 11-17"
+    "open_work": "prefill -22.0% TTFT: host-only work cannot close it (NPU prefill phase 1486.3 ms >= RKLLM whole 1461.6); needs SDK M128/A16-C4 tiling for k=2560/4096/2304 (multi-week)",
+    "paired_median_ratio": 1.0389,
+    "sd": 0.0249,
+    "cohort": "soak-minicpm3-hb-v1-20261110 (n=3 pairs x3 trials, 64 tokens, every arm at 55 C, gate PASS)",
+    "decisive_lever": "head-blocked MLA decode kernels (ONPU_MLA_HEAD_BLOCK=4): qk/pv re-read shared K/cache once per head (40x); 4-head blocking cuts pv 8.07->4.11 and CPU total 29.67->25.12 ms/token, bit-exact"
    }
   },
   "evidence": [

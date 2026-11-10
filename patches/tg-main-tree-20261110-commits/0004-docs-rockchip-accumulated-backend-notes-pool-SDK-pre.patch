@@ -1,7 +1,7 @@
 From 35aa8ae252a71426158764db2a4fe6ce86c30b97 Mon Sep 17 00:00:00 2001
 From: lead <lead@local>
 Date: Tue, 10 Nov 2026 05:01:32 +0800
-Subject: [PATCH 04/11] docs(rockchip): accumulated backend notes (pool, SDK
+Subject: [PATCH 04/12] docs(rockchip): accumulated backend notes (pool, SDK
  prefill, MLA, RWKV, calibration)
 
 The Markdown design notes that accompany the kernel work: shared host pool, idle

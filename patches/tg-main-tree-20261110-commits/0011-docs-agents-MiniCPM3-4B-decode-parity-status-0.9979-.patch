@@ -1,7 +1,7 @@
 From 61a2bf6a0f7304db19e0b2edcdbadaabb3ce356e Mon Sep 17 00:00:00 2001
 From: lead <lead@local>
 Date: Tue, 10 Nov 2026 06:53:16 +0800
-Subject: [PATCH 11/11] docs(agents): MiniCPM3-4B decode parity status (0.9979,
+Subject: [PATCH 11/12] docs(agents): MiniCPM3-4B decode parity status (0.9979,
  -0.21%) and prefill blocker
 
 Updates the benchmark-status header: LFM2.5-VL and ChatGLM3-6B are qualified in

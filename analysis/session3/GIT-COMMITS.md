@@ -26,7 +26,7 @@ Branch **`codex/decode-parity-20261110`**, based on `oNPU` HEAD `3a1b2e1c9`,
 built in the separate worktree **`/home/orangepi/tg-commit`** so the dirty main
 working tree (48 tracked + untracked files of other pending work) is untouched.
 
-11 commits, 170 files, +19934/-381:
+12 commits, 172 files, +20090/-382:
 
 | commit | files | what |
 |---|---|---|
@@ -41,9 +41,10 @@ working tree (48 tracked + untracked files of other pending work) is untouched.
 | `d0fc42b22` | 1 | perf(rockchip): block-major weight placement removes the IOMMU domain switches (the winning lever; its message quotes soak-v17 +1.72%, which is the median over the **accepted** pairs [2,3] — pair 1 was rejected on a 5 °C start gap, so v18 is the valid standalone cohort) |
 | `582b25649` | 1 | docs(agents): AGENTS.md — session-3 status, ChatGLM decode qualified, MiniCPM3 remaining |
 | `61a2bf6a0` | 1 | docs(agents): MiniCPM3-4B decode parity status (0.9979, −0.21%) and prefill blocker |
+| `9e6335f6f` | 3 | perf(rockchip): head-blocked MLA decode kernels (ONPU_MLA_HEAD_BLOCK) + MiniCPM3 decode win |
 
 Reproduce/export: `git format-patch 3a1b2e1c9..codex/decode-parity-20261110`
-is saved in `patches/tg-main-tree-20261110-commits/` (11 patches).
+is saved in `patches/tg-main-tree-20261110-commits/` (12 patches).
 
 ### Verification of the branch (done before export)
 
@@ -94,6 +95,6 @@ until hardware-soaked.
 
 Applied with `git am` to a fresh worktree at base `3a1b2e1c9`: all 9 patches apply
 cleanly (one pre-existing whitespace-at-EOF warning), and the resulting tree hash
-`c2d5438a5b344d5b86bac6f54d55c7d116f5c8ef` is **identical** to the branch tree;
+`179398aa1c049d2fa8556d2da0bf526cce5e3c28` is **identical** to the branch tree;
 the 6 lever files hash as above. So the exported series reproduces the reviewed
 branch byte-for-byte from the committed base.

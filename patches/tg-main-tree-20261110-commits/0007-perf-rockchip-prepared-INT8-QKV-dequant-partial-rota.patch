@@ -1,7 +1,7 @@
 From 4c04ae856760907c9c7fad2da0df0fc61a73e409 Mon Sep 17 00:00:00 2001
 From: allbilly <53866088+allbilly@users.noreply.github.com>
 Date: Tue, 10 Nov 2026 05:05:18 +0800
-Subject: [PATCH 07/11] perf(rockchip): prepared INT8 QKV
+Subject: [PATCH 07/12] perf(rockchip): prepared INT8 QKV
  dequant+partial-rotary+KV-cache kernel for decode
 
 One-token decode previously ran three separate host launches per layer between
