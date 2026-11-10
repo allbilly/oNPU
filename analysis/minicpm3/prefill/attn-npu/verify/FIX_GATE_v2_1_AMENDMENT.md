@@ -195,3 +195,36 @@ Expected after the fix: row 0 compares exactly as before (A2 BUG: `d0_max=2.4994
 prefill corruption is real and independent of teacher forcing); rows 1..15 now become valid
 same-prefix measurements and should be far below the invalid 10-21 table; A3 verdict then follows
 the envelope bands. A1/A2/A3/A4/A6/A7 otherwise unchanged.
+
+## 7. Pre-A1 partial device-stage certification (2026-11-10 19:12; NOT an A1 pass)
+
+Source: Lead's dump arm `/tmp/minicpm3-attn-dump-v4` (blocks 0/1/61; inputs skipped, FP32 refs
+missing); stream-diag's `abiaudit/DUMP_V4_STAGE_CERTIFICATION.md`. The verifier re-derived the
+device semantics independently in numpy (official contract unchanged):
+
+| check on real dumped data | verifier result |
+|---|---|
+| QK: `scores == qa @ deblock(ka)^T` per head | rel **9.2e-8** (b0), 5.5e-8 (b1), 9.2e-8 (b61) -> device QK plan CORRECT |
+| softmax pack: `prob == exact-order softmax(scores)` | max|d| **2.60e-4** (b0), 2.44e-4 (b1), 2.44e-4 (b61) -> fp16 packing class, pack CORRECT; causal-mask tail zeros verified |
+| PV: `ctx == prob @ deblock(va)^T` | rel **9.8e-8** (b0), 6.3e-8 (b1), 8.8e-8 (b61) -> device PV plan CORRECT |
+| finiteness / layouts | all dumped stages finite; `exp_lhs` replicated identically across the 40 heads; `k_nope`/`v_exp` finite |
+
+Notes: block 0 raw scores are much larger (`[-4.44e3, 1.54e4]`) than blocks 1/61 (`[-556,318]`,
+`[-176,264]`); after the `1/sqrt(96)` scale the softmax is well-defined (float64 reference gives
+max|d| 2.60e-4). The comparator's `exp2v` is the unguarded fast path and overflows on block 0
+(the verifier reproduced the NaN with a scalar copy; `np.exp2(float64)` is the interim fix) ->
+comparator must port the two-path guard.
+
+**This does NOT satisfy A1**: A1 still needs the FP32 absorbed reference (`ref_*`) and per-head/row
+rel-rms (contract `abiaudit/A1_DUMP_CONTRACT.md`, checker `a1_check.py 2456dc3c...`). With QK,
+softmax and PV certified correct on real data, the residual suspects for the A2 O(1) prefill shift
+(`d0_max=2.4994`) are:
+1. the **expansion** stage (`k_nope = c_kv @ W_kb`, `v_exp = c_kv @ W_vb^T`) - the only compute
+   stage not certifiable from v4 (needs `ref_k_nope`/`ref_v_exp` from the fixed dump);
+2. the **hook input operands** (q_nope/q_rope from the fused split, c_kv, k_rope) differing from
+   the FP32 reference path;
+3. **accumulated fp16-class error across 62 layers** (the tier-2a envelope arm decides).
+Required dump fixes (minicpm-prefill; relayed): stash the **padded concrete** operands
+(`capacity_input(...)`) instead of symbolic views; derive `ctx_npu` from the dumped `ctx`
+(`ctx.transpose(1,0,2).reshape(rows,-1)`); port the guarded/float64 `exp2v` in the comparator;
+optionally dump the reference expansions. Until then A1 remains INCOMPLETE and no A1 verdict exists.
