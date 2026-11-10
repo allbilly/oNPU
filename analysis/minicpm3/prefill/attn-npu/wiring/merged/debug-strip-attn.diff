@@ -1,0 +1,39 @@
+--- /home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/wiring/merged/pre-clean/rockchip_mla_npu_attn.py.measured	2026-11-10 17:22:06.786371296 +0800
++++ tinygrad/llm/kernels/rockchip_mla_npu_attn.py	2026-11-10 17:22:06.833037350 +0800
+@@ -19,7 +19,7 @@
+ from __future__ import annotations
+ import inspect
+ from tinygrad import Tensor, dtypes
+-from tinygrad.helpers import ContextVar, getenv
++from tinygrad.helpers import ContextVar
+ from tinygrad.llm.kernels.rockchip import grouped_matmul, pack_grouped_weight
+ 
+ ONPU_ATTN_FP16_NPU = ContextVar('ONPU_ATTN_FP16_NPU', 0)
+@@ -114,26 +114,11 @@
+     v_exp = _grouped_fp16(exp_lhs, self.vb, self.v_dim, static_rhs=True)             # (heads, cap, 64) f32
+     ka = pack.mla_npu_pack_k(k_nope, dense_kr, self.capacity).to('ROCKCHIP')  # keys==rows==capacity (start=0)
+     va = pack.mla_npu_pack_v(v_exp, self.capacity).to('ROCKCHIP')                    # (heads, 4, 4, 16, 32)
+-    if getenv('ONPU_ATTN_NPU_DEBUG_QK',0):
+-      # debug: CPU fp32 QK from the same operands (isolates the NPU QK plan)
+-      dq=dense_q.reshape(self.heads,self.capacity,self.nope).float()
+-      dr=dense_r.reshape(self.heads,self.capacity,self.rope).float()
+-      kn=k_nope.reshape(self.heads,self.capacity,self.nope).float()
+-      kr2=dense_kr.reshape(1,1,self.capacity,self.rope).reshape(self.capacity,self.rope).float()
+-      scores=dq@kn.transpose(1,2)+dr@kr2.transpose(0,1)
+-    else:
+-      scores = _grouped_fp16(qa, ka, self.capacity)                                    # (heads, cap, 128) f32
++    scores = _grouped_fp16(qa, ka, self.capacity)                                    # (heads, cap, 128) f32
+     try:
+       prob = pack.mla_npu_pack_prob(scores, 0, rows, self._pool_address())       # (heads, cap, 128) fp16
+     except TypeError:  # pack module without the pool-dispatch patch: shipped serial path
+       prob = pack.mla_npu_pack_prob(scores, 0, rows)
+-    if getenv('ONPU_ATTN_NPU_DEBUG',0):
+-      import numpy as np
+-      pa=np.asarray(prob.numpy()); sa=np.asarray(scores.numpy())
+-      print('DEBUG prob',pa.shape,'finite',bool(np.isfinite(pa).all()),'min',float(pa.min()),'max',float(pa.max()),
+-            'nan',int(np.isnan(pa).sum()),'inf',int(np.isinf(pa).sum()),flush=True)
+-      print('DEBUG scores finite',bool(np.isfinite(sa).all()),'min',float(sa.min()),'max',float(sa.max()),
+-            'nan',int(np.isnan(sa).sum()),'inf',int(np.isinf(sa).sum()),flush=True)
+     ctx = _grouped_fp16(prob, va, self.v_dim)                                        # (heads, cap, 64) f32
+     out = pack.mla_npu_unpack_context(ctx, rows)                                     # (capacity, heads*64) f32
+     result=out.reshape(1, self.capacity, self.heads*self.v_dim)

@@ -1,0 +1,34 @@
+--- a/tinygrad/llm/kernels/rockchip_replay.py
++++ b/tinygrad/llm/kernels/rockchip_replay.py
+@@ -725,8 +725,20 @@
+     if (plan:=runtime.bindings.get(key)) is None: raise UnsupportedReplay('NPU binding not prepared')
+     out,lhs,rhs = raw
+     if out.meta.cpu_clean_version!=out.meta.version: raise UnsupportedReplay('dirty NPU output mapping')
+-    if plan.weight_version!=(rhs.meta.obj_addr,rhs.meta.version): raise UnsupportedReplay('unverified matrix weights')
+-    if plan.dynamic_weights:
++    # ABI 10 (dynamic row-major, trusted in-graph pack operands): the rhs buffer is produced by
++    # the pack kernels each call, so its identity/version is expected to change; the finiteness
++    # contract is documented and checked by ONPU_MLA_NPU_PACK_CHECK. Skip the identity gate.
++    trusted_dynamic = bool(getattr(plan,'row_major',False))  # ABI 9/10: immutable packed or in-graph pack operands
++    if not trusted_dynamic and plan.weight_version!=(rhs.meta.obj_addr,rhs.meta.version):
++      raise UnsupportedReplay('unverified matrix weights '
++        f'dyn={plan.dynamic_weights} skip={getattr(plan,"skip_finite_checks",False)} '
++        f'm={plan.m} n={plan.n} k={plan.k} groups={getattr(plan,"groups",None)} '
++        f'ver={plan.weight_version} want={(rhs.meta.obj_addr,rhs.meta.version)}')
++    if getattr(plan,'skip_finite_checks',False) or getattr(plan,'row_major',False):
++      # ABI 9: immutable packed weights (no per-replay weight validation by design).
++      # ABI 10: operands are produced by trusted in-graph pack kernels; skip both scans.
++      pass
++    elif plan.dynamic_weights:
+       self.statements.append(f'if(!all_finite_half((const unsigned short*){rhs.addr+plan.rhs_offset}ULL,'
+         f'{getattr(plan,"weight_groups",plan.groups)*plan.n*plan.k}UL))'
+         f'return {5000000+index};')
+@@ -739,7 +751,7 @@
+       scale_address=lhs.addr+getattr(plan,'scale_offset',0)
+       self.statements.append(f'for(int r=0;r<{scale_rows};r++){{float s=((const float*){scale_address}ULL)[r];'
+         f'unsigned b=((const unsigned*){scale_address}ULL)[r];if(!(s>0.0f) || (b&0x7f800000)==0x7f800000)return {1000000+index};}}')
+-    else:
++    elif not getattr(plan,'skip_finite_checks',False):
+       self.statements.append(f'if(!all_finite_half((const unsigned short*){lhs.addr+plan.lhs_offset}ULL,{plan.groups*plan.m*plan.k}UL))'
+         f'return {1000000+index};')
+     if getattr(self,'_merge_max_group',0) and mergeable_plan(plan):

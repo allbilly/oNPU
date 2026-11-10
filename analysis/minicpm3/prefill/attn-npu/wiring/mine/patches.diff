@@ -1,0 +1,412 @@
+--- a/tinygrad/llm/kernels/rockchip_mla_npu_attn.py
++++ b/tinygrad/llm/kernels/rockchip_mla_npu_attn.py
+@@ -0,0 +1,133 @@
++"""Opt-in vendor-style FP16 NPU MLA **prefill** attention (graph-level form).
++
++MiniCPM3-4B prefill only.  Replaces the exact-FP32 CPU absorbed MLA attention and the two
++absorbed CPU projections with the vendor's unabsorbed form:
++
++  k_nope = c_kv @ W_kb,  v = c_kv @ W_vb          (grouped FP16, static weights)
++  scores = q @ [k_nope|k_rope]^T                  (grouped FP16, dynamic K rhs)
++  P      = exact-order causal softmax(scores)     (CPU, shipped fused-kernel arithmetic)
++  ctx    = P @ v                                  (grouped FP16, dynamic V rhs)
++  out    = token-major(ctx)                       (CPU)
++
++All four matmuls use the already-wired `grouped_matmul(..., dynamic_weights=True, row_major=True)`
++(version-8 dynamic row-major FP16 plans, k<=512/n<=512/m<=128). The K/V dynamic rhs and the
++row-major lhs packs come from `tinygrad.runtime.support.rockchip_mla_npu_pack` (stream-diag task-25).
++
++Decode and any non-matching geometry fall back to the shipped CPU absorbed path unchanged; with
++`ONPU_ATTN_FP16_NPU=0` nothing is installed and the graph is byte-identical to today.
++"""
++from __future__ import annotations
++import inspect
++from tinygrad import Tensor, dtypes
++from tinygrad.helpers import ContextVar
++from tinygrad.llm.kernels.rockchip import grouped_matmul, pack_grouped_weight
++
++ONPU_ATTN_FP16_NPU = ContextVar('ONPU_ATTN_FP16_NPU', 0)
++
++
++def _static_start(start:int|object) -> int|None:
++  """Resolve a bound/constant position UOp to its captured integer (prefill binds start_pos to 0)."""
++  if type(start) is int: return start
++  from tinygrad.uop.ops import Ops, UOp
++  if isinstance(start,UOp):
++    if start.op is Ops.CONST: return int(start.arg)
++    if start.op is Ops.PARAM and getattr(start.arg,'val',None) is not None: return int(start.arg.val)
++  return None
++
++# Qualified geometry (the only MLA geometry MiniCPM3-4B ships).
++_HEADS, _CONTEXT, _LATENT, _ROPE, _NOPE, _V_DIM = 40, 512, 256, 32, 64, 64
++_WIDTH, _CAPACITY = _LATENT + _ROPE, 128
++
++
++def _grouped_fp16(lhs:Tensor, rhs:Tensor, columns:int, *, static_rhs:bool=False) -> Tensor:
++  """grouped_matmul with the version-8/9 dynamic row-major FP16 ABI, tolerant of a not-yet-patched tree."""
++  kwargs:dict[str,object]={'cores':3,'dynamic_weights':not static_rhs,'row_major':True}
++  if 'validate_finite' in inspect.signature(grouped_matmul).parameters:
++    kwargs['validate_finite']=False  # ABI 10: skip the per-replay weight scan once stream-diag's patch lands
++  try:
++    return grouped_matmul(lhs, rhs, columns, **kwargs)  # type: ignore[arg-type]
++  except (TypeError, ValueError):
++    if static_rhs:  # ABI 9 (static row-major) not present yet: the scan-paying dynamic path is equivalent
++      return grouped_matmul(lhs, rhs, columns, cores=3, dynamic_weights=True, row_major=True)
++    raise
++
++
++class MLANPUAttention:
++  """Per-block prefill attention hook. Holds the packed static expansion weights of one layer."""
++  def __init__(self, key_b:Tensor, value_b:Tensor):
++    if (not isinstance(key_b,Tensor) or not isinstance(value_b,Tensor)
++        or key_b.shape!=(_HEADS,_LATENT,_NOPE) or value_b.shape!=(_HEADS,_V_DIM,_LATENT)
++        or key_b.device!='CPU' or value_b.device!='CPU'
++        or key_b.dtype is not dtypes.half or value_b.dtype is not dtypes.half):
++      raise ValueError('Unsupported MLA expansion weights')
++    # grouped weight is (groups, columns, depth): k_nope = c_kv @ W_kb with W_kb[kv_lora_rank, nope]
++    self.heads,self.capacity,self.context = _HEADS,_CAPACITY,_CONTEXT
++    self.nope,self.rope,self.v_dim,self.latent = _NOPE,_ROPE,_V_DIM,_LATENT
++    self.kb = pack_grouped_weight(key_b.transpose(1,2).contiguous().realize())  # (heads, nope, latent)
++    self.vb = pack_grouped_weight(value_b.contiguous().realize())               # (heads, v_dim, latent)
++
++  def install_name(self) -> str: return 'npu_mla_prefill_attn'
++
++  def __call__(self, q_nope:Tensor, q_rope:Tensor, c_kv:Tensor, k_rope:Tensor, start:int, rows:int) -> Tensor|None:
++    """Return token-major (1, rows, heads*v_dim) FP32, or None to request the shipped CPU path."""
++    # MVP guard set: single full chunk (the benchmark prompt is one 128-token prefill chunk).
++    # The traced prefill graph carries a SYMBOLIC token dim, so row/shape checks must not
++    # evaluate symbolic comparisons: validate through max_shape and let the pack kernels take
++    # the fixed qualified extent (capacity). Otherwise the hook falls back to the CPU path.
++    if not isinstance(rows,int): rows=self.capacity
++    if (rows!=self.capacity or _static_start(start)!=0
++        or q_nope.device!='CPU' or q_rope.device!='CPU' or c_kv.device!='CPU' or k_rope.device!='CPU'
++        or q_nope.dtype is not dtypes.float or q_rope.dtype is not dtypes.float
++        or c_kv.dtype is not dtypes.float or k_rope.dtype is not dtypes.float
++        or q_nope.ndim!=4 or q_rope.ndim!=4
++        or q_nope.shape[:2]!=(1,self.heads) or q_rope.shape[:2]!=(1,self.heads)
++        or not isinstance(q_nope.shape[-1],int) or q_nope.shape[-1]!=self.nope
++        or not isinstance(q_rope.shape[-1],int) or q_rope.shape[-1]!=self.rope
++        or int(q_nope.max_shape[2])!=self.capacity or int(q_rope.max_shape[2])!=self.capacity
++        or int(c_kv.max_shape[1])!=self.capacity or int(k_rope.max_shape[2])!=self.capacity
++        or int(c_kv.max_shape[2])!=self.latent or int(k_rope.max_shape[3])!=self.rope
++        or tuple(c_kv.shape)[0]!=1 or tuple(k_rope.shape)[:2]!=(1,1)):
++      return None
++    from tinygrad.llm.kernels.rockchip_padding import capacity_input
++    from tinygrad.runtime.support import rockchip_mla_npu_pack as pack
++
++    dense_q = capacity_input(q_nope).contiguous()
++    dense_r = capacity_input(q_rope).contiguous()
++    dense_k = capacity_input(c_kv).contiguous()
++    dense_kr = capacity_input(k_rope).contiguous()
++    def _opt_call(fn, *args):
++      """Accept both (..., capacity) and (...,) pack signatures while the pack module lands."""
++      try: return fn(*args, self.capacity)
++      except TypeError: return fn(*args)
++    qa = _opt_call(pack.mla_npu_pack_query, dense_q, dense_r, rows)                  # (heads, cap, 96) fp16
++    exp_lhs = _opt_call(pack.mla_npu_pack_expand_lhs, dense_k, rows)                 # (heads, cap, 256) fp16
++    k_nope = _grouped_fp16(exp_lhs, self.kb, self.nope, static_rhs=True)             # (heads, cap, 64) f32
++    v_exp = _grouped_fp16(exp_lhs, self.vb, self.v_dim, static_rhs=True)             # (heads, cap, 64) f32
++    ka = pack.mla_npu_pack_k(k_nope, dense_kr, self.capacity).to('ROCKCHIP')  # keys==rows==capacity (start=0)
++    va = pack.mla_npu_pack_v(v_exp, self.capacity).to('ROCKCHIP')                    # (heads, 4, 4, 16, 32)
++    scores = _grouped_fp16(qa, ka, self.capacity)                                    # (heads, cap, 128) f32
++    prob = pack.mla_npu_pack_prob(scores, 0, rows)                               # (heads, cap, 128) fp16
++    ctx = _grouped_fp16(prob, va, self.v_dim)                                        # (heads, cap, 64) f32
++    out = pack.mla_npu_unpack_context(ctx, rows)                                     # (capacity, heads*64) f32
++    return out[:rows].contiguous().reshape(1, rows, self.heads*self.v_dim)
++
++
++def configure_prefill(model, pool=None) -> int:
++  """Install the opt-in NPU prefill attention hook. Raises when the flag is set but nothing is eligible."""
++  if not ONPU_ATTN_FP16_NPU: return 0
++  from tinygrad.llm.model import MLATransformerBlock
++  blocks=[b for b in getattr(model,'blk',[]) if isinstance(b,MLATransformerBlock)]
++  installed=0
++  for block in blocks:
++    c=getattr(block,'config',None)
++    if (c is None or (getattr(c,'n_heads',0),getattr(c,'kv_lora_rank',0),getattr(c,'rope_dim',0),getattr(c,'v_head_dim',0))
++        !=(_HEADS,_LATENT,_ROPE,_V_DIM) or getattr(c,'max_context',0)>_CONTEXT):continue
++    kb=block.attn_k_b.get('weight') if isinstance(getattr(block,'attn_k_b',None),dict) else None
++    vb=block.attn_v_b.get('weight') if isinstance(getattr(block,'attn_v_b',None),dict) else None
++    try:block.npu_mla_prefill_attn=MLANPUAttention(kb,vb)
++    except (ValueError,TypeError):continue
++    installed+=1
++  if not installed:
++    raise RuntimeError('ONPU_ATTN_FP16_NPU=1 but no eligible MLA transformer block was found '
++                       '(need MiniCPM3-4B MLA geometry (40 heads, kv_lora 256, rope 32, v 64))')
++  return installed
+--- a/tinygrad/llm/kernels/rockchip_mla_attention.py
++++ b/tinygrad/llm/kernels/rockchip_mla_attention.py
+@@ -306,8 +306,16 @@
+   for block in getattr(model,'blk',[]):
+     if isinstance(block,MLATransformerBlock) and isinstance(getattr(block,'cpu_mla_attention',None),MLAAttention):
+       delattr(block,'cpu_mla_attention')
++    if isinstance(block,MLATransformerBlock) and hasattr(block,'npu_mla_prefill_attn'):
++      delattr(block,'npu_mla_prefill_attn')
+   hooks=_hooks(model,pool) if enabled else []
+   for block,hook in hooks:
+     block.cpu_mla_attention=hook
+     if hasattr(block,'cache_k'):block.cache_k.realize()
++  # Opt-in vendor-style FP16 NPU prefill attention. Decode keeps the exact FP32 CPU hook above;
++  # this only replaces the rows>1 attention path on MiniCPM3-4B MLA blocks.
++  from tinygrad.llm.kernels.rockchip_mla_npu_attn import ONPU_ATTN_FP16_NPU, configure_prefill
++  if bool(ONPU_ATTN_FP16_NPU):
++    if not hooks: raise RuntimeError('ONPU_ATTN_FP16_NPU=1 requires the CPU MLA attention hook (--cpu-mla-attention)')
++    configure_prefill(model,pool=pool)
+   return len(hooks)
+--- a/tinygrad/llm/model.py
++++ b/tinygrad/llm/model.py
+@@ -462,7 +462,13 @@
+       q_nope, q_rope = q[..., :q_nope_head_dim], q[..., q_nope_head_dim:]
+       if not self.config.ssm or not self.config.ssm.kda: q_rope = apply_rope(q_rope, self.freqs_cis[start_pos:start_pos+T])
+     projections=getattr(self,'npu_mla_projections',None) or getattr(self,'cpu_mla_projections',None)
+-    q_nope = projections.query(q_nope) if projections is not None else q_nope @ self.attn_k_b["weight"].transpose(-1, -2)
++    # Opt-in prefill-only vendor-style FP16 NPU attention (ONPU_ATTN_FP16_NPU=1): it consumes the raw
++    # (unabsorbed) queries, so the absorbed projection is resolved after the hook decision below.
++    npu_prefill_attn=getattr(self,'npu_mla_prefill_attn',None)
++    npu_prefill=npu_prefill_attn is not None and int(q_nope.max_shape[2])>1
++    q_nope_raw,q_rope_raw=q_nope,q_rope
++    if not npu_prefill:
++      q_nope = projections.query(q_nope) if projections is not None else q_nope @ self.attn_k_b["weight"].transpose(-1, -2)
+ 
+     kv_a = self.attn_kv_a_mqa(x)
+     c_kv = self.attn_kv_a_norm(kv_a[..., :self.config.kv_lora_rank])
+@@ -473,6 +479,11 @@
+     cache = Tensor(self.cache_k.uop.after(self.cache_k[:, :, start_pos:start_pos+T, :].uop.store(k_store.uop)))
+     k = cache[:, :, 0:start_pos+T, :]
+     v = k[..., :self.config.kv_lora_rank]
++    if npu_prefill:
++      npu_context = npu_prefill_attn(q_nope_raw,q_rope_raw,c_kv,k_rope,start_pos,T)
++      if npu_context is not None: return self.attn_output(npu_context)
++      # Geometry rejected at call time: fall back to the shipped absorbed projection path.
++      q_nope = projections.query(q_nope_raw) if projections is not None else q_nope_raw @ self.attn_k_b["weight"].transpose(-1, -2)
+ 
+     mla = getattr(self,'cpu_mla_attention',None)
+     fused_prefill = (mla is not None and int(q_nope.max_shape[2])>1 and not getenv('ONPU_MLA_LEGACY_Q',0))
+--- a/test/runtime/test_rockchip_mla_npu_attn.py
++++ b/test/runtime/test_rockchip_mla_npu_attn.py
+@@ -0,0 +1,81 @@
++"""CPU-only tests for the opt-in FP16 NPU MLA prefill attention wiring (ONPU_ATTN_FP16_NPU).
++
++No NPU is opened: these tests cover the flag/installation guard logic, the captured start-position
++resolution, and the register-level plan descriptors against the validated plan dump. The end-to-end
++graph path and the pack-layout byte-exactness are covered by `verify_attn_pack_layout.py`
++(stream-diag's pack module) and the hardware A/B (Lead).
++"""
++from __future__ import annotations
++import json, struct
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++from tinygrad import Tensor, dtypes
++from tinygrad.uop.ops import Ops, UOp
++
++from tinygrad.llm.kernels.rockchip_mla_npu_attn import (
++  MLANPUAttention, ONPU_ATTN_FP16_NPU, _static_start)
++
++PLAN_DUMP = Path('/home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/plan_dump.json')
++
++
++def test_flag_default_off():
++  assert not bool(ONPU_ATTN_FP16_NPU)
++
++
++def test_static_start_resolution():
++  v = UOp.variable('start_pos', 0, 511)
++  assert _static_start(0) == 0
++  assert _static_start(7) == 7
++  assert _static_start(v.bind(0)) == 0
++  assert _static_start(v.bind(128)) == 128
++  assert _static_start(v) is None
++
++
++def test_configure_off_is_noop():
++  from tinygrad.llm.kernels.rockchip_mla_attention import configure
++  model = SimpleNamespace(blk=[])
++  assert configure(model, enabled=False) == 0
++  assert not hasattr(model, 'blk') or all(not hasattr(b, 'cpu_mla_attention') for b in model.blk)
++
++
++def test_configure_on_without_hook_raises(monkeypatch):
++  import tinygrad.llm.kernels.rockchip_mla_npu_attn as attn
++  from tinygrad.llm.kernels.rockchip_mla_attention import configure
++  monkeypatch.setattr(attn, 'ONPU_ATTN_FP16_NPU', 1)
++  with pytest.raises(RuntimeError):
++    configure(SimpleNamespace(blk=[]), enabled=False)
++
++
++def test_hook_rejects_decode_rows():
++  """Without constructing weights (would open the NPU), check the guard needs an instance: use __new__."""
++  hook = MLANPUAttention.__new__(MLANPUAttention)
++  hook.heads, hook.capacity, hook.context = 40, 128, 512
++  hook.nope, hook.rope, hook.v_dim, hook.latent = 64, 32, 64, 256
++  def cpu(*shape): return Tensor.empty(*shape, device='CPU', dtype=dtypes.float)
++  # decode (rows != capacity) and non-zero start must fall back
++  assert hook(cpu(1, 40, 128, 64), cpu(1, 40, 128, 32), cpu(1, 128, 256), cpu(1, 1, 128, 32), 0, 1) is None
++  assert hook(cpu(1, 40, 128, 64), cpu(1, 40, 128, 32), cpu(1, 128, 256), cpu(1, 1, 128, 32), 7, 128) is None
++  # wrong geometry dtypes must fall back
++  assert hook(cpu(1, 40, 128, 64).half(), cpu(1, 40, 128, 32), cpu(1, 128, 256), cpu(1, 1, 128, 32), 0, 128) is None
++
++
++def test_plan_descriptors_match_dump():
++  """The four grouped plans must match the register-level plan dump validated in the GO report."""
++  if not PLAN_DUMP.exists():
++    pytest.skip('plan_dump.json not available')
++  dump = json.loads(PLAN_DUMP.read_text())
++  from tinygrad.llm.kernels.rockchip import _grouped
++  plans = {'expand_k_nope': (128, 64, 256), 'expand_v': (128, 64, 256), 'qk': (128, 128, 96), 'pv': (128, 64, 128)}
++  for name, (m, n, k) in plans.items():
++    program = _grouped(Tensor.empty(40, m, n, device='CPU', dtype=dtypes.float).uop,
++                       Tensor.empty(40, m, k, device='CPU', dtype=dtypes.half).uop,
++                       Tensor.empty(40, n // 16, k // 32, 16, 32, device='CPU', dtype=dtypes.half).uop,
++                       40, m, n, k, 128, 3, True, True)
++    binary = next(u.arg for u in program.src if u.op is Ops.BINARY)
++    got = dict(zip(('m', 'n', 'k', 'cores', 'groups', 'tile', 'marker', 'version'), struct.unpack('<8I', binary)))
++    want = dump['new_plans_per_layer'][name]
++    assert (got['m'], got['n'], got['k'], got['cores'], got['groups'], got['tile'], got['version']) == \
++           (want['m'], want['n'], want['k'], want['cores'], want['groups'], want['tile'], want['version']), name
++    assert got['marker'] == 0x47524d4d
+--- a/scripts/mla_npu_attn_numeric_report.py
++++ b/scripts/mla_npu_attn_numeric_report.py
+@@ -0,0 +1,141 @@
++"""CPU-only numeric report for the FP16 NPU MLA prefill attention path (no NPU touched).
++
++Simulates the exact numerics of the wired graph path:
++  expansions fp16 x fp16 -> fp32 accumulate; row-major FP16 lhs; QK/PV fp16 x fp16 -> fp32
++  accumulate; exact-order CPU softmax on the f32 scores; fp16 probability operand for PV.
++against the shipped absorbed FP32 CPU reference (current fused kernel semantics: f32 projections,
++f32 qk/pv, exact-order softmax), at the real MiniCPM3-4B shapes but with synthetic activations
++(GGUF weights unavailable offline). Reports max/relative error and the downstream dynamic-INT8
++code churn of the attention output (the quantity that perturbs attn_output/logits).
++
++Run: python3 scripts/mla_npu_attn_numeric_report.py [--seed N]
++"""
++from __future__ import annotations
++import argparse, json
++from pathlib import Path
++import numpy as np
++
++HEADS, ROWS, CTX, LATENT, NOPE, ROPE, VDIM = 40, 128, 128, 256, 64, 32, 64
++SCALE = np.float32(1.0 / np.sqrt(96.0))
++LOG2E = np.float32(1.4426950216293335)
++POLY = [np.float32(x) for x in (0.00015359208919107914, 0.0013392627006396651, 0.009618384763598442,
++                                0.055503472685813904, 0.24022644758224487, 0.6931471824645996, 1.0)]
++
++
++def f16(x): return np.asarray(x, dtype=np.float32).astype(np.float16)
++def f32(x): return np.asarray(x, dtype=np.float32)
++
++
++def exp2_poly(x):
++  x = f32(x)
++  q = np.trunc(x + np.where(x < 0, np.float32(-0.5), np.float32(0.5))).astype(np.int32)
++  s = f32(x - q.astype(np.float32))
++  y = POLY[0]
++  for c in POLY[1:]: y = f32(y * s + c)
++  return (y.view(np.int32) + q * np.int32(0x800000)).view(np.float32)
++
++
++def exact_softmax(scores):
++  """Shipped fused-kernel order: causal end=r+1, -inf tail, sequential max, (s-max)*log2e, exp2 poly, sequential sum, divide."""
++  probs = np.zeros((HEADS, ROWS, CTX), dtype=np.float32)
++  for h in range(HEADS):
++    for r in range(ROWS):
++      end = r + 1
++      sc = f32(f32(scores[h, r, :end]) * SCALE)
++      maximum = np.float32(np.max(sc))
++      e = exp2_poly(f32(f32(sc - maximum) * LOG2E))
++      total = np.float32(0.0)
++      t = 0
++      while t + 4 <= end:
++        for j in range(4): total = np.float32(total + e[t + j])
++        t += 4
++      while t < end:
++        total = np.float32(total + e[t])
++        t += 1
++      probs[h, r, :end] = f32(e / total)
++  return probs
++
++
++def reference(c_kv, k_rope, q_nope, q_rope, w_kb, w_vb):
++  """Shipped absorbed FP32 CPU path: projections, f32 qk(+scale), exact softmax, f32 pv, value projection."""
++  q_abs = np.einsum('rhc,hdc->rhd', f32(q_nope), f32(w_kb), optimize=True)          # (rows,heads,latent)
++  scores = np.einsum('rhd,td->hrt', q_abs, f32(c_kv), optimize=True)
++  scores += np.einsum('rhc,tc->hrt', f32(q_rope), f32(k_rope), optimize=True)
++  probs = exact_softmax(scores)
++  ctx = np.einsum('hrt,tv->hrv', probs, f32(c_kv), optimize=True)                   # (heads,rows,latent)
++  out = np.einsum('hrv,hcv->hrc', ctx, f32(w_vb), optimize=True)                    # value projection
++  return out.transpose(1, 0, 2).reshape(ROWS, HEADS * VDIM)
++
++
++def npu_path(c_kv, k_rope, q_nope, q_rope, w_kb, w_vb):
++  """Wired graph numerics: FP16 operands, FP32 accumulation; exact-order softmax on f32 scores; FP16 P."""
++  c16, kr16 = f16(c_kv), f16(k_rope)
++  q16 = f16(np.concatenate([q_nope, q_rope], axis=-1))                              # (rows,heads,96)
++  wkb16, wvb16 = f16(w_kb), f16(w_vb)
++  k_nope = np.einsum('tl,hld->htd', c16.astype(np.float32), wkb16.astype(np.float32), optimize=True)
++  v_exp = np.einsum('tl,hcl->htc', c16.astype(np.float32), wvb16.astype(np.float32), optimize=True)
++  k_full = f16(np.concatenate([k_nope, np.broadcast_to(kr16[None], (HEADS, CTX, ROPE))], axis=-1))
++  v_full = f16(v_exp)
++  scores = np.einsum('rhq,hkq->hrk', q16.astype(np.float32), k_full.astype(np.float32), optimize=True)
++  probs = exact_softmax(scores)
++  p16 = f16(probs)
++  ctx = np.einsum('hrk,hkv->hrv', p16.astype(np.float32), v_full.astype(np.float32), optimize=True)
++  return ctx.transpose(1, 0, 2).reshape(ROWS, HEADS * VDIM)
++
++
++def quant_codes(x):
++  out = np.zeros(x.shape, dtype=np.int32)
++  for r in range(x.shape[0]):
++    row = f32(x[r])
++    largest = np.float32(np.max(np.abs(row)))
++    scale = np.float32(largest / np.float32(127.0))
++    if scale < np.float32(1e-8): scale = np.float32(1e-8)
++    out[r] = np.clip(np.rint(f32(row / scale)).astype(np.int32), -127, 127)
++  return out
++
++
++def main():
++  ap = argparse.ArgumentParser()
++  ap.add_argument('--seed', type=int, default=20261110)
++  ap.add_argument('--json', type=Path, default=Path(__file__).resolve().parent.parent / 'scripts' / 'mla_npu_attn_numeric_report.json')
++  args = ap.parse_args()
++  rng = np.random.default_rng(args.seed)
++  reports = []
++  for wscale in (0.25, 0.0625):   # brackets plausible GGUF weight scales for the absorbed matrices
++    c_kv = f32(rng.normal(0, 1.0, (CTX, LATENT)))                 # RMSNorm output, unit RMS
++    k_rope = f32(rng.normal(0, 1.0, (CTX, ROPE)))
++    q_nope = f32(rng.normal(0, 1.0, (ROWS, HEADS, NOPE)))
++    q_rope = f32(rng.normal(0, 1.0, (ROWS, HEADS, ROPE)))
++    w_kb = f32(rng.normal(0, wscale, (HEADS, LATENT, NOPE)))
++    w_vb = f32(rng.normal(0, wscale, (HEADS, VDIM, LATENT)))
++    ref = reference(c_kv, k_rope, q_nope, q_rope, w_kb, w_vb)
++    new = npu_path(c_kv, k_rope, q_nope, q_rope, w_kb, w_vb)
++    diff = f32(new - ref)
++    denom = np.maximum(np.abs(ref), np.float32(1e-6))
++    qref, qnew = quant_codes(ref), quant_codes(new)
++    row = {
++      'weight_scale': wscale,
++      'ref_absmax': float(np.max(np.abs(ref))),
++      'max_abs_error': float(np.max(np.abs(diff))),
++      'max_rel_error': float(np.max(np.abs(diff) / denom)),
++      'rel_rms': float(np.sqrt(np.mean(diff ** 2)) / np.sqrt(np.mean(ref ** 2))),
++      'int8_codes': int(qref.size),
++      'int8_codes_changed': int(np.count_nonzero(qref != qnew)),
++      'int8_codes_changed_pct': 100.0 * float(np.count_nonzero(qref != qnew)) / qref.size,
++      'int8_max_abs_delta': int(np.max(np.abs(qref - qnew))),
++    }
++    reports.append(row)
++    print(json.dumps(row))
++  out = {'schema': 'mla-npu-attn-numeric-v1', 'NPU_used': False,
++         'geometry': {'layers': 62, 'heads': HEADS, 'rows': ROWS, 'ctx': CTX, 'latent': LATENT,
++                      'nope': NOPE, 'rope': ROPE, 'v_dim': VDIM},
++         'scope': 'Synthetic activations at real shapes; FP16 operands + FP32 accumulation + exact-order '
++                  'CPU softmax + FP16 probability operand vs the shipped absorbed FP32 CPU reference. '
++                  'No model/quality claim; GGUF weights unavailable offline.',
++         'reports': reports}
++  args.json.write_text(json.dumps(out, indent=2) + '\n')
++  print(f'wrote {args.json}')
++
++
++if __name__ == '__main__':
++  main()

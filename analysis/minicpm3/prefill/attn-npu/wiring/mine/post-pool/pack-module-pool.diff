@@ -1,0 +1,116 @@
+--- mine/pre-pool/rockchip_mla_npu_pack.py.tree-pre-pool	2026-11-10 17:09:12.136538992 +0800
++++ mine/post-pool/rockchip_mla_npu_pack.py	2026-11-10 17:11:34.894664016 +0800
+@@ -7,13 +7,19 @@
+ CPU only; every function returns a CPU tensor and the caller uploads it (`.to('ROCKCHIP')`).
+ """
+ from __future__ import annotations
+-import functools
+ from dataclasses import replace
+ from pathlib import Path
+ from tinygrad import Tensor, dtypes
++from tinygrad.helpers import ContextVar
+ from tinygrad.llm.kernels.rockchip_cpu import _renderer
+ from tinygrad.uop.ops import KernelInfo, Ops, ProgramInfo, UOp
+ 
++# Debug-only boundedness check. ABI 10 (dynamic row-major without replay scans) trusts these
++# pack outputs to be finite: non-finite values would be silently propagated to the NPU instead
++# of raising a replay error. Set ONPU_MLA_NPU_PACK_CHECK=1 for a capture/validation run to make
++# every pack kernel assert its output is finite (small CPU cost, off by default).
++ONPU_MLA_NPU_PACK_CHECK = ContextVar('ONPU_MLA_NPU_PACK_CHECK',0)
++
+ HEADS, NOPE, ROPE, QKD, VDIM, LATENT = 40, 64, 32, 64 + 32, 64, 256
+ _PREFIX = '#pragma STDC FP_CONTRACT OFF\n' + Path(__file__).with_suffix('.c').read_text() + r'''
+ static float mla_exp2_slow(float x) {
+@@ -54,8 +60,21 @@
+                                          UOp(Ops.BINARY, arg=renderer.compiler.compile_cached(source))))
+ 
+ 
++def _check_finite(out: Tensor, inputs: tuple[Tensor, ...], name: str) -> Tensor:
++  if not ONPU_MLA_NPU_PACK_CHECK: return out
++  import numpy as np
++  values = out.numpy()
++  if not np.isfinite(values).all():
++    bad = np.argwhere(~np.isfinite(values))[:8].tolist()
++    ranges = [(float(x.numpy().min()), float(x.numpy().max())) if hasattr(x,'numpy') else None for x in inputs]
++    raise ValueError(f'{name}: non-finite pack output at {bad}; source value ranges {ranges}; '
++                     'FP16 cast overflow or non-finite model input')
++  return out
++
++
+ def _run(out: Tensor, inputs: tuple[Tensor, ...], source: str, name: str) -> Tensor:
+-  return out.custom_kernel(*inputs, fxn=lambda o, *a: _program(o, *a, source=source, name=name))[0]
++  return _check_finite(out.custom_kernel(*inputs, fxn=lambda o, *a: _program(o, *a, source=source, name=name))[0],
++                       inputs, name)
+ 
+ 
+ def _f32(x: Tensor) -> Tensor:
+@@ -100,7 +119,8 @@
+ 
+ def mla_npu_pack_k(k_nope: Tensor, k_rope: Tensor, context: int) -> Tensor:
+   """QK RHS N16K32: (HEADS, keys/16, 96/32, 16, 32) fp16 from head-major k_nope and shared k_rope."""
+-  k_nope = _f32(k_nope); k_rope = _f32(k_rope)
++  k_nope = _f32(k_nope)
++  k_rope = _f32(k_rope)
+   capacity = tuple(k_rope.shape)[-2] if k_rope.ndim > 1 else tuple(k_rope.shape)[0]
+   k_rope = _squeeze(k_rope, (capacity, ROPE))
+   k_nope = _squeeze(k_nope, (HEADS, capacity, NOPE))
+@@ -155,16 +175,25 @@
+   return _run(out, (v,), source, 'mla_npu_pack_v').reshape(HEADS, VDIM // 16, keys // 32, 16, 32)
+ 
+ 
+-def mla_npu_pack_prob(scores: Tensor, start: int, rows: int) -> Tensor:
+-  """Exact-order causal softmax of the QK scores (HEADS, capacity, keys) f32 -> fp16 P row-major."""
++def mla_npu_pack_prob(scores: Tensor, start: int, rows: int, pool_address: int = 0) -> Tensor:
++  """Exact-order causal softmax of the QK scores (HEADS, capacity, keys) f32 -> fp16 P row-major.
++
++  `pool_address` (default 0 = current single-threaded behavior) is the parked attention-pool
++  prefill dispatch address. When non-zero the compiled kernel calls it exactly like
++  `rockchip_mla_softmax` does and splits the 40 independent heads 10/10/10/10 across the four
++  parked workers; every row's sequential max/sum order and arithmetic are unchanged, so the
++  output is byte-identical to the single-threaded path (per-head independence).
++  """
+   scores = _f32(scores)
+   capacity, keys = tuple(scores.shape)[-2], tuple(scores.shape)[-1]
+   scores = _squeeze(scores, (HEADS, capacity, keys))
+   if not 0 <= start or start + rows > keys or rows > capacity: raise ValueError('Unexpected MLA softmax geometry')
++  if type(pool_address) is not int or pool_address < 0: raise ValueError('MLA softmax pool address must be a non-negative int')
+   source = _PREFIX + f'''
+-void mla_npu_softmax_pack(__fp16 *out,const float *scores) {{
++typedef struct {{ __fp16 *out; const float *scores; }} MlaProbWork;
++static void mla_prob_head_range(__fp16 *out,const float *scores,int h0,int h1) {{
+   const float scale=0.10206207261596575f;  // 1/sqrt(96)
+-  for(int h=0;h<{HEADS};h++)for(int r=0;r<{rows};r++){{
++  for(int h=h0;h<h1;h++)for(int r=0;r<{rows};r++){{
+     int end={start}+r+1;
+     const float *sc=scores+((size_t)h*{capacity}+r)*{keys};
+     __fp16 *dst=out+((size_t)h*{capacity}+r)*{keys};
+@@ -184,13 +213,23 @@
+     for(t=0;t<end;t++)dst[t]=(__fp16)(e[t]/sum);
+     for(;t<{keys};t++)dst[t]=(__fp16)0;
+   }}
+-  for(int r={rows};r<{capacity};r++){{
+-    __fp16 *dst=out+((size_t)0*{capacity}+r)*{keys};
+-    for(int h=0;h<{HEADS};h++){{
+-      __fp16 *row=out+((size_t)h*{capacity}+r)*{keys};
+-      for(int t=0;t<{keys};t++)row[t]=(__fp16)0;
+-    }}
++  for(int h=h0;h<h1;h++)for(int r={rows};r<{capacity};r++){{
++    __fp16 *row=out+((size_t)h*{capacity}+r)*{keys};
++    for(int t=0;t<{keys};t++)row[t]=(__fp16)0;
++  }}
++}}
++static void mla_prob_pool_callback(void **opaque,int total,int group) {{
++  (void)total;
++  MlaProbWork *w=(MlaProbWork*)opaque[0];
++  mla_prob_head_range(w->out,w->scores,10*group,10*(group+1));
++}}
++void mla_npu_softmax_pack(__fp16 *out,const float *scores) {{
++  if({pool_address}ULL) {{
++    MlaProbWork work={{out,scores}};
++    void *args[4]={{&work,0,0,0}};
++    if(!((int(*)(void(*)(void**,int,int),void**,int)){pool_address}ULL)(mla_prob_pool_callback,args,0))return;
+   }}
++  mla_prob_head_range(out,scores,0,{HEADS});
+ }}'''
+   out = Tensor.empty(HEADS * capacity * keys, device='CPU', dtype=dtypes.half)
+   return _run(out, (scores,), source, 'mla_npu_softmax_pack').reshape(HEADS, capacity, keys)

@@ -1,0 +1,11 @@
+--- /home/orangepi/tg-exp-stream/tinygrad/llm/kernels/rockchip.py	2026-11-10 05:42:02.436799409 +0800
++++ /tmp/cappatch/rockchip.py	2026-11-10 16:27:15.679610300 +0800
+@@ -882,7 +882,7 @@
+                       ('prefill','greedy_prefill_jit'),('prefill','greedy_uncached_jit'),('decode','greedy_rollout_jit'),
+                       ('prefill','embeddings_prefill_jit'),
+                       ('prefill','greedy_embeddings_prefill_jit'),('prefill','sampled_embeddings_prefill_jit'),
+-                      ('decode','greedy_scalar_jit')]:
++                      ('decode','greedy_scalar_jit'),('prefill','logits_prefill_jit'),('decode','logits_rollout_jit')]:
+     if hasattr(model,attr): setattr(model,attr,in_phase(getattr(model,attr),phase))
+   attention_blocks,prepared_blocks,packed_blocks,npu_attention_blocks = 0,0,0,0
+   if cpu_attention:

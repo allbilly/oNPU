@@ -1,0 +1,52 @@
+--- mine/pre-pool/rockchip_mla_npu_attn.py.tree-pre-pool	2026-11-10 17:09:12.139872282 +0800
++++ mine/post-pool/rockchip_mla_npu_attn.py	2026-11-10 17:11:34.894664016 +0800
+@@ -54,7 +54,7 @@
+ 
+ class MLANPUAttention:
+   """Per-block prefill attention hook. Holds the packed static expansion weights of one layer."""
+-  def __init__(self, key_b:Tensor, value_b:Tensor):
++  def __init__(self, key_b:Tensor, value_b:Tensor, pool=None):
+     if (not isinstance(key_b,Tensor) or not isinstance(value_b,Tensor)
+         or key_b.shape!=(_HEADS,_LATENT,_NOPE) or value_b.shape!=(_HEADS,_V_DIM,_LATENT)
+         or key_b.device!='CPU' or value_b.device!='CPU'
+@@ -63,11 +63,19 @@
+     # grouped weight is (groups, columns, depth): k_nope = c_kv @ W_kb with W_kb[kv_lora_rank, nope]
+     self.heads,self.capacity,self.context = _HEADS,_CAPACITY,_CONTEXT
+     self.nope,self.rope,self.v_dim,self.latent = _NOPE,_ROPE,_V_DIM,_LATENT
++    self.pool=pool
+     self.kb = pack_grouped_weight(key_b.transpose(1,2).contiguous().realize())  # (heads, nope, latent)
+     self.vb = pack_grouped_weight(value_b.contiguous().realize())               # (heads, v_dim, latent)
+ 
+   def install_name(self) -> str: return 'npu_mla_prefill_attn'
+ 
++  def _pool_address(self) -> int:
++    """Parked prefill-pool dispatch for the softmax pack; 0 keeps the shipped serial path."""
++    pool=self.pool
++    # The parked endpoint is safe inside and outside the runtime scope (see CPUMLAProjections);
++    # do NOT gate on pool.active here -- the hook runs inside a worker thread during capture.
++    return int(pool.prefill_address) if pool is not None and self.heads>=4 and self.capacity>=16 else 0
++
+   def __call__(self, q_nope:Tensor, q_rope:Tensor, c_kv:Tensor, k_rope:Tensor, start:int, rows:int) -> Tensor|None:
+     """Return token-major (1, rows, heads*v_dim) FP32, or None to request the shipped CPU path."""
+     # MVP guard set: single full chunk (the benchmark prompt is one 128-token prefill chunk).
+@@ -115,7 +123,10 @@
+       scores=dq@kn.transpose(1,2)+dr@kr2.transpose(0,1)
+     else:
+       scores = _grouped_fp16(qa, ka, self.capacity)                                    # (heads, cap, 128) f32
+-    prob = pack.mla_npu_pack_prob(scores, 0, rows)                               # (heads, cap, 128) fp16
++    try:
++      prob = pack.mla_npu_pack_prob(scores, 0, rows, self._pool_address())       # (heads, cap, 128) fp16
++    except TypeError:  # pack module without the pool-dispatch patch: shipped serial path
++      prob = pack.mla_npu_pack_prob(scores, 0, rows)
+     if getenv('ONPU_ATTN_NPU_DEBUG',0):
+       import numpy as np
+       pa=np.asarray(prob.numpy()); sa=np.asarray(scores.numpy())
+@@ -143,7 +154,7 @@
+         !=(_HEADS,_LATENT,_ROPE,_V_DIM) or getattr(c,'max_context',0)>_CONTEXT):continue
+     kb=block.attn_k_b.get('weight') if isinstance(getattr(block,'attn_k_b',None),dict) else None
+     vb=block.attn_v_b.get('weight') if isinstance(getattr(block,'attn_v_b',None),dict) else None
+-    try:block.npu_mla_prefill_attn=MLANPUAttention(kb,vb)
++    try:block.npu_mla_prefill_attn=MLANPUAttention(kb,vb,pool=pool)
+     except (ValueError,TypeError):continue
+     installed+=1
+   if not installed:

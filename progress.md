@@ -68,6 +68,36 @@ Negative results banked this session: m=128/128-row K-split and the SDK deep-K c
 (wash/regression), FP16 NPU absorbed projections (ids diverge at token 3 -> rejected
 under the exact gate, reintroduced only as part of the authorised attention path).
 
+**FP16 NPU attention landing (2026-11-10 evening, authorised basis).** The vendor-style
+prefill attention is implemented and measured on hardware (12-file patch set, flag
+`ONPU_ATTN_FP16_NPU=1`, default OFF; see
+`analysis/minicpm3/prefill/attn-npu/{REPORT.md,wiring/merged/MANIFEST.md}`):
+unabsorbed MLA form with two grouped FP16 expansion matmuls (k_nope/v from the latent
+cache), QK (40 groups, m=128, n=128, k=96) and PV (k=128, n=64) as version-9/10
+row-major FP16 grouped plans on the NPU, and the exact-order CPU softmax (pool-
+parallel, byte-identical to the serial path) in between; decode untouched.
+Measured (clean paired sequence, 2-token prefill probe, same session, clocks pinned):
+oNPU baseline **1697.3 ms** TTFT, vendor RKLLM **1462.5/1440.1/1579.1 ms** (median
+1462.5), FP16-attention build **1319.7 ms** (earlier clean run 1289.2) -> **-377.6 ms
+vs our own baseline (-22.2%) and -142.8 ms vs in-session RKLLM (prefill 9.7% faster;
++11.8% vs the recorded 1461.6 ms reference)**. Prefill submits 932 -> 1180 (=932+248
+attention) with native prefill replay; label sum 1738.1 -> 1282.8 ms; the pooled
+softmax pack 338.3 -> 87.3 ms; decode unchanged 6.02 tok/s (still the verified +3.9%).
+This flips MiniCPM3-4B prefill from -13% to a win, but on the AUTHORISED basis:
+FP16 QK/PV/expansion operands change generated_ids (first token [1544,59324] vs
+[59320,0]), so the exact-id gate is replaced by the pre-registered quality criterion
+v2 (`attn-npu/verify/QUALIFICATION.md` §3: BUG/NOISE-CONSISTENT/GREY bands on per-step
+logit deltas vs top-1/top-2 margins, two-capture determinism, held-out 128-token
+prompts). Quality-gate status: captures running (JIT=0 eager, reference + FP16 x2).
+The old bit-exact prefill levers remain available as margin: `ONPU_PREFILL_QUANT_REUSE`
+(-11 ms measured), `ONPU_MLA_VALUE_ROWMAJOR`+`ONPU_INT8_ROW_FOLD` (~-35 ms), and the
+bit-exact row-paired attention kernel in `analysis/minicpm3/prefill/attn3/` (-95 ms).
+Bug fixes required in the set: `mla_exp2v` needed the shipped `rockchip_exp2_vector`
+|x|>=125 guard (the unguarded fast path produced 84,684/655,360 NaN probabilities on
+real scores), and the replay needed the row-major weight-gate exemption for per-forward
+pack operands (ABI 9/10) or native prefill capture refuses to engage (2q evidence:
+2548 ms = eager fallback).
+
 The gap is now **−2.2 ms/token in oNPU's favour** (195.3 vs 197.5 ms), from +11.74 ms
 against it at session start.
 

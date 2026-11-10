@@ -1,0 +1,62 @@
+--- /home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/wiring/stream/files/tinygrad/runtime/support/rockchip_mla_npu_pack.py	2026-11-10 16:30:23.480468309 +0800
++++ tinygrad/runtime/support/rockchip_mla_npu_pack.py	2026-11-10 16:33:56.954321266 +0800
+@@ -155,16 +155,25 @@
+   return _run(out, (v,), source, 'mla_npu_pack_v').reshape(HEADS, VDIM // 16, keys // 32, 16, 32)
+ 
+ 
+-def mla_npu_pack_prob(scores: Tensor, start: int, rows: int) -> Tensor:
+-  """Exact-order causal softmax of the QK scores (HEADS, capacity, keys) f32 -> fp16 P row-major."""
++def mla_npu_pack_prob(scores: Tensor, start: int, rows: int, pool_address: int = 0) -> Tensor:
++  """Exact-order causal softmax of the QK scores (HEADS, capacity, keys) f32 -> fp16 P row-major.
++
++  `pool_address` (default 0 = current single-threaded behavior) is the parked attention-pool
++  prefill dispatch address. When non-zero the compiled kernel calls it exactly like
++  `rockchip_mla_softmax` does and splits the 40 independent heads 10/10/10/10 across the four
++  parked workers; every row's sequential max/sum order and arithmetic are unchanged, so the
++  output is byte-identical to the single-threaded path (per-head independence).
++  """
+   scores = _f32(scores)
+   capacity, keys = tuple(scores.shape)[-2], tuple(scores.shape)[-1]
+   scores = _squeeze(scores, (HEADS, capacity, keys))
+   if not 0 <= start or start + rows > keys or rows > capacity: raise ValueError('Unexpected MLA softmax geometry')
++  if type(pool_address) is not int or pool_address < 0: raise ValueError('MLA softmax pool address must be a non-negative int')
+   source = _PREFIX + f'''
+-void mla_npu_softmax_pack(__fp16 *out,const float *scores) {{
++typedef struct {{ __fp16 *out; const float *scores; }} MlaProbWork;
++static void mla_prob_head_range(__fp16 *out,const float *scores,int h0,int h1) {{
+   const float scale=0.10206207261596575f;  // 1/sqrt(96)
+-  for(int h=0;h<{HEADS};h++)for(int r=0;r<{rows};r++){{
++  for(int h=h0;h<h1;h++)for(int r=0;r<{rows};r++){{
+     int end={start}+r+1;
+     const float *sc=scores+((size_t)h*{capacity}+r)*{keys};
+     __fp16 *dst=out+((size_t)h*{capacity}+r)*{keys};
+@@ -184,13 +193,23 @@
+     for(t=0;t<end;t++)dst[t]=(__fp16)(e[t]/sum);
+     for(;t<{keys};t++)dst[t]=(__fp16)0;
+   }}
+-  for(int r={rows};r<{capacity};r++){{
+-    __fp16 *dst=out+((size_t)0*{capacity}+r)*{keys};
+-    for(int h=0;h<{HEADS};h++){{
+-      __fp16 *row=out+((size_t)h*{capacity}+r)*{keys};
+-      for(int t=0;t<{keys};t++)row[t]=(__fp16)0;
+-    }}
++  for(int h=h0;h<h1;h++)for(int r={rows};r<{capacity};r++){{
++    __fp16 *row=out+((size_t)h*{capacity}+r)*{keys};
++    for(int t=0;t<{keys};t++)row[t]=(__fp16)0;
++  }}
++}}
++static void mla_prob_pool_callback(void **opaque,int total,int group) {{
++  (void)total;
++  MlaProbWork *w=(MlaProbWork*)opaque[0];
++  mla_prob_head_range(w->out,w->scores,10*group,10*(group+1));
++}}
++void mla_npu_softmax_pack(__fp16 *out,const float *scores) {{
++  if({pool_address}ULL) {{
++    MlaProbWork work={{out,scores}};
++    void *args[4]={{&work,0,0,0}};
++    if(!((int(*)(void(*)(void**,int,int),void**,int)){pool_address}ULL)(mla_prob_pool_callback,args,0))return;
+   }}
++  mla_prob_head_range(out,scores,0,{HEADS});
+ }}'''
+   out = Tensor.empty(HEADS * capacity * keys, device='CPU', dtype=dtypes.half)
+   return _run(out, (scores,), source, 'mla_npu_softmax_pack').reshape(HEADS, capacity, keys)

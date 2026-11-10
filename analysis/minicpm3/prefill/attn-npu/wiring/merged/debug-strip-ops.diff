@@ -1,0 +1,22 @@
+--- /home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/wiring/merged/pre-clean/ops_rockchip.py.measured	2026-11-10 17:22:06.786371296 +0800
++++ tinygrad/runtime/ops_rockchip.py	2026-11-10 17:22:06.869703536 +0800
+@@ -234,18 +234,7 @@
+         scales = (ctypes.c_float*getattr(self,'storage_rows',self.groups*self.m)).from_address(lhs.addr+getattr(self,'scale_offset',0))
+         if any(not 0<s<float('inf') for s in scales): raise ValueError('Rockchip INT8 requires finite positive activation scales')
+       elif not check.fxn(ctypes.c_void_p(lhs.addr+self.lhs_offset),ctypes.c_ulong(self.groups*self.m*self.k)):
+-        count0=getattr(self,'groups',1)*self.m*self.k
+-        try:
+-          raw=(ctypes.c_ushort*min(count0,1<<21)).from_address(lhs.addr+self.lhs_offset)
+-          bad=[i for i,a in enumerate(raw) if ((a>>10)&0x1f)==0x1f]
+-          open('/tmp/findbg.txt','a').write(f'FINDBG m={self.m} n={self.n} k={self.k} groups={getattr(self,"groups",None)} count={count0} bad={len(bad)} first={bad[:4]} raw={[hex(raw[i]) for i in bad[:4]]}\n')
+-        except Exception as e:
+-          open('/tmp/findbg.txt','a').write(f'FINDBG inspect failed {e}\n')
+-        raise ValueError('Rockchip matmul requires finite FP16 activations'
+-                         f' (m={self.m} n={self.n} k={self.k} groups={getattr(self,"groups",None)} '
+-                         f'lhs_off={self.lhs_offset} count={getattr(self,"groups",1)*self.m*self.k} '
+-                         f'lhs_size={lhs.size} row_major={getattr(self,"row_major",None)} '
+-                         f'dynamic={getattr(self,"dynamic_weights",None)})')
++        raise ValueError('Rockchip matmul requires finite FP16 activations')
+       self.update_inputs(lhs,rhs)
+       version = rhs.meta.obj_addr,rhs.meta.version
+       if self.dynamic_weights or version != self.weight_version:
