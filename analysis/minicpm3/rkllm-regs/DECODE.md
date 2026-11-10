@@ -480,3 +480,61 @@ exactly lm_head size 73,448x2,560 int8). The second block (`0x50xx`: 0x5004=0xe,
 0x5048=0x400000, 0x504c=0xffffd0c0, 0x5068=0x01010101) is a DPU pass over the same
 area. They are not matmuls; role to be confirmed (weight transformation/prefetch
 candidate). Their count: ~9,920 executions per prefill (160 per layer).
+
+---
+
+## 9. Reference implementation + full-capture validation (`scripts/rkllm_chain_recipe.py`)
+
+The decoded recipe is now implemented and validated against the **entire** deterministic
+capture:
+
+```
+/home/orangepi/tinygrad/.venv/bin/python /home/orangepi/oNPU/scripts/rkllm_chain_recipe.py --selftest
+  full program   gem1 idx   65 m= 50 n=  256 k= 2560: 108/108 words
+  full program   gem1 idx   64 m= 14 n=  256 k= 2560: 108/108 words
+  full program   gem1 idx   99 m= 64 n= 1280 k=  768: 108/108 words
+  full program   gem1 idx  539 m=  4 n=  832 k= 6400: 108/108 words
+  full program   gem1 idx  540 m= 20 n=  832 k= 6400: 108/108 words
+  continuation   gem1 idx  541 m=20 n=832 k=6400: 20/20 words OK
+  continuation   gem1 idx  542 m=20 n=832 k=6400: 12/12 words OK
+  auto-regeneration: full programs 61,212/61,212 exact, continuations 5,736/5,736 exact,
+                     fixed tails 61,212/61,212
+  SELFTEST PASS
+```
+
+`rkllm_chain_recipe.py` exposes `vendor_task_words()` (one 108-word program),
+`continuation_words()` (the fixed 20/12-word patch templates), `vendor_chain_tail()`
+(the 4 PC/interrupt words) and `vendor_chunk()` (a whole M-split chain). It is a
+dependency-free reference (its own copy of the register order), so it can be used as
+the golden model for the oNPU reimplementation.
+
+### 9.1 Correction to the executed-plan interpretation
+
+Section 7 said the prompt is processed as two 64-row chunks. The submit stream confirms
+this for the run that was captured: each matmul submit carries a **64-row chain**
+(e.g. q_a = (m=14, m=50); ffn_down k=6400 = (m=4, m=20, m=20, m=20)), one submit per
+core, with two chunk rounds per layer (128 rows / core / layer in total). The
+`bo/` task table additionally contains prebuilt chains for other M sizes - e.g.
+96-row (m=46+50) and 128-row (m=28+50+50) variants - but the submits of `run1` do not
+reference them.
+
+### 9.2 Consequence for the prefill gap
+
+The vendor's executed prefill therefore **also streams every weight twice** (two
+64-row chunk rounds) and additionally splits each 64-row chunk into 2-4 M tasks. So the
+NPU phase difference cannot be explained by "vendor tiles m=128" - there is no m=128
+task in the captured execution. The remaining prefill gap is most likely where the
+earlier decomposition already pointed: host-side (CPU MLA / host chain), not NPU
+weight streaming. The M-split/chain organisation is still a valid dispatch-side
+improvement candidate (fewer command words per extra M task, same instruction
+repertoire), but its wall effect should be bounded by the program-setup cost, not by
+weight traffic.
+
+### 9.3 What remains undecoded
+
+* the domain-1 69-word `op_idx=1` helpers (two chained DPU/PPU programs writing into
+  the 188 MB domain-1 area; ~160 executions/layer) - role still open;
+* whether the hardware retains a weight tile between chained M tasks (decides whether
+  the vendor's split costs an extra weight stream);
+* the exact per-layer ordering of all submit groups (the first ~120 submits are decoded
+  in `analysis/full_trace.py`; a complete layer map is the next step).
