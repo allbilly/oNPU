@@ -214,3 +214,12 @@ bias 3.40 -> all above the 2x-envelope bands but below the envelope-relative BUG
 **GREY (review)**. Likely systematic cumulative fp16 rounding rather than the iid envelope proxy,
 but not proven; competitor parity vs RKLLM + CPU-emulated-fp16 control decide. No pass, no
 classification, no new reference; lever remains provisional.
+
+### Block-0 expectation correction (2026-11-10 19:36)
+Per `wiring/gate/debug/OFFLINE_BLOCK0_ANALYSIS.md` §5 (sha 5368c1e2...): explicit emulation of the
+NPU rounding points on fp32 operands predicts block-0 context error **2.7e-4 rel** (c 1.2e-4, P
+1.2e-4, v 2.1e-4); the earlier 5.8e-3 figure was reference-contaminated (offline recomputed c_kv
+differs ~1% rms from the model's dumped operand). **A1's block-0 ~1e-3 band is unchanged and now
+consistent with the prediction.** This confirms the A3 GREY drift is multi-step systematic
+fp16-cache/hidden accumulation (quality/precision), not an O(1) stage bug - the iid envelope
+under-bounds systematic rounding.

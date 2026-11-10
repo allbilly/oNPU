@@ -220,6 +220,20 @@ device semantics independently in numpy (official contract unchanged):
 | PV: `ctx == prob @ deblock(va)^T` | rel **9.8e-8** (b0), 6.3e-8 (b1), 8.8e-8 (b61) -> device PV plan CORRECT |
 | finiteness / layouts | all dumped stages finite; `exp_lhs` replicated identically across the 40 heads; `k_nope`/`v_exp` finite |
 
+**Correction to the block-0 expectation (2026-11-10 19:36, artifact
+`wiring/gate/debug/OFFLINE_BLOCK0_ANALYSIS.md` §5 sha256 `5368c1e2...`):** an explicit emulation of
+the NPU chain's rounding points (c_kv->fp16 expansions, q/rope->fp16, P->fp16, v->fp16, fp32
+accumulation) predicts a block-0 context error of **2.7e-4 relative** (isolated: c 1.2e-4, P
+1.2e-4, v 2.1e-4; q/rope ~1e-16 at this scale). The earlier "5.8e-3 block-0 end-to-end" figure was
+**reference-contaminated** - the offline CPU-exact reference's recomputed c_kv/q_nope differ from
+the model's dumped operands by ~1%/0.2% rms, ~20x larger than fp16 rounding, so that reference
+carries ~1% operand error. **A1's block-0 expectation is therefore the ~1e-3 band (unchanged:
+2e-4..3e-3), consistent with the 2.7e-4 prediction**; the strict A1 still requires the fixed dump
+with true references. This also reinforces the GREY reading: per-block error is 1e-4..1e-3, so the
+16-row same-prefix drift (mean dNLL 2.84, KL 2.11, growing with row) is multi-step **systematic
+accumulation through the fp16 cache/hidden states** (quality/precision), not an O(1) stage/wiring
+bug; the iid envelope is expected to under-bound systematic rounding.
+
 Notes: block 0 raw scores are much larger (`[-4.44e3, 1.54e4]`) than blocks 1/61 (`[-556,318]`,
 `[-176,264]`); after the `1/sqrt(96)` scale the softmax is well-defined (float64 reference gives
 max|d| 2.60e-4). The comparator's `exp2v` is the unguarded fast path and overflows on block 0
