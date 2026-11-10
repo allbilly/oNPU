@@ -123,14 +123,22 @@ arithmetic (removed budget 553.0+255.7+27.0 = 835.7 ms):
   term (+16 ms) therefore cannot be avoided by reverting to ABI 8; it is only a cost-margin
   contingency. Expected delta on the complete wired set = **-389 ms**; -373 remains the
   conservative cost-margin headline that includes the (non-shipping) +16 ms scan term.
-  Canonical hash source: `wiring/merged/{MANIFEST.md,manifest.json}` (12 files). My audit: 10/12
-  hashes match exactly; the 2 differences are the documented mint caveats - `ops_rockchip.py`
-  frozen-tree hash `b04e20e4...` is the Lead's `/tmp/findbg.txt` debug hunk (the **clean canonical
-  hash `104c0161...` was verified against `tg-exp-mlaproj`** and the stream bundle), and the test
-  file differs by design (frozen `f457bf81...` vs canonical updated). One open manifest
-  discrepancy found: the manifest's canonical test-file hash **`6a269b50...` is not present in any
-  staged tree** (bundle `8fe7423b...`, canonical tree `f591ad67...`, frozen `f457bf81...` are all
-  different), so the final mint must pin the exact file it ships.
+  Canonical hash source: `wiring/merged/{MANIFEST.md,manifest.json}` (status now MEASURED on
+  the clean candidate). **Final-clean-set audit: 12/12 sha256 match exactly** against
+  `/home/orangepi/tg-exp-attnnpu` (verified 2026-11-10 17:24), including the two
+  debug-stripped files - `rockchip_mla_npu_attn.py` measured `824ad3e8...` -> clean
+  `dce81c87...`, and `ops_rockchip.py` measured `b04e20e4...` (Lead `/tmp/findbg.txt` hunk)
+  -> clean `104c0161...`; the strip is behaviour-neutral (env-off debug blocks, shipped QK
+  else-branch) and documented in `../merged/debug-strip-ops.diff`. **Test-file decision:**
+  the mint keeps the frozen measured-build `test/runtime/test_rockchip_mla_npu_pack.py`
+  (`f457bf81...`, 8,461 B); the updated canonical file `fcd7b06a...` (16,637 B) is present
+  in `tg-exp-mlaproj` and `wiring/stream/files` (independently verified) but **DEFERRED**
+  until stream-diag posts its post-window pytest log and the Lead approves. Hash chain:
+  frozen `f457bf81` -> `8fe7423b` (11,555 B first draft, covered by the bundle's old
+  33-passed log) -> `6a269b50`/`f591ad67` (transient snapshots, never minted) -> final
+  `fcd7b06a`. Binding rule for the deferred swap: the post-window `logs/tests.log` must
+  contain the test file sha256 + exact command + tree sha + pytest summary, and the
+  manifest must pin that same hash before minting it.
   **exp2 guard bug fixed in this set (audit note):** the original pack `mla_exp2v` fast path had
   no large-|x| guard and produced **84,684 / 655,360 NaN probability elements on the real arm**;
   the integrated fix (Lead-authored guarded fast path + checked slow path, same polynomial,
@@ -321,15 +329,18 @@ and run the soak with `run_soak_coldstart.py --recipe minicpm3 --env ...` plus
 (the `--ids-ref` override exists for exactly this). Decode is untouched, but its KV cache
 comes from the new prefill, so the whole 64-token sequence changes - record all 64 ids.
 
-### 3.5 Hardware status (Lead, before the clean paired sequence)
+### 3.5 Hardware status (clean candidate measured; confirmation arm pending)
 
-Hardware arm evidence (Lead/npu-fuse, before the clean paired sequence): first FP16 arm
-**TTFT 1543.5 ms** (1180 submits, label sum 1531.1; removed fused_attn 564.6 + projection
-273.9); pooled-softmax arm **TTFT 1310.8 ms** (label sum 1282.8, softmax pack 338 -> 87 ms;
-PRELIMINARY - disclosed CPU-contention overlap, clean paired re-run in progress; noisy
-ATTN2-2s trial discardable); decode **6.014 tok/s** (unchanged). The 1310.8 result is
-consistent with the -373/-389 ms cost model; quality assessment is independent of the timing
-contention.
+Manifest-documented, contention-free candidate: **TTFT 1289.2 ms** (`arms/CLEAN-C1`
+trial 3, decode 6.0199 tok/s, prefill submits 1180, generated ids start `[1544, 59324]`),
+delta vs local RKLLM 1467.5/1524.4 ms = **-172 to -178 ms** (prefill flips from ~-13% to
+~+12% faster). Supporting evidence: first FP16 arm 1543.5 ms (`ATTN2-2r` trial 3); pooled
+contended preliminary 1310.8 ms (`ATTN2-2s`, discarded); **non-native fallback 2548.15 ms**
+(`ATTN2-2q` trial 3, 1182 submits, JIT fallback) which is the evidence that the replay
+exemption is mandatory. The cleaned deliverable tree differs from the measured tree only by
+the documented debug strip; the Lead's confirmation arm is pending. The quality assessment
+is independent of these timing numbers; note the coverage: 1 clean trial, so timing needs
+the paired/soak confirmation before being treated as final.
 
 ## 4. Hardware protocol (Lead runs; single-owner, clocks pinned)
 
