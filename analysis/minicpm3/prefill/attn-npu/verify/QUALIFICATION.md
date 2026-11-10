@@ -369,6 +369,15 @@ token (npu-fuse/Lead decision); the criterion is unchanged.
 * **Red flag #4**: replay integration (7-input signature, 4 embedded ioctls/layer,
   version-8 weight finiteness scan) is planned but unvalidated; it is the main schedule
   risk, not a cost risk.
+* **Merge-set agreement:** stream-diag's `wiring/stream/README.md` now states the same
+  corrected dependency structure verified here (hard = `rockchip_mla_npu_pack.{py,c}`;
+  set-merge = `rockchip.py`+`ops_rockchip.py`+`rockchip_replay.py`; stock tree runs at
+  ABI-8 with scans = -373; complete set = -389; missing `validate_finite` never raises).
+  One source of truth for the Lead: this document + that README section.
+* **Separate pending patch (not part of this gate):** stream-diag's v-SIMD pack
+  (byte-exact transpose, ~6-9 ms/prefill, no API changes) - quality-neutral (byte-exact),
+  it only lowers the host pack term once validated; it does not change the -373/-389
+  split materially (<= -9 ms) and needs no re-qualification, only their byte-exact suite.
 * Also noted from the stopped attn2 task (recorded here for completeness): a bit-exact
   row-paired CPU attention kernel was implemented and measured (-94 ms, uint32-exact at
   rows 1..128) but is obsolete under the new basis; keep for the record only.
