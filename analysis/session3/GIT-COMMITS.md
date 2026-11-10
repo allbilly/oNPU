@@ -102,8 +102,8 @@ until hardware-soaked.
 
 ### Patch-series replay validation (done)
 
-Applied with `git am` to a fresh worktree at base `3a1b2e1c9`: all 9 patches apply
-cleanly (one pre-existing whitespace-at-EOF warning), and the resulting tree hash
-`179398aa1c049d2fa8556d2da0bf526cce5e3c28` is **identical** to the branch tree;
-the 6 lever files hash as above. So the exported series reproduces the reviewed
-branch byte-for-byte from the committed base.
+Applied with `git am` to a fresh worktree at base `3a1b2e1c9`: all 21 patches
+apply cleanly (one pre-existing whitespace-at-EOF warning), and the resulting tree
+hash `d68ea82192a2abda994ba86b418452c128353a26` is **identical** to the branch tree
+(21 commits / 171 files, +20646/-395). So the exported series reproduces the
+reviewed branch byte-for-byte from the committed base.
