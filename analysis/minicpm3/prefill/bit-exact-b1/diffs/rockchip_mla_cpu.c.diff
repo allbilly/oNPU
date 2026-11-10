@@ -1,0 +1,86 @@
+--- /home/orangepi/tg-exp-stream/tinygrad/llm/kernels/rockchip_mla_cpu.c	2026-11-10 06:08:44.552105956 +0800
++++ /home/orangepi/tg-exp-be-clean/tinygrad/llm/kernels/rockchip_mla_cpu.c	2026-11-10 21:04:16.541518344 +0800
+@@ -9,8 +9,22 @@
+   const float *input;
+   const __fp16 *weight;
+   int heads,capacity,rows,depth,columns;
++  int transposed; /* value projection only: write rows-major (row,head,column) */
+ } MLAProjection;
+ 
++/* Output element offset for one (head,row,column-group start).
++   transposed==0 keeps the shipped head-major layout; transposed==1 writes the
++   row-major layout the attention-output linear consumes, so no transpose copy
++   is materialised downstream. Values and arithmetic are unchanged. */
++static size_t mla_out_offset(const MLAProjection *w,int head,int row,int column) {
++  return w->transposed ? ((size_t)row*w->heads+head)*w->columns+column
++                       : ((size_t)head*w->capacity+row)*w->columns+column;
++}
++
++/* Stride between consecutive rows in the output layout (head-major: one row of
++   the head's block; transposed: one row of the whole (rows, heads*columns) map). */
++#define MLA_ROW_STRIDE(w) ((w)->transposed ? (size_t)(w)->heads*(w)->columns : (size_t)(w)->columns)
++
+ /* Weight layout: [head, output_channel/4, input_channel, output_channel%4].
+    Four query rows share each converted weight vector. Each output retains
+    sequential K accumulation under the caller's CPU floating-point contract. */
+@@ -28,11 +42,11 @@
+         if(count>2){value=x[2*w->depth+k];a2=a2+(MLA4){value,value,value,value}*weight;}
+         if(count>3){value=x[3*w->depth+k];a3=a3+(MLA4){value,value,value,value}*weight;}
+       }
+-      float *out=w->out+((size_t)h*w->capacity+row)*w->columns+column;
++      float *out=w->out+mla_out_offset(w,h,row,column);
+       *(MLA4*)out=a0;
+-      if(count>1)*(MLA4*)(out+w->columns)=a1;
+-      if(count>2)*(MLA4*)(out+2*w->columns)=a2;
+-      if(count>3)*(MLA4*)(out+3*w->columns)=a3;
++      if(count>1)*(MLA4*)(out+MLA_ROW_STRIDE(w))=a1;
++      if(count>2)*(MLA4*)(out+2*MLA_ROW_STRIDE(w))=a2;
++      if(count>3)*(MLA4*)(out+3*MLA_ROW_STRIDE(w))=a3;
+     }
+   }
+ }
+@@ -66,15 +80,15 @@
+           if(count>6){float x6=x[6*w->depth+k];MLA4 b6={x6,x6,x6,x6};a60=a60+b6*v0;a61=a61+b6*v1;}
+           if(count>7){float x7=x[7*w->depth+k];MLA4 b7={x7,x7,x7,x7};a70=a70+b7*v0;a71=a71+b7*v1;}
+         }
+-        float *out=w->out+((size_t)h*w->capacity+row)*w->columns+column;
++        float *out=w->out+mla_out_offset(w,h,row,column);
+         *(MLA4*)out=a00;*(MLA4*)(out+4)=a01;
+-        if(count>1){float *o=out+w->columns;*(MLA4*)o=a10;*(MLA4*)(o+4)=a11;}
+-        if(count>2){float *o=out+2*w->columns;*(MLA4*)o=a20;*(MLA4*)(o+4)=a21;}
+-        if(count>3){float *o=out+3*w->columns;*(MLA4*)o=a30;*(MLA4*)(o+4)=a31;}
+-        if(count>4){float *o=out+4*w->columns;*(MLA4*)o=a40;*(MLA4*)(o+4)=a41;}
+-        if(count>5){float *o=out+5*w->columns;*(MLA4*)o=a50;*(MLA4*)(o+4)=a51;}
+-        if(count>6){float *o=out+6*w->columns;*(MLA4*)o=a60;*(MLA4*)(o+4)=a61;}
+-        if(count>7){float *o=out+7*w->columns;*(MLA4*)o=a70;*(MLA4*)(o+4)=a71;}
++        if(count>1){float *o=out+MLA_ROW_STRIDE(w);*(MLA4*)o=a10;*(MLA4*)(o+4)=a11;}
++        if(count>2){float *o=out+2*MLA_ROW_STRIDE(w);*(MLA4*)o=a20;*(MLA4*)(o+4)=a21;}
++        if(count>3){float *o=out+3*MLA_ROW_STRIDE(w);*(MLA4*)o=a30;*(MLA4*)(o+4)=a31;}
++        if(count>4){float *o=out+4*MLA_ROW_STRIDE(w);*(MLA4*)o=a40;*(MLA4*)(o+4)=a41;}
++        if(count>5){float *o=out+5*MLA_ROW_STRIDE(w);*(MLA4*)o=a50;*(MLA4*)(o+4)=a51;}
++        if(count>6){float *o=out+6*MLA_ROW_STRIDE(w);*(MLA4*)o=a60;*(MLA4*)(o+4)=a61;}
++        if(count>7){float *o=out+7*MLA_ROW_STRIDE(w);*(MLA4*)o=a70;*(MLA4*)(o+4)=a71;}
+       }
+     }
+   }
+@@ -110,16 +124,17 @@
+   project_part_blocked(args[0],group,4);
+ }
+ static int mla_project(float *out,const float *input,const __fp16 *weight,
+-                int heads,int capacity,int rows,int depth,int columns,uintptr_t parallel,int blocked) {
++                int heads,int capacity,int rows,int depth,int columns,uintptr_t parallel,int blocked,
++                int transposed) {
+   if(heads<1||heads>128||rows<1||rows>capacity||capacity>128||
+-      depth<4||depth>4096||depth%4||columns<4||columns>4096||columns%4||blocked<0||blocked>1)return 1;
++      depth<4||depth>4096||depth%4||columns<4||columns>4096||columns%4||blocked<0||blocked>1||transposed<0||transposed>1)return 1;
+   /* The blocked tile writes two 4-column vectors at a time; other widths keep
+      the shipped kernel (bit-identical either way, this only avoids an overrun). */
+   if(blocked&&columns%8)blocked=0;
+   /* The kernel writes all `rows` rows of every head; when rows==capacity no
+      output element is left unwritten, so the zero fill can be skipped. */
+   if(rows<capacity)for(size_t i=0;i<(size_t)heads*capacity*columns;i++)out[i]=0;
+-  MLAProjection work={out,input,weight,heads,capacity,rows,depth,columns};
++  MLAProjection work={out,input,weight,heads,capacity,rows,depth,columns,transposed};
+ #if MLA_FP16
+   if(rows==1&&!parallel){project_part_fp16(&work,0,1);return 0;}
+ #endif

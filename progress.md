@@ -737,3 +737,19 @@ FINAL_VERDICT_task26.md` (`9975c958…`), `.../debug/OFFLINE_BLOCK0_ANALYSIS.md`
 `.../debug-dump/artifacts/FINAL_STAGE_ANSWER.md` (`3402e770…`),
 `.../verify/QUALIFICATION.md` §10–§12 + `FIX_GATE_v2_1_AMENDMENT.md` §12, parity
 inputs/outputs in `/tmp/minicpm/parity/`.
+
+### Bit-exact prefill follow-up (round 18): −115 ms, ids still bit-exact
+
+After the FP16 CUT, the bit-exact route produced its first qualified win. Three default-OFF levers
+were merged from the staged session-4/5 artifacts, unit-tested (13 CPU tests) and hardware-qualified
+together on a clean tree: `ONPU_INT8_ROW_FOLD` (row-window quantize on the shared dense buffer,
+removes the `E_64_40_16_4` slice copies), `ONPU_MLA_VALUE_ROWMAJOR` (value projection writes the
+token-major layout directly; measured −49 ms) and `ONPU_MLA_ATTN_ROWS=2` (row-paired fused MLA
+qk+softmax+pv kernel, `fused_attn` 557.9→466.3 ms). Measured prefill TTFT: **1691.7 ms (flags off)
+→ 1625.8 (row-fold+attn-rows) → 1576.8 (clean tree, all three; merged tree 1579.7)**, decode
+unchanged 5.9–6.0 tok/s, **64/64 generated_ids bit-identical to the recorded reference in every
+trial**. Recorded RKLLM is 1461.6 ms — still ~115 ms ahead; remaining host budget: fused attn 466,
+MLA projection 259, swiglu pack 77, quantize 58, dequantize 40, residual adds 36+22, copies/rmsnorm
+~80. Two folds are staged but NOT bit-exact yet (block-output residual fuse; structural q_a/kv_a
+quantize share) and stay default-OFF. Bundle: `analysis/minicpm3/prefill/bit-exact-b1/`
+(README + diffs + files + SHA256SUMS + `BE-OFF/BE-CLEAN2/BE-FINAL/BE-ALL2` arm reports).

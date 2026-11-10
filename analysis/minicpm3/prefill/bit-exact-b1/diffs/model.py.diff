@@ -1,0 +1,20 @@
+--- /home/orangepi/tg-exp-stream/tinygrad/llm/model.py	2026-11-10 11:56:18.056936130 +0800
++++ /home/orangepi/tg-exp-be-clean/tinygrad/llm/model.py	2026-11-10 21:04:16.548184923 +0800
+@@ -492,8 +492,15 @@
+           if (mask:=self._attn_mask(x, start_pos)) is not None: attn = attn + mask
+         attn = mla.softmax(attn,start_pos) if mla is not None else attn.softmax(-1)
+       context = mla.weighted_value(attn,cache,start_pos) if mla is not None else attn @ v
+-    attn = (projections.value(context) if projections is not None else context @ self.attn_v_b["weight"].transpose(-1, -2)).transpose(
+-      1, 2).reshape(B, T, -1)
++    if projections is not None:
++      projected = projections.value(context)
++      # ONPU_MLA_VALUE_ROWMAJOR: the CPU value projection already wrote the
++      # row-major (rows, heads*v) layout, so the transpose view and its
++      # downstream contiguous materialisation are not needed (same values).
++      row_major = getattr(projections,'value_row_major',False) and int(context.max_shape[2])>1
++      attn = projected if row_major else projected.transpose(1, 2).reshape(B, T, -1)
++    else:
++      attn = (context @ self.attn_v_b["weight"].transpose(-1, -2)).transpose(1, 2).reshape(B, T, -1)
+     return self.attn_output(attn)
+ 
+   def _attn_mask(self, x:Tensor, start_pos:int|UOp) -> Tensor|None:  # (1, 1, T, start_pos+T), None: everything is visible

@@ -91,6 +91,22 @@ targets in `analysis/minicpm3/prefill/` (f16→f32 residual-cast fold ~39 ms, E_
 ~1556 ms and, with the host-side items, toward the RKLLM 1462 ms target without changing the
 numerical basis.
 
+**Bit-exact prefill progress (2026-11-10 late, first round after the CUT):** three default-OFF
+bit-exact levers are now implemented, unit-tested and hardware-qualified together —
+`ONPU_INT8_ROW_FOLD=1` (row-window quantize of the shared dense activation buffer, removes the
+`E_64_40_16_4` 64-row slice copies), `ONPU_MLA_VALUE_ROWMAJOR=1` (CPU MLA value projection writes
+the token-major layout directly, dropping the transpose view + its materialisation) and
+`ONPU_MLA_ATTN_ROWS=2` (row-paired fused MLA qk+softmax+pv prefill kernel, removes the 33 % pool
+imbalance). Measured on hardware (warm-cache probe, 64 tokens, clocks pinned): TTFT
+**1591.7→1576.8 ms** baseline→clean tree (merged-tree arm 1579.7; clean flag-off arm 1691.7,
+matching the recorded 1683.9/1685.1 cohort within run noise), **`generated_ids` bit-identical to the
+recorded reference on every trial**, decode unchanged (5.9–6.0 tok/s). Bundle + arm evidence:
+`analysis/minicpm3/prefill/bit-exact-b1/` (diffs, files, SHA256SUMS, `BE-OFF/BE-CLEAN2/BE-FINAL/
+BE-ALL2` arm reports). Remaining gap to RKLLM 1461.6 ms ≈ **115 ms**, all host-side: fused MLA
+attention 466 ms, MLA projection 259, swiglu pack 77, quantize 58, dequantize 40, residual adds
+36+22, copies/rmsnorm ~80 — with two staged but not-yet-bit-exact folds (block-output residual fuse
+~−60…90; structural q_a/kv_a quantize share ~−20) plus further attention/projection tuning.
+
 Key artifacts: `analysis/minicpm3/prefill/attn-npu/wiring/gate/debug/FINAL_VERDICT_task26.md`
 (sha `9975c958...`), `.../debug/OFFLINE_BLOCK0_ANALYSIS.md` §5, `.../debug-dump/artifacts/
 FINAL_STAGE_ANSWER.md` (sha `3402e770...`), `.../verify/QUALIFICATION.md` §10-§12 and
