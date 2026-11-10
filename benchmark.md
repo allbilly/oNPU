@@ -106,8 +106,20 @@ own prefill moved 1447→1580 ms median between two same-session cohorts), so a 
 the qualification step, not a single-window A/B. Round 2 added the structural q_a/kv_a quantize share
 (`ONPU_PREFILL_QUANT_SHARE`; 124 quantize launches + 124 uploads removed, provably bit-exact,
 hardware effect within noise): `analysis/minicpm3/prefill/bit-exact-b2/`.
-**Paired 55 °C, single-window soak (5 ABBA pairs, b1 qualified config; every oNPU trial ids 64/64;
-pre-registered protocol and statistic).** oNPU TTFT **1569.95–1575.26 ms (median 1573.40)** vs local
+**Paired 55 °C soak v2 — five bit-exact levers (b1+b2+residual-fuse), gap narrowed but NO WIN yet.**
+Fresh pre-registered cohort (`soak2-prefill-paired-20261111-014615`, 5 ABBA pairs, all accepted,
+every oNPU trial ids 64/64): oNPU TTFT **1543.2 / 1552.0 / 1552.6 / 1554.2 / 1565.7 ms** (median
+**1552.6**, very stable) vs local RKLLM **1417.0 / 1479.6 / 1529.2 / 1533.3 / 2109.1 ms** (median
+**1529.2**, wildly variable — 49 % spread). Paired Δ median **+32.5 ms** (ratio 1.0212), sign test
+1/5, bootstrap 95 % CI [−556.5, +126.3] ⇒ pre-registered **INCONCLUSIVE/no win**. Post-hoc
+sensitivity excluding the RKLLM outlier pair (2109 ms): median Δ +53.5 ms. Clock breakdown: oNPU ran
+at 1 GHz in pairs 1–3 (Δ −556.5 / +22.8 / +32.5) and at the 800 MHz NPU step in pairs 4–5
+(Δ +126.3 / +74.5); RKLLM measured 800 MHz in every pair. **Net: the five levers moved oNPU from
+1573.4 → 1552.6 ms (−20.8 ms) and the gap from +148.8 → +32.5 ms, but the bit-exact path is still
+~2–4 % behind and no claim is made.** Evidence: `analysis/minicpm3/prefill/
+soak2-prefill-paired-20261111-014615/` (+ `bit-exact-b3/b4`).
+
+**Soak v1 (paired 55 °C, 3-lever b1 config).** oNPU TTFT **1569.95–1575.26 ms (median 1573.40)** vs local
 RKLLM W8A8 **1415.52–1704.64 ms (median 1425.10)**. Paired Δ median **+148.83 ms** (ratio **1.1044**);
 **4/5 pairs slower** by +104.70…+156.13 ms, one pair −134.23 ms. Sign test 1/5 (p=0.375); bootstrap 95 %
 CI of median Δ **[−134.23, +156.13]** includes 0, so the pre-registered rule returns

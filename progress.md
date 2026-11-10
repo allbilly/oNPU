@@ -777,3 +777,15 @@ the bit-exact oNPU prefill is ~10 % behind RKLLM in this window. Remaining lever
 ~100-150 ms): 8-unit qk blocking (~25-30), softmax max-pass (~15-20), residual-fold fix (~25-30),
 projection weight repack (~17), swiglu pack fusion, plus 8-column pv re-measure (~30 if it holds).
 Evidence: `analysis/minicpm3/prefill/soak-prefill-paired-20261110-222655/`.
+
+**Round 4 (2026-11-11 early): soak v2 with five levers — gap 148.8 → 32.5 ms, still NO WIN.**
+Fresh pre-registered 5-pair ABBA cohort (`soak2-prefill-paired-20261111-014615`), all pairs
+accepted, ids 64/64 on every oNPU arm. oNPU **1543.2/1552.0/1552.6/1554.2/1565.7 ms** (median 1552.6,
+stable) vs RKLLM **1417.0/1479.6/1529.2/1533.3/2109.1 ms** (median 1529.2, 49 % spread). Medians:
+Δ **+32.5 ms**, ratio 1.0212, sign 1/5, CI [−556.5,+126.3] ⇒ INCONCLUSIVE. Excluding the RKLLM
+outlier pair: median Δ +53.5 ms. oNPU ran at 1 GHz in pairs 1–3 and 800 MHz NPU in pairs 4–5.
+The new levers contributed: residual-fuse joined the parked pool (+@shared_program, commit
+`d8fa001`, label-level −19.2 ms with `rockchip_dequantize` 376→314 calls) and quant-share
+(−11 ms); combined oNPU 1573.4 → 1552.6 ms. Remaining host budget: fused attention 467 ms
+(issue-bound, 38 % of the measured 2.00 FMLA/cycle A76 roofline; 8-unit blocking proven
+impossible), projection 258, swiglu pack 77, quantize 46, dequantize 34, copies 52.

@@ -1,0 +1,97 @@
+{
+ "out": "/home/orangepi/oNPU/analysis/minicpm3/prefill/soak2-prefill-paired-20261111-014615",
+ "pairs": [
+  {
+   "pair": 1,
+   "ttft_onpu": 1552.550693973899,
+   "ttft_rkllm": 2109.058,
+   "delta": -556.5073060261011,
+   "ratio": 0.7361346601060279,
+   "ids_ok": true,
+   "onpu_start": 56,
+   "rkllm_start": 56,
+   "accepted": true,
+   "npu_800": true,
+   "rk_prefill_ms": 2108.552,
+   "decode_tps": 6.087071092166665
+  },
+  {
+   "pair": 2,
+   "ttft_onpu": 1552.0306110265665,
+   "ttft_rkllm": 1529.211,
+   "delta": 22.819611026566463,
+   "ratio": 1.014922473763638,
+   "ids_ok": true,
+   "onpu_start": 56,
+   "rkllm_start": 55,
+   "accepted": true,
+   "npu_800": true,
+   "rk_prefill_ms": 1528.93,
+   "decode_tps": 6.118387654509782
+  },
+  {
+   "pair": 3,
+   "ttft_onpu": 1565.7492119935341,
+   "ttft_rkllm": 1533.264,
+   "delta": 32.48521199353422,
+   "ratio": 1.0211869658411952,
+   "ids_ok": true,
+   "onpu_start": 55,
+   "rkllm_start": 55,
+   "accepted": true,
+   "npu_800": true,
+   "rk_prefill_ms": 1532.997,
+   "decode_tps": 6.094606349136803
+  },
+  {
+   "pair": 4,
+   "ttft_onpu": 1543.2485660421662,
+   "ttft_rkllm": 1416.959,
+   "delta": 126.28956604216614,
+   "ratio": 1.08912718437313,
+   "ids_ok": true,
+   "onpu_start": 55,
+   "rkllm_start": 56,
+   "accepted": true,
+   "npu_800": true,
+   "rk_prefill_ms": 1416.697,
+   "decode_tps": 6.035833877165429
+  },
+  {
+   "pair": 5,
+   "ttft_onpu": 1554.187820001971,
+   "ttft_rkllm": 1479.647,
+   "delta": 74.54082000197104,
+   "ratio": 1.0503774346191834,
+   "ids_ok": true,
+   "onpu_start": 56,
+   "rkllm_start": 56,
+   "accepted": true,
+   "npu_800": true,
+   "rk_prefill_ms": 1479.385,
+   "decode_tps": 6.042754818252655
+  }
+ ],
+ "accepted": [
+  1,
+  2,
+  3,
+  4,
+  5
+ ],
+ "n_accepted": 5,
+ "median_delta_ms": 32.48521199353422,
+ "median_ratio": 1.0211869658411952,
+ "sign_test": "1/5",
+ "binomial_p": 0.375,
+ "delta_ci95": [
+  -556.5073060261011,
+  126.28956604216614
+ ],
+ "ratio_ci95": [
+  0.7361346601060279,
+  1.08912718437313
+ ],
+ "same_bucket_delta_ms": null,
+ "rule": "PARITY/INCONCLUSIVE"
+}
