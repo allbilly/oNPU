@@ -472,6 +472,32 @@ noise-consistent, `0.5<m[0]<=1.0` = GREY (tier 2), `m[0]>1.0` = BUG. Only a BUG 
 **Capture-cost note:** each arm does a full model prepare (~50 s) plus the eager JIT=0
 prefill/decode; the Lead measured ~2 min per capture, so three captures are ~6 min total - no
 budget issue.
+**Status after re-check at 17:38:** still NO npz anywhere under `/tmp/minicpm/` (only logs),
+no capture/benchmark process running; all three `/tmp/minicpm/gate` attempts died at the
+argparse error above and the earlier `/tmp/minicpm/final` attempts died at the benchmark
+`warmups>=1` validation - the Lead has been informed and must retry with the fixed script
+(no workaround needed; or npu-fuse's gate script patched with the warmups pair). No gate
+classification is possible until the three npz exist.
+
+**MANIFEST FINAL + confirmation arm (npu-fuse, 17:38).** `wiring/merged/{MANIFEST.md,manifest.json}`
+status FINAL; tree frozen, **12/12 unchanged** since the 17:24 audit (independently re-verified
+by npu-fuse and by me at 17:32: cleaned `dce81c87...` attn, `104c0161...` ops; runtime files
+hash-identical to the canonical stream half). Confirmation arm passed on the cleaned tree:
+`CLEANED-CONFIRM` trial 3 **TTFT 1305.37 ms**, decode 6.021 tok/s, submits 1180, ids
+`[1544,59324]` identical to the measured build; three clean runs **1289.2 / 1305.4 / 1319.7 ms
+(median 1305.4)** (`CLEAN-C1`/`CLEANED-CONFIRM`/`PAIRED-C2`) - this hardware-proves the debug
+strip is behaviour-neutral. The `2q` non-native fallback (2548.1535 ms) remains the
+hard-dependency evidence. D3 input: the first-token flip is still `[1544]` vs reference
+`[59320]`; the reference capture's `m[0]` decides it.
+
+**Gate-bundle revision (npu-fuse, 17:39):** `run_gate_captures.sh` **`2249457...`**,
+`GATE_BUNDLE.md` **`07bcbd27...`** - the change folds the `--warmups 1` workaround into the
+script's capture() and documents that the Lead's executed captures supersede the launch plan.
+My fixed `capture_logits.py` is **`0d48850d...`** and supersedes the bundle's recorded
+`254eb78f...` (their gate-script patch is then redundant; if kept, it must append the pair
+`--benchmark-flag=--warmups` + `--benchmark-flag=1` so the benchmark receives `--warmups 1` at
+the end - a bare `--benchmark-flag=--warmups` alone would be passed as an option without its
+value and re-trigger the argparse error).
 
 **stream-diag canonical validation script: CLOSED.** All four requested fixes verified
 (`WINDOW_CLOSED=1` guard exercised -> refusal rc=2 with zero kernels run and no lock touched;
