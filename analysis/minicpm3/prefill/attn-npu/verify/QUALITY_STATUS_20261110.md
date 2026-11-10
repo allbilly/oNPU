@@ -247,3 +247,10 @@ noise free-run 64/64 reference ids = iid noise alone insufficient; CPU_EMU also 
 block-0 rounding-point emulation 2.7e-4). Decision: close the lever - document the speed result,
 revert to exact-FP32 attention, pursue bit-exact prefill margins; do NOT mint a reference or soak
 the FP16 build as quality. `FINAL_VERDICT_task26.md` sha a4c1c377...; amendment §12.
+
+### Post-verdict artifact updates (2026-11-10 20:10)
+`FINAL_VERDICT_task26.md` new sha256 `9975c958...` (verifier-approved wording appended + RKLLM
+129-id generator note; no data changed). r2_wikitext oNPU reproduces the identical failure (both
+warmup trials: 128 ids, distinct 4, max run 123, same head `[1496,59320,72,72,72,73440,...]`), so
+the period-1 attractor is prompt-independent; r2 RKLLM was pending at close, leaving r1 as the
+decisive parity result with r2 corroborating the oNPU failure.

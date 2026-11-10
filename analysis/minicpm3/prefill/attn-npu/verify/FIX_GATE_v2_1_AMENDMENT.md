@@ -434,7 +434,11 @@ was not run to completion (it needs FP32 32-token teacher-forced captures for bo
 qualitative divergence at r1 is decisive for the quality wording (r2 still in flight). The RKLLM
 generator initially collected 129 ids because the FINISH callback repeated the final token - the
 verifier fixed the source (sha256 `458be513...`), and all statistics above use the first 128 ids;
-the formal scorer truncates to the protocol window anyway.
+the formal scorer truncates to the protocol window anyway. **r2_wikitext oNPU reproduces the same
+failure** (both warmup trials: 128 ids, distinct 4, max run 123, identical head
+`[1496,59320,72,72,72,73440,...]`) -> the period-1 attractor is prompt-independent; r2 RKLLM was
+still pending at close, so the recorded parity verdict rests on r1 (decisive) with r2 as
+corroboration of the oNPU failure.
 
 **Status: speed-positive / quality-not-parity. GO on speed, NO-GO on quality parity.** Do not ship
 as parity; do not mint a new reference; do not run the soak as a quality reference. The verifier
@@ -443,7 +447,9 @@ revert to the shipped exact-FP32 attention, and pursue the bit-exact prefill mar
 -11 ms; VALUE_ROWMAJOR/INT8_ROW_FOLD ~-35 ms; row-paired attention kernel -95 ms) and/or host-side
 targets. The double-fp16 expansion LHS fix is a low-ceiling option only if the Lead reopens quality
 work; the CPU_EMU teacher-forced capture stays documentation-only. Cross-record:
-`wiring/gate/debug/FINAL_VERDICT_task26.md` sha256 `a4c1c377...`; the QUALIFICATION v2 quality
+`wiring/gate/debug/FINAL_VERDICT_task26.md` sha256 `9975c958...` (updated from `a4c1c377...` by
+appending the verifier-approved wording section and the RKLLM 129-id generator note; no data/stat
+changed); the QUALIFICATION v2 quality
 criterion is **superseded on quality** - the FP16 lever meets neither the envelope-calibrated A3
 (GREY) nor competitor parity (degenerate). Frozen tree untouched, 12/12; no classification or
 reference minted from the FP16 build.
