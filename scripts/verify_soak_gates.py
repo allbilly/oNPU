@@ -33,6 +33,7 @@ import hashlib
 import json
 import statistics
 import sys
+from pathlib import Path
 
 # ---------------------------------------------------------------- references --
 # ChatGLM3-6B: 64-token greedy reference (HANDOFF section 9).
@@ -121,10 +122,27 @@ def main() -> int:
   ap.add_argument("--max-gap", type=float, default=None, help="override the artifact's max_temp_gap_c")
   ap.add_argument("--expect-submits", type=float, default=None,
                   help="hard-check decode submits/token against this value")
+  ap.add_argument("--ids-ref", default=None,
+                  help="override the generated-ids reference with a JSON list / .npy file "
+                       "(used for a build whose prefill numerics changed and whose ids were re-recorded)")
   ap.add_argument("--verbose", action="store_true")
   args = ap.parse_args()
   profile = PROFILES[args.profile]
   ref = profile["ref"][:args.tokens]
+  if args.ids_ref:
+    try:
+      path = Path(args.ids_ref)
+      if path.suffix == ".npy":
+        import numpy as np
+        ref = [int(v) for v in np.load(path).reshape(-1)[:args.tokens]]
+      else:
+        data = json.loads(path.read_text())
+        if isinstance(data, dict):
+          data = data.get("generated_ids") or data.get("ids") or data
+        ref = [int(v) for v in list(data)[:args.tokens]]
+    except Exception as exc:
+      print(f"ERROR: cannot load --ids-ref {args.ids_ref}: {exc}")
+      return 2
   try:
     data = json.load(open(args.soak))
   except (OSError, json.JSONDecodeError) as exc:
