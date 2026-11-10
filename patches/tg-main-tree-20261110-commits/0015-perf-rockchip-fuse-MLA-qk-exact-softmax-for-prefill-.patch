@@ -1,7 +1,7 @@
 From dbf8c4d44c1576d93678f6117d4dced283f765ba Mon Sep 17 00:00:00 2001
 From: lead <lead@local>
 Date: Tue, 10 Nov 2026 11:37:03 +0800
-Subject: [PATCH 15/21] perf(rockchip): fuse MLA qk + exact softmax for prefill
+Subject: [PATCH 15/22] perf(rockchip): fuse MLA qk + exact softmax for prefill
  (onpu_mla_qk_softmax)
 
 The prefill path ran the qk kernel into a padded FP32 score buffer (13 MB:

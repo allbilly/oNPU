@@ -1,7 +1,7 @@
 From 9e6335f6f99c77f9b43a42acee96584d6fa187b5 Mon Sep 17 00:00:00 2001
 From: lead <lead@local>
 Date: Tue, 10 Nov 2026 09:00:28 +0800
-Subject: [PATCH 12/21] perf(rockchip): head-blocked MLA decode kernels
+Subject: [PATCH 12/22] perf(rockchip): head-blocked MLA decode kernels
  (ONPU_MLA_HEAD_BLOCK) + MiniCPM3 win
 
 MiniCPM3-4B decode now beats local RKLLM (soak-minicpm3-hb-v1: oNPU 6.0195 vs

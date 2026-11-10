@@ -1,7 +1,7 @@
 From 11088af9ba664e24eac0604a85db1d49c34bf8f9 Mon Sep 17 00:00:00 2001
 From: lead <lead@local>
 Date: Tue, 10 Nov 2026 12:37:56 +0800
-Subject: [PATCH 21/21] diagnostics(replay): opt-in ONPU_REPLAY_DUMP_DTYPES
+Subject: [PATCH 21/22] diagnostics(replay): opt-in ONPU_REPLAY_DUMP_DTYPES
  call dump
 
 Dumps one JSONL row per captured replay call (label + input dtypes/shapes/numels)

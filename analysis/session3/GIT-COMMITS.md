@@ -51,6 +51,7 @@ working tree (48 tracked + untracked files of other pending work) is untouched.
 | (19) | 3 | perf(rockchip): fused MLA query split kernel (q_nope + rotated q_rope in one pass) |
 | (20) | 1 | docs(agents): MiniCPM3 prefill — fused query split, TTFT 1684 ms |
 | (21) | 1 | diagnostics(replay): opt-in ONPU_REPLAY_DUMP_DTYPES call dump (label→tensor mapping) |
+| (22) | 7 | perf(rockchip): MiniCPM3 host stack sync — L1 blocked MLA projection + FFN/group-pool/norm-quant host fusions (branch now source-complete vs the measured tree) |
 
 Reproduce/export: `git format-patch 3a1b2e1c9..codex/decode-parity-20261110`
 is saved in `patches/tg-main-tree-20261110-commits/` (21 patches).
@@ -104,6 +105,6 @@ until hardware-soaked.
 
 Applied with `git am` to a fresh worktree at base `3a1b2e1c9`: all 21 patches
 apply cleanly (one pre-existing whitespace-at-EOF warning), and the resulting tree
-hash `d68ea82192a2abda994ba86b418452c128353a26` is **identical** to the branch tree
-(21 commits / 171 files, +20646/-395). So the exported series reproduces the
+hash `5a8aedd43cda003759af034f08ad075d87411597` is **identical** to the branch tree
+(22 commits / 171 files, +20943/-406). So the exported series reproduces the
 reviewed branch byte-for-byte from the committed base.

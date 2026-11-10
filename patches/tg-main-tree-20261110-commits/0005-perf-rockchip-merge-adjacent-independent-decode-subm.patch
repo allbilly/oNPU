@@ -1,7 +1,7 @@
 From a3f9fb4da49fbb1ac95e0edb3988d8bc2270951c Mon Sep 17 00:00:00 2001
 From: lead <lead@local>
 Date: Tue, 10 Nov 2026 05:02:15 +0800
-Subject: [PATCH 05/21] perf(rockchip): merge adjacent independent decode
+Subject: [PATCH 05/22] perf(rockchip): merge adjacent independent decode
  submits into one ioctl
 
 Every decode matmul is submitted as one blocking ioctl with three one-per-core

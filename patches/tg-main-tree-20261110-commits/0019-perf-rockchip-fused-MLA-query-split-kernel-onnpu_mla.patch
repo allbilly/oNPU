@@ -1,7 +1,7 @@
 From d08c39af1e76b11a5f308dd3f15a3ff207deed1b Mon Sep 17 00:00:00 2001
 From: lead <lead@local>
 Date: Tue, 10 Nov 2026 12:31:02 +0800
-Subject: [PATCH 19/21] perf(rockchip): fused MLA query split kernel
+Subject: [PATCH 19/22] perf(rockchip): fused MLA query split kernel
  (onnpu_mla_fused_query)
 
 One kernel reads the q_b projection output (rows x 40x96) and writes the padded

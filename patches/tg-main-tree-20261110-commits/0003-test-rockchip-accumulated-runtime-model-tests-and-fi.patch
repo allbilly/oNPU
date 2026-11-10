@@ -1,7 +1,7 @@
 From da06651ef636cf9fb79fd5b18fb58672563a4ead Mon Sep 17 00:00:00 2001
 From: lead <lead@local>
 Date: Tue, 10 Nov 2026 05:01:32 +0800
-Subject: [PATCH 03/21] test(rockchip): accumulated runtime/model tests and
+Subject: [PATCH 03/22] test(rockchip): accumulated runtime/model tests and
  fixtures for the verified tree
 
 The test half of the verified worktree, byte-identical to the tree every

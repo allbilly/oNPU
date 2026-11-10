@@ -1,7 +1,7 @@
 From c97ce8b9a7cf1beb620796ac64af9860a5251f38 Mon Sep 17 00:00:00 2001
 From: lead <lead@local>
 Date: Tue, 10 Nov 2026 12:31:11 +0800
-Subject: [PATCH 20/21] docs(agents): MiniCPM3 prefill - fused query split,
+Subject: [PATCH 20/22] docs(agents): MiniCPM3 prefill - fused query split,
  TTFT 1684 ms (-13% gap)
 
 Records ONPU_MLA_FUSED_QUERY (q_b output -> padded head-major q_nope + rotated

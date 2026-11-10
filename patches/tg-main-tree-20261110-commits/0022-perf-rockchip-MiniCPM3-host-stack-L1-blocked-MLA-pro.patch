@@ -1,0 +1,579 @@
+From 1b2a5db332e1198b3ace8c7559a19c7d73717dfb Mon Sep 17 00:00:00 2001
+From: lead <lead@local>
+Date: Tue, 10 Nov 2026 12:51:01 +0800
+Subject: [PATCH 22/22] perf(rockchip): MiniCPM3 host stack - L1 blocked MLA
+ projection + FFN/group-pool/norm-quant host fusions
+
+The reviewed branch was missing the host-side MiniCPM3 levers that the measured
+stack (tg-exp-stream / tg-decode-all) already carries, so the series did not yet
+reproduce the benchmarked source tree. Syncs 7 files:
+
+- rockchip_mla_cpu.c/.py: L1 8-row x 8-col blocked MLA query/value projection
+  tiling (projection kernel ~-35%).
+- rockchip.py: host-fuse install gating and hooks (FFN down 2-part merge, group
+  pool, all-width RMSNorm routing) with block-order preserved.
+- rockchip_cpu.py: ONPU_CPU_RMS_ALL_WIDTHS routing.
+- rockchip_int8.py: FFN down 2-part merge, group-pool all-rows, input-scale
+  quantize reuse.
+- rockchip_norm_quant.py: exact norm+quantize fusion at any width.
+- rockchip_gelu_ffn.py: narrow-route group pool for the fused SwiGLU FFN.
+
+All of these are existing, bit-exact, default-OFF-gated levers from the
+host-fuse/L1 work; no new behaviour is introduced by this commit, it only makes
+the reviewed series complete relative to the benchmarked tree.
+---
+ tinygrad/llm/kernels/rockchip.py            |  22 ++-
+ tinygrad/llm/kernels/rockchip_cpu.py        |  14 +-
+ tinygrad/llm/kernels/rockchip_gelu_ffn.py   | 147 ++++++++++++++++++--
+ tinygrad/llm/kernels/rockchip_int8.py       |   4 +-
+ tinygrad/llm/kernels/rockchip_mla_cpu.c     |  64 ++++++++-
+ tinygrad/llm/kernels/rockchip_mla_cpu.py    |  12 +-
+ tinygrad/llm/kernels/rockchip_norm_quant.py |  77 +++++++++-
+ 7 files changed, 313 insertions(+), 27 deletions(-)
+
+diff --git a/tinygrad/llm/kernels/rockchip.py b/tinygrad/llm/kernels/rockchip.py
+index 7a5e8a7f8..967307d55 100644
+--- a/tinygrad/llm/kernels/rockchip.py
++++ b/tinygrad/llm/kernels/rockchip.py
+@@ -14,6 +14,12 @@ from tinygrad.uop.ops import KernelInfo, Ops, ProgramInfo, UOp, resolve
+ 
+ 
+ ONPU_CPU_RMS_ALL_ROWS = ContextVar('ONPU_CPU_RMS_ALL_ROWS',0)
++# `ONPU_CPU_RMS_ALL_ROWS` only routes a one-token decode norm through the dedicated CPU
++# kernel when the width is 4096 (ChatGLM). Other models (MiniCPM3: width 2560) fall back
++# to tinygrad's generic elementwise decomposition at decode, which costs ~5.9 us more per
++# norm. This opt-in extends the dedicated kernel to every 4-aligned width; its exact decode
++# arithmetic is bit-identical to the generic decomposition (verified at 2560, fp16 weights).
++ONPU_CPU_RMS_ALL_WIDTHS = ContextVar('ONPU_CPU_RMS_ALL_WIDTHS',0)
+ # One-token decode may reuse the prepared QKV graph (one host kernel for INT8
+ # dequantize + rotary + KV-cache store) instead of the generic elementwise graph
+ # that launches a separate dequantize, query-rotary and key/value-store kernel
+@@ -296,11 +302,23 @@ class RockchipProjections:
+ 
+ 
+ class RockchipRMSNorm:
+-  def __init__(self, source:nn.RMSNorm): self.source,self.weight,self.eps = source,source.weight,source.eps
++  def __init__(self, source:nn.RMSNorm):
++    self.source,self.weight,self.eps = source,source.weight,source.eps
++    # Deferred/mapped weights arrive as lazy cast chains. Realizing the norm weight here
++    # keeps that cast out of the captured decode graph, where it would otherwise run on
++    # every token as a weight-only kernel at the graph head (0.155 ms/token).
++    from tinygrad.llm.kernels.rockchip_cpu import ONPU_HOST_REALIZE_NORM_WEIGHTS
++    if ONPU_HOST_REALIZE_NORM_WEIGHTS and self.weight is not None and self.weight.device=='CPU':
++      self.weight = self.weight.contiguous().realize()
+ 
+   def __call__(self, x:Tensor) -> Tensor:
++    width = x.max_shape[-1]
++    # Decode (one row) must be routed to the dedicated exact kernel; `ONPU_CPU_RMS_ALL_ROWS`
++    # alone only covered ChatGLM's 4096, so other models ran the generic decomposition.
++    decode_width_ok = (width==4096
++                       or (ONPU_CPU_RMS_ALL_WIDTHS and isinstance(width,int) and 4<=width<=8192 and width%4==0))
+     if (x.device=='CPU' and x.dtype is dtypes.float
+-        and (math.prod(x.max_shape[:-1])>=16 or ONPU_CPU_RMS_ALL_ROWS and x.max_shape[-1]==4096)
++        and (math.prod(x.max_shape[:-1])>=16 or ONPU_CPU_RMS_ALL_ROWS and decode_width_ok)
+         and self.weight is not None and self.weight.device=='CPU' and self.weight.dtype in (dtypes.float,dtypes.half)
+         and 4<=x.max_shape[-1]<=8192 and x.max_shape[-1]%4==0):
+       from tinygrad.llm.kernels.rockchip_cpu import rms_norm
+diff --git a/tinygrad/llm/kernels/rockchip_cpu.py b/tinygrad/llm/kernels/rockchip_cpu.py
+index ddbe74ecf..5a53f2e72 100644
+--- a/tinygrad/llm/kernels/rockchip_cpu.py
++++ b/tinygrad/llm/kernels/rockchip_cpu.py
+@@ -22,6 +22,18 @@ ONPU_EXP2_FAST_PATH = ContextVar('ONPU_EXP2_FAST_PATH',0)
+ ONPU_EXP2_SCALE_BITS = ContextVar('ONPU_EXP2_SCALE_BITS',1)
+ ONPU_CPU_GQA_PREFILL = ContextVar('ONPU_CPU_GQA_PREFILL',0)
+ ONPU_NORM_QUANT = ContextVar('ONPU_NORM_QUANT',0)
++# Decode-only RMSNorm+quantize fusion. The decode graph runs the exact RMSNorm kernel
++# and then immediately quantizes its result for an INT8 projection (qkv, gate/up or the
++# lm head): one launch and one 16 KB fp32 round trip are pure overhead. This opt-in
++# fuses them into one single-row kernel built from the exact source text of both kernels.
++# Default off; the older shared-pool `ONPU_NORM_QUANT` path stays untouched.
++ONPU_NORM_QUANT_DECODE = ContextVar('ONPU_NORM_QUANT_DECODE',0)
++# Materialise a deferred/mapped RMSNorm weight once when the CPU norm is installed.
++# Under --defer-weight-realization/--file-backed-cpu-weights (and HALF=1 casting every
++# GGUF tensor) the weight arrives as a lazy cast chain; consuming it inside the captured
++# decode graph re-runs that 4096-element cast on EVERY token: 57 weight-only kernels at
++# the graph head, measured as 0.155 ms/token under the CPU:E_1024_4 label.
++ONPU_HOST_REALIZE_NORM_WEIGHTS = ContextVar('ONPU_HOST_REALIZE_NORM_WEIGHTS',0)
+ 
+ 
+ def head_gate(attention:Tensor, gate:Tensor) -> Tensor:
+@@ -567,7 +579,7 @@ def rms_norm(x:Tensor, weight:Tensor, eps:float) -> Tensor:
+                                   # numerics the reference soak was measured on.
+                                   exact=rows<16))[0]
+   logical = out.shrink(tuple((0,s) for s in x.shape))
+-  if ONPU_NORM_QUANT:
++  if ONPU_NORM_QUANT or ONPU_NORM_QUANT_DECODE:
+     from tinygrad.llm.kernels.rockchip_norm_quant import register_norm
+     logical = register_norm(logical,x,weight,eps)
+   return mark_zero_tail(logical,out,'rms_norm') if zero_tail else logical
+diff --git a/tinygrad/llm/kernels/rockchip_gelu_ffn.py b/tinygrad/llm/kernels/rockchip_gelu_ffn.py
+index 0afd1d566..434f7fcf2 100644
+--- a/tinygrad/llm/kernels/rockchip_gelu_ffn.py
++++ b/tinygrad/llm/kernels/rockchip_gelu_ffn.py
+@@ -28,6 +28,16 @@ ONPU_WIDE_RAW_SWIGLU = ContextVar('ONPU_WIDE_RAW_SWIGLU',0)
+ # raw INT32 dots and writes the down payload straight from the pack kernel.
+ # Default off: the decode route is selected only when the caller asks for it.
+ ONPU_WIDE_RAW_SWIGLU_DECODE = ContextVar('ONPU_WIDE_RAW_SWIGLU_DECODE',0)
++# Decode-only: merge the grouped-down and tail-down INT32 dequantization with the K-group
++# summation into ONE kernel, instead of 2 dequant launches plus 3 elementwise adds per
++# layer. Per-element arithmetic and the summation order (((g0+g1)+g2)+tail) are unchanged.
++# Default off; only used by the wide raw decode route with an exactly-four-part down.
++ONPU_FFN_DOWN_MERGE = ContextVar('ONPU_FFN_DOWN_MERGE',0)
++# Extend the pack's K-group worker split to the narrow (single-tile) raw decode route.
++# ChatGLM's wide route is already opted in by ONPU_WIDE_RAW_SWIGLU_DECODE; MiniCPM3's
++# 12800-column joint takes the narrow route (fused_swiglu_decode), so it needs this flag.
++# The split is bit-exact for any group count <= the pool width and is gated off by default.
++ONPU_FFN_GROUP_POOL_ALL = ContextVar('ONPU_FFN_GROUP_POOL_ALL',0)
+ _batched_pack_traces = 0
+ 
+ 
+@@ -424,9 +434,10 @@ def _program(out:UOp, raw:tuple[UOp,...], sa:tuple[UOp,...], sw:UOp, active:UOp,
+   # independent K group instead: each group owns its own FP32 range reduction, so the
+   # scales and codes are bit-identical to the serial pass and no reduction crosses a
+   # worker. Requires exactly four groups to fill the four-worker pool.
+-  if group_pool is not None and not parallel and len(loops)==4:
++  if group_pool is not None and not parallel and 2<=len(loops)<=4:
++    # One worker per independent K group; workers beyond the group count return at once.
+     group_calls=' '.join(f'{"else " if index else ""}if(group=={index})part_g{index}(w->out,w->raw,w->sa,'
+-                         f'w->sw,w->scales,w->active,0,{rows});' for index in range(4))
++                         f'w->sw,w->scales,w->active,0,{rows});' for index in range(len(loops)))
+     declarations+=f'''typedef struct {{unsigned char *out;const int *const *raw;const float *const *sa;
+       const float *sw;float *scales;int active;}} GroupWork;
+     static void pool_group_part(void **args,int unused,int group) {{
+@@ -495,7 +506,7 @@ def _pack_projection(raw:list[Tensor], sa:list[Tensor], sw:Tensor, tiles:list[Pr
+   # Decode has one active row, so it cannot fill the pool by row; hand it the group split.
+   # Only the opted-in wide decode route passes decode_pool=True, so with every new flag off
+   # the dispatch below is exactly the pristine one (no pool address is baked into the kernel).
+-  group_address=(pool.address if decode_pool and pool is not None and pool.active and rows<16 and len(depths)==4
++  group_address=(pool.address if decode_pool and pool is not None and pool.active and rows<16 and 2<=len(depths)<=4
+                  and getenv('ONPU_SWIGLU_GROUP_POOL',1) else None)
+   layout=payload_layout(rows,depths,grouped)
+   count=Tensor(active_rows,device='CPU',dtype=dtypes.int).reshape(1).clone()
+@@ -564,6 +575,101 @@ def wide_swiglu_supported(joint:RockchipLinear, down:RockchipInt8Linear) -> bool
+           and tuple(p.shape for p in joint.scales)==((24576,),(2816,)))
+ 
+ 
++@functools.cache
++def _down_merge_program(out:UOp, grouped_raw:UOp, activation_scales:UOp, grouped_weight_scales:UOp,
++                        tail_raw:UOp, tail_weight_scales:UOp, columns:int, padded:int) -> UOp:
++  """One kernel: grouped dequant, tail dequant and the K-group sums for decode ffn_down."""
++  text=f'''typedef float float4 __attribute__((aligned(16),ext_vector_type(4)));
++  typedef int int4 __attribute__((aligned(16),ext_vector_type(4)));
++  void rockchip_ffn_down_merge(float *out,const int *grouped_raw,const float *sa,const float *grouped_sw,
++                               const int *tail_raw,const float *tail_sw) {{
++    for(int c=0;c<{columns};c+=4) {{
++      float4 g0=__builtin_convertvector(*(const int4*)(grouped_raw+c),float4);
++      float4 g1=__builtin_convertvector(*(const int4*)(grouped_raw+{padded}+c),float4);
++      float4 g2=__builtin_convertvector(*(const int4*)(grouped_raw+2*{padded}+c),float4);
++      float4 gt=__builtin_convertvector(*(const int4*)(tail_raw+c),float4);
++      // Each dequantized value is a separate statement so it is rounded in FP32 before the
++      // ordered summation, exactly like the two standing dequantize kernels: no multiply is
++      // in the same expression as an add, so clang cannot contract one into the other.
++      float4 v0=(g0*(float4)sa[0])*(*(const float4*)(grouped_sw+c));
++      float4 v1=(g1*(float4)sa[1])*(*(const float4*)(grouped_sw+{padded}+c));
++      float4 v2=(g2*(float4)sa[2])*(*(const float4*)(grouped_sw+2*{padded}+c));
++      float4 vt=(gt*(float4)sa[3])*(*(const float4*)(tail_sw+c));
++      float4 sum=(v0+v1)+v2;
++      *(float4*)(out+c)=sum+vt;
++    }}
++  }}'''
++  inputs=(out,grouped_raw,activation_scales,grouped_weight_scales,tail_raw,tail_weight_scales)
++  sink=UOp.sink(*inputs,arg=KernelInfo('rockchip_ffn_down_merge'))
++  renderer=_renderer()
++  info=replace(ProgramInfo.from_sink(sink,renderer.target),outs=(0,),ins=(1,2,3,4,5))
++  return UOp(Ops.PROGRAM,arg=info,src=(sink,UOp(Ops.LINEAR,src=inputs),UOp(Ops.SOURCE,arg=text),
++                                     UOp(Ops.BINARY,arg=renderer.compiler.compile_cached(text))))
++
++
++def _down_merge(grouped_raw:Tensor, activation_scales:Tensor, grouped_weight_scales:Tensor,
++                tail_raw:Tensor, tail_weight_scales:Tensor, columns:int, padded:int) -> Tensor:
++  """Bit-exact merge of the two decode ffn_down dequantizers and the K-group sums."""
++  rows = 4
++  if (grouped_raw.device!='CPU' or grouped_raw.dtype is not dtypes.int32 or grouped_raw.numel()!=3*padded
++      or tail_raw.device!='CPU' or tail_raw.dtype is not dtypes.int32 or tail_raw.numel()!=columns
++      or activation_scales.device!='CPU' or activation_scales.dtype is not dtypes.float or activation_scales.numel()<rows
++      or grouped_weight_scales.device!='CPU' or grouped_weight_scales.dtype is not dtypes.float
++      or grouped_weight_scales.shape!=(3,padded)
++      or tail_weight_scales.device!='CPU' or tail_weight_scales.dtype is not dtypes.float or tail_weight_scales.shape!=(columns,)
++      or columns%4 or columns>padded):
++    raise ValueError('Unsupported fused ffn_down dequantization layout')
++  return Tensor.empty(1,columns,device='CPU',dtype=dtypes.float).custom_kernel(
++    grouped_raw.reshape(-1).contiguous(),activation_scales.contiguous(),grouped_weight_scales.contiguous(),
++    tail_raw.reshape(-1).contiguous(),tail_weight_scales.contiguous(),
++    fxn=lambda o,g,a,w,t,tw:_down_merge_program(o,g,a,w,t,tw,columns,padded))[0]
++
++
++@functools.cache
++def _down_merge_parts_program(out:UOp, raws:tuple[UOp,...], activation_scales:UOp, sws:tuple[UOp,...],
++                              columns:int) -> UOp:
++  """One kernel for the narrow (un-grouped) ffn_down: N part dequantizers plus their sums."""
++  parts=len(raws)
++  if not 2<=parts<=3:raise ValueError('Unsupported fused ffn_down part count')
++  graw=','.join(f'const int *r{i}' for i in range(parts))
++  gsw=','.join(f'const float *w{i}' for i in range(parts))
++  loads=' '.join(f'float4 g{i}=__builtin_convertvector(*(const int4*)(r{i}+c),float4);' for i in range(parts))
++  # Each dequantized value is its own statement, so it rounds in FP32 before the ordered
++  # sum and no multiply is contracted into an add.
++  values=' '.join(f'float4 v{i}=(g{i}*(float4)sa[{i}])*(*(const float4*)(w{i}+c));' for i in range(parts))
++  summation='float4 sum=v0;'+' '.join(f'sum=sum+v{i};' for i in range(1,parts))
++  text=f'''typedef float float4 __attribute__((aligned(16),ext_vector_type(4)));
++  typedef int int4 __attribute__((aligned(16),ext_vector_type(4)));
++  void rockchip_ffn_down_merge_parts(float *out,{graw},const float *sa,{gsw}) {{
++    for(int c=0;c<{columns};c+=4) {{
++      {loads}
++      {values}
++      {summation}
++      *(float4*)(out+c)=sum;
++    }}
++  }}'''
++  inputs=(out,*raws,activation_scales,*sws)
++  sink=UOp.sink(*inputs,arg=KernelInfo('rockchip_ffn_down_merge_parts'))
++  renderer=_renderer()
++  info=replace(ProgramInfo.from_sink(sink,renderer.target),outs=(0,),ins=tuple(range(1,len(inputs))))
++  return UOp(Ops.PROGRAM,arg=info,src=(sink,UOp(Ops.LINEAR,src=inputs),UOp(Ops.SOURCE,arg=text),
++                                     UOp(Ops.BINARY,arg=renderer.compiler.compile_cached(text))))
++
++
++def _down_merge_parts(raws:list[Tensor], activation_scales:Tensor, sws:list[Tensor], columns:int) -> Tensor:
++  """Bit-exact merge of the narrow ffn_down dequantizers and their ordered sums."""
++  parts=len(raws)
++  if (not 2<=parts<=3 or len(sws)!=parts or raws[0].device!='CPU' or sws[0].device!='CPU'
++      or activation_scales.device!='CPU' or activation_scales.dtype is not dtypes.float
++      or activation_scales.numel()<parts or columns%4
++      or any(r.device!='CPU' or r.dtype is not dtypes.int32 or r.numel()!=columns for r in raws)
++      or any(w.device!='CPU' or w.dtype is not dtypes.float or w.shape!=(columns,) for w in sws)):
++    raise ValueError('Unsupported fused ffn_down dequantization parts')
++  return Tensor.empty(1,columns,device='CPU',dtype=dtypes.float).custom_kernel(
++    *[r.reshape(-1).contiguous() for r in raws],activation_scales.contiguous(),*[w.contiguous() for w in sws],
++    fxn=lambda o,*a:_down_merge_parts_program(o,tuple(a[:parts]),a[parts],tuple(a[parts+1:]),columns))[0]
++
++
+ class _RockchipInt8GatedFeedForward:
+   activation='gelu_tanh'
+   decode_enabled=False
+@@ -649,7 +755,8 @@ class _RockchipInt8GatedFeedForward:
+         and tuple(part.depth for part in parts[:3])==(4096,4096,4096)
+         and grouped_down.grouped_weight.shape==(3,grouped_down.columns//32,128,32,32)
+         and grouped_down.grouped_scale.shape==(3,grouped_down.columns)):grouped_groups=grouped_down.grouped_count
+-    decode_pool=(bool(ONPU_WIDE_RAW_SWIGLU_DECODE) and self.decode_enabled and capacity==1)
++    decode_pool=((bool(ONPU_WIDE_RAW_SWIGLU_DECODE) or bool(ONPU_FFN_GROUP_POOL_ALL))
++                 and self.decode_enabled and capacity==1)
+     packed,scales=pack(raw,sa,weight_scales,tiles,capacity,self.down.depth,depths,math.prod(x.shape[:-1]),
+                        pool=self.pool,input_scale=self.down.input_scale,grouped=grouped_groups,decode_pool=decode_pool)
+     layout=payload_layout(capacity,depths,grouped_groups)
+@@ -665,12 +772,22 @@ class _RockchipInt8GatedFeedForward:
+       packed=packed.to(parts[0].packed[0].device)
+     outputs:list[Tensor]=[]
+     first_part=0
++    grouped:Tensor|None=None
++    tail_merge:tuple[Tensor,Tensor]|None=None
++    # Decode can merge the ffn_down dequantizers with the K-part sums into one kernel when
++    # the down projection is exactly the grouped three parts plus one single-row tail part
++    # (wide route) or two/three un-grouped parts (narrow route, e.g. MiniCPM3 4096+2304).
++    fused_parts:list[tuple[Tensor,Tensor]]=[] if (bool(ONPU_FFN_DOWN_MERGE) and capacity==1
++                                                 and grouped_payload is None and 2<=len(parts)<=3) else None
++    fused_down=bool(ONPU_FFN_DOWN_MERGE) and capacity==1 and grouped_payload is not None and grouped_down is not None
+     if grouped_payload is not None:
+       assert grouped_down is not None and grouped_down.grouped_weight is not None and grouped_down.grouped_scale is not None
+       grouped=grouped_raw_matmul(grouped_payload[0],grouped_down.grouped_weight,capacity,grouped_down.columns)
+-      grouped_values=grouped_dequantize(grouped,grouped_payload[1],grouped_down.grouped_scale,grouped_down.grouped_count,
+-                                        capacity,grouped_down.columns,layout[0][1])
+-      outputs.extend(grouped_values[index] for index in range(grouped_down.grouped_count))
++      fused_down = fused_down and len(parts)-grouped_down.grouped_count==1 and grouped_down.columns==layout[0][1]
++      if not fused_down:
++        grouped_values=grouped_dequantize(grouped,grouped_payload[1],grouped_down.grouped_scale,grouped_down.grouped_count,
++                                          capacity,grouped_down.columns,layout[0][1])
++        outputs.extend(grouped_values[index] for index in range(grouped_down.grouped_count))
+       first_part=grouped_down.grouped_count
+     for index in range(first_part,len(parts)):
+       layer=parts[index]
+@@ -685,9 +802,19 @@ class _RockchipInt8GatedFeedForward:
+         values.append(raw_int8_matmul(payload,layer.packed[0],rows,layer.columns,payload_offset=begin if shared_input else None))
+         activation_scales.append(scales[index*capacity+first:index*capacity+first+rows])
+         counts.append(rows)
+-      outputs.append(dequantize_tiles(values,activation_scales,layer.scales[0],counts,layer.columns))
+-    result=outputs[0]
+-    for value in outputs[1:]:result=result+value
++      if fused_parts is not None and len(values)==1 and counts==[1]:fused_parts.append((values[0],layer.scales[0]))
++      elif fused_down and len(values)==1 and counts==[1]:tail_merge=(values[0],layer.scales[0])
++      else:outputs.append(dequantize_tiles(values,activation_scales,layer.scales[0],counts,layer.columns))
++    if fused_parts is not None and len(fused_parts)==len(parts)-first_part:
++      result=_down_merge_parts([entry[0] for entry in fused_parts],scales,[entry[1] for entry in fused_parts],
++                               self.down.columns)
++    elif fused_down and tail_merge is not None and grouped is not None and grouped_down is not None:
++      assert grouped_down.grouped_scale is not None and grouped_payload is not None
++      result=_down_merge(grouped,scales,grouped_down.grouped_scale,tail_merge[0],tail_merge[1],
++                         grouped_down.columns,layout[0][1])
++    else:
++      result=outputs[0]
++      for value in outputs[1:]:result=result+value
+     result=result.reshape(*x.max_shape[:-1],self.down.columns).shrink(tuple((0,s) for s in (*x.shape[:-1],self.down.columns)))
+     result=result.cast(x.dtype)
+     # Match SplitLinear: sum K groups, cast, then apply the original bias once.
+diff --git a/tinygrad/llm/kernels/rockchip_int8.py b/tinygrad/llm/kernels/rockchip_int8.py
+index f4f329bd8..d7f06636f 100644
+--- a/tinygrad/llm/kernels/rockchip_int8.py
++++ b/tinygrad/llm/kernels/rockchip_int8.py
+@@ -7,7 +7,7 @@ from tinygrad import Tensor, dtypes
+ from tinygrad.helpers import ContextVar, Target, ceildiv, getenv, round_up
+ from tinygrad.llm.kernels.rockchip import RockchipLinear, RockchipFeedForward, RockchipProjections, RockchipPreparedQKV
+ from tinygrad.uop.ops import resolve
+-from tinygrad.llm.kernels.rockchip_cpu import _renderer, ONPU_NORM_QUANT
++from tinygrad.llm.kernels.rockchip_cpu import _renderer, ONPU_NORM_QUANT, ONPU_NORM_QUANT_DECODE
+ from tinygrad.llm.kernels.rockchip_shared_pool import ONPU_PREFILL_CPU_TUNING, shared_program
+ from tinygrad.llm.kernels.rockchip_padding import capacity_input
+ from tinygrad.runtime.support.rockchip_int8 import padded_depth, supported_depth, sdk_prefill_supported
+@@ -136,7 +136,7 @@ def quantize(x:Tensor, padded:int, *, sdk_prefill:bool=False, weight:bool=False)
+   if enabled(depth):
+     if sdk_prefill or ONPU_NORM_QUANT:raise ValueError('Hadamard quantization requires ordinary layout and separate CPU normalization')
+     return hadamard_quantize(x,padded,weight=weight)
+-  if ONPU_NORM_QUANT:
++  if ONPU_NORM_QUANT or ONPU_NORM_QUANT_DECODE:
+     from tinygrad.llm.kernels.rockchip_norm_quant import try_quantize
+     if (fused:=try_quantize(x,padded,sdk_prefill=sdk_prefill)) is not None:return fused
+   result = Tensor.empty(round_up(rows*4,64)+rows*padded,device='CPU',dtype=dtypes.uint8).custom_kernel(
+diff --git a/tinygrad/llm/kernels/rockchip_mla_cpu.c b/tinygrad/llm/kernels/rockchip_mla_cpu.c
+index 6a8a11592..2313dc136 100644
+--- a/tinygrad/llm/kernels/rockchip_mla_cpu.c
++++ b/tinygrad/llm/kernels/rockchip_mla_cpu.c
+@@ -36,6 +36,50 @@ static void project_part(MLAProjection *w,int group,int groups) {
+     }
+   }
+ }
++
++/* Row-blocked re-tiling: one weight vector feeds eight rows and two adjacent
++   column vectors. Each output still accumulates k ascending with the same
++   `acc = acc + x*w` expression, so results are bit-identical to project_part. */
++static void project_part_blocked(MLAProjection *w,int group,int groups) {
++  for(int h=group;h<w->heads;h+=groups) {
++    const __fp16 *wt=w->weight+(size_t)h*w->columns*w->depth;
++    const float *xh=w->input+(size_t)h*w->capacity*w->depth;
++    for(int row=0;row<w->rows;row+=8) {
++      int count=w->rows-row<8?w->rows-row:8;
++      const float *x=xh+(size_t)row*w->depth;
++      for(int column=0;column<w->columns;column+=8) {
++        MLA4 a00={0,0,0,0},a01={0,0,0,0},a10={0,0,0,0},a11={0,0,0,0};
++        MLA4 a20={0,0,0,0},a21={0,0,0,0},a30={0,0,0,0},a31={0,0,0,0};
++        MLA4 a40={0,0,0,0},a41={0,0,0,0},a50={0,0,0,0},a51={0,0,0,0};
++        MLA4 a60={0,0,0,0},a61={0,0,0,0},a70={0,0,0,0},a71={0,0,0,0};
++        const __fp16 *w0=wt+(size_t)column*w->depth,*w1=wt+(size_t)(column+4)*w->depth;
++        for(int k=0;k<w->depth;k++) {
++          MLA4 v0=__builtin_convertvector(*(const MLAH4*)(w0+(size_t)k*4),MLA4);
++          MLA4 v1=__builtin_convertvector(*(const MLAH4*)(w1+(size_t)k*4),MLA4);
++          float x0=x[k];MLA4 b0={x0,x0,x0,x0};
++          a00=a00+b0*v0;a01=a01+b0*v1;
++          if(count>1){float x1=x[w->depth+k];MLA4 b1={x1,x1,x1,x1};a10=a10+b1*v0;a11=a11+b1*v1;}
++          if(count>2){float x2=x[2*w->depth+k];MLA4 b2={x2,x2,x2,x2};a20=a20+b2*v0;a21=a21+b2*v1;}
++          if(count>3){float x3=x[3*w->depth+k];MLA4 b3={x3,x3,x3,x3};a30=a30+b3*v0;a31=a31+b3*v1;}
++          if(count>4){float x4=x[4*w->depth+k];MLA4 b4={x4,x4,x4,x4};a40=a40+b4*v0;a41=a41+b4*v1;}
++          if(count>5){float x5=x[5*w->depth+k];MLA4 b5={x5,x5,x5,x5};a50=a50+b5*v0;a51=a51+b5*v1;}
++          if(count>6){float x6=x[6*w->depth+k];MLA4 b6={x6,x6,x6,x6};a60=a60+b6*v0;a61=a61+b6*v1;}
++          if(count>7){float x7=x[7*w->depth+k];MLA4 b7={x7,x7,x7,x7};a70=a70+b7*v0;a71=a71+b7*v1;}
++        }
++        float *out=w->out+((size_t)h*w->capacity+row)*w->columns+column;
++        *(MLA4*)out=a00;*(MLA4*)(out+4)=a01;
++        if(count>1){float *o=out+w->columns;*(MLA4*)o=a10;*(MLA4*)(o+4)=a11;}
++        if(count>2){float *o=out+2*w->columns;*(MLA4*)o=a20;*(MLA4*)(o+4)=a21;}
++        if(count>3){float *o=out+3*w->columns;*(MLA4*)o=a30;*(MLA4*)(o+4)=a31;}
++        if(count>4){float *o=out+4*w->columns;*(MLA4*)o=a40;*(MLA4*)(o+4)=a41;}
++        if(count>5){float *o=out+5*w->columns;*(MLA4*)o=a50;*(MLA4*)(o+4)=a51;}
++        if(count>6){float *o=out+6*w->columns;*(MLA4*)o=a60;*(MLA4*)(o+4)=a61;}
++        if(count>7){float *o=out+7*w->columns;*(MLA4*)o=a70;*(MLA4*)(o+4)=a71;}
++      }
++    }
++  }
++}
++
+ #if MLA_FP16
+ /* Decode-only FP16 accumulation matching RKLLM's captured fmla v*.8h kv_b dot
+    (count 160 = key 96 + value 64); prefill keeps the FP32 sequential-K path. */
+@@ -60,16 +104,26 @@ static void project_worker(void **args,int unused,int group) {
+   if(group<0||group>=4)__builtin_trap();
+   project_part(args[0],group,4);
+ }
++static void project_worker_blocked(void **args,int unused,int group) {
++  (void)unused;
++  if(group<0||group>=4)__builtin_trap();
++  project_part_blocked(args[0],group,4);
++}
+ static int mla_project(float *out,const float *input,const __fp16 *weight,
+-                int heads,int capacity,int rows,int depth,int columns,uintptr_t parallel) {
++                int heads,int capacity,int rows,int depth,int columns,uintptr_t parallel,int blocked) {
+   if(heads<1||heads>128||rows<1||rows>capacity||capacity>128||
+-      depth<4||depth>4096||depth%4||columns<4||columns>4096||columns%4)return 1;
+-  for(size_t i=0;i<(size_t)heads*capacity*columns;i++)out[i]=0;
++      depth<4||depth>4096||depth%4||columns<4||columns>4096||columns%4||blocked<0||blocked>1)return 1;
++  /* The blocked tile writes two 4-column vectors at a time; other widths keep
++     the shipped kernel (bit-identical either way, this only avoids an overrun). */
++  if(blocked&&columns%8)blocked=0;
++  /* The kernel writes all `rows` rows of every head; when rows==capacity no
++     output element is left unwritten, so the zero fill can be skipped. */
++  if(rows<capacity)for(size_t i=0;i<(size_t)heads*capacity*columns;i++)out[i]=0;
+   MLAProjection work={out,input,weight,heads,capacity,rows,depth,columns};
+ #if MLA_FP16
+   if(rows==1&&!parallel){project_part_fp16(&work,0,1);return 0;}
+ #endif
+-  if(!parallel){project_part(&work,0,1);return 0;}
++  if(!parallel){(blocked?project_part_blocked:project_part)(&work,0,1);return 0;}
+   void *args[4]={&work,0,0,0};
+-  return ((MLAParallel)parallel)(project_worker,args,0);
++  return ((MLAParallel)parallel)(blocked?project_worker_blocked:project_worker,args,0);
+ }
+diff --git a/tinygrad/llm/kernels/rockchip_mla_cpu.py b/tinygrad/llm/kernels/rockchip_mla_cpu.py
+index e7f4d0449..f9f644e63 100644
+--- a/tinygrad/llm/kernels/rockchip_mla_cpu.py
++++ b/tinygrad/llm/kernels/rockchip_mla_cpu.py
+@@ -11,15 +11,20 @@ from tinygrad.uop.ops import KernelInfo, Ops, ProgramInfo, UOp
+ from tinygrad.helpers import ContextVar
+ 
+ ONPU_MLA_CPU_FP16 = ContextVar('ONPU_MLA_CPU_FP16',0)
++# Opt-in row/column-blocked projection tiling: bit-identical arithmetic, but one
++# weight vector feeds 8 rows x 2 column vectors so the FP16 table is re-read half
++# as often and each row group covers twice the output columns.
++ONPU_MLA_PROJ_BLOCKED = ContextVar('ONPU_MLA_PROJ_BLOCKED',0)
+ if TYPE_CHECKING:
+   from tinygrad.llm.kernels.rockchip_pool import AttentionPool
+ 
+ 
+ @functools.cache
+-def _program(out:UOp, inp:UOp, weight:UOp, rows:UOp, heads:int, capacity:int, depth:int, columns:int, pool:int|None, fp16:bool=False) -> UOp:
++def _program(out:UOp, inp:UOp, weight:UOp, rows:UOp, heads:int, capacity:int, depth:int, columns:int, pool:int|None,
++             fp16:bool=False, blocked:bool=False) -> UOp:
+   source=f'#define MLA_FP16 {int(fp16)}\n'+Path(__file__).with_suffix('.c').read_text()+f'''
+ void rockchip_cpu_mla_projection(float *out,const float *input,const __fp16 *weight,const int *rows) {{
+-  if(mla_project(out,input,weight,{heads},{capacity},*rows,{depth},{columns},{pool or 0}ULL))__builtin_trap();
++  if(mla_project(out,input,weight,{heads},{capacity},*rows,{depth},{columns},{pool or 0}ULL,{int(blocked)}))__builtin_trap();
+ }}
+ '''
+   inputs=(out,inp,weight,rows)
+@@ -77,7 +82,8 @@ class CPUMLAProjections:
+     if capacity==1 and self.decode_pool and pool is not None and pool.active:address=pool.address
+     out=Tensor.empty(self.heads,capacity,columns,device='CPU',dtype=dtypes.float).custom_kernel(
+       dense,packed[0 if key else 1],count,
+-      fxn=lambda o,x,w,n:_program(o,x,w,n,self.heads,capacity,depth,columns,address,bool(ONPU_MLA_CPU_FP16) and capacity==1))[0]
++      fxn=lambda o,x,w,n:_program(o,x,w,n,self.heads,capacity,depth,columns,address,
++                                  bool(ONPU_MLA_CPU_FP16) and capacity==1,bool(ONPU_MLA_PROJ_BLOCKED)))[0]
+     return out.reshape(1,self.heads,capacity,columns)[:,:,:rows]
+ 
+   def query(self,x:Tensor) -> Tensor:return self._run(x,True)
+diff --git a/tinygrad/llm/kernels/rockchip_norm_quant.py b/tinygrad/llm/kernels/rockchip_norm_quant.py
+index 85fa5132d..871d4ef75 100644
+--- a/tinygrad/llm/kernels/rockchip_norm_quant.py
++++ b/tinygrad/llm/kernels/rockchip_norm_quant.py
+@@ -11,19 +11,20 @@ from dataclasses import replace
+ from typing import Any
+ from tinygrad import Tensor, dtypes
+ from tinygrad.helpers import round_up
+-from tinygrad.llm.kernels.rockchip_cpu import ONPU_NORM_QUANT, _renderer
++from tinygrad.llm.kernels.rockchip_cpu import ONPU_NORM_QUANT, ONPU_NORM_QUANT_DECODE, _renderer
+ from tinygrad.llm.kernels.rockchip_shared_pool import _current
+ from tinygrad.uop.ops import UOp, Ops, KernelInfo, ProgramInfo
+ 
+ _normalizations:weakref.WeakKeyDictionary[UOp,tuple[UOp,UOp,float]] = weakref.WeakKeyDictionary()
+ _traces:Counter[bool] = Counter()
++_decode_traces:int = 0
+ 
+ 
+ def register_norm(result:Tensor, source:Tensor, weight:Tensor, eps:float) -> Tensor:
+   # Accept any CPU float norm whose last width is 4-aligned and whose row count is
+   # a positive int. The kernel already takes rows/depth/padded as parameters, so
+   # only the gate and the two entry points needed generalising from 128x896.
+-  if (ONPU_NORM_QUANT and source.device==weight.device==result.device=='CPU' and source.ndim>=2
++  if ((ONPU_NORM_QUANT or ONPU_NORM_QUANT_DECODE) and source.device==weight.device==result.device=='CPU' and source.ndim>=2
+       and source.dtype is dtypes.float and result.dtype is dtypes.float
+       and isinstance((depth:=source.shape[-1]),int) and depth%4==0 and 4<=depth<=8192
+       and all(isinstance(n,int) for n in source.shape) and (rows:=math.prod(source.shape[:-1]))>0
+@@ -36,6 +37,8 @@ def register_norm(result:Tensor, source:Tensor, weight:Tensor, eps:float) -> Ten
+ def _recover(u:UOp) -> tuple[UOp,UOp,float]|None:
+   if (found:=_normalizations.get(u)) is not None:return found
+   if u.op is Ops.RESHAPE and u.numel()==u.shape[-1]*max(1,u.numel()//u.shape[-1]):return _recover(u.src[0])
++  if (u.op is Ops.SHRINK and len(u.arg)==len(u.src[0].shape)
++      and all(start==0 and end==size for (start,end),size in zip(u.arg,u.src[0].shape))):return _recover(u.src[0])
+   return None
+ 
+ 
+@@ -90,8 +93,73 @@ def _program(out:UOp, source:UOp, gamma:UOp, scales:UOp, rows:int, depth:int, pa
+                                    UOp(Ops.BINARY,arg=renderer.compiler.compile_cached(text))))
+ 
+ 
++@functools.cache
++def _decode_program(out:UOp, source:UOp, gamma:UOp, scales:UOp, depth:int, padded:int, eps:float, half:bool) -> UOp:
++  """One-token RMSNorm + INT8 quantization: the exact source text of both kernels.
++
++  Decode rows are 1, so the standing fused kernel's four-worker row partition cannot
++  help and it requires the shared host pool (off in the shipped stack). This variant is
++  a single serial row: the same FMA variance chain and division-form normalization as
++  `_rms_norm(exact=True)`, then the exact `_quantize` range reduction and rounding.
++  """
++  from tinygrad.llm.kernels.rockchip_int8 import _quantize_vector_source
++  header=round_up(1*4,64)
++  dtype='__fp16' if half else 'float'
++  load='__builtin_convertvector(*(const half4*)(weight+c),float4)' if half else '*(const float4*)(weight+c)'
++  inv_w,eps_lit=f'{1/depth:.17g}f',f'{eps:.17g}f'
++  text=f'''typedef float float4 __attribute__((aligned(16),ext_vector_type(4)));
++  typedef unsigned uint4 __attribute__((aligned(16),ext_vector_type(4)));
++  typedef __fp16 half4 __attribute__((aligned(8),ext_vector_type(4)));
++  {_quantize_vector_source()}
++  void rockchip_norm_quantize_decode(unsigned char *raw,const float *input,const {dtype} *weight,float *scale_out) {{
++    const float *x=input;float *scales=(float*)raw;signed char *output=(signed char*)(raw+{header});
++    for(int i=4;i<{header};i++)raw[i]=0;
++    float acc=0.0f;
++    for(int c=0;c<{depth};c+=4) {{float4 v=*(const float4*)(x+c);
++      acc=__builtin_fmaf(v[0],v[0],acc); acc=__builtin_fmaf(v[1],v[1],acc);
++      acc=__builtin_fmaf(v[2],v[2],acc); acc=__builtin_fmaf(v[3],v[3],acc);}}
++    float denominator=__builtin_sqrtf(acc*{inv_w}+{eps_lit});
++    float values[{depth}] __attribute__((aligned(16)));float4 maximum={{0}};uint4 bad={{0}};
++    for(int c=0;c<{depth};c+=4) {{float4 value=*(const float4*)(x+c),gamma={load};
++      value=((value/(float4)denominator))*gamma;
++      *(float4*)(values+c)=value;uint4 bits=__builtin_bit_cast(uint4,value);
++      bad|=(bits&(uint4)0x7f800000)==(uint4)0x7f800000;float4 a=value>=(float4)0?value:-value;maximum=a>maximum?a:maximum;}}
++    float largest=maximum[0];for(int j=1;j<4;j++)if(maximum[j]>largest)largest=maximum[j];
++    int invalid=__builtin_reduce_or(bad)!=0;float scale=largest/127.0f;if(scale<1e-8f)scale=1e-8f;
++    scales[0]=scale_out[0]=invalid?__builtin_nanf(""):scale;float inverse=1.0f/scale;int i=0;
++    for(;i+3<{depth};i+=4){{float4 value=invalid?(float4)0:*(const float4*)(values+i);
++      *(char4*)(output+i)=rockchip_quantize_vector(value,inverse);}}
++    for(;i<{depth};i++){{float q=invalid?0:__builtin_nearbyintf(values[i]*inverse);
++      if(q>127)q=127;if(q< -127)q=-127;output[i]=(signed char)q;}}
++    for(;i<{padded};i++)output[i]=0;
++  }}'''
++  inputs=(out,source,gamma,scales)
++  sink=UOp.sink(*inputs,arg=KernelInfo('rockchip_norm_quantize_decode'))
++  renderer=_renderer()
++  info=replace(ProgramInfo.from_sink(sink,renderer.target),outs=(0,3),ins=(1,2))
++  return UOp(Ops.PROGRAM,arg=info,src=(sink,UOp(Ops.LINEAR,src=inputs),UOp(Ops.SOURCE,arg=text),
++                                     UOp(Ops.BINARY,arg=renderer.compiler.compile_cached(text))))
++
++
+ def try_quantize(x:Tensor, padded:int, *, sdk_prefill:bool=False) -> tuple[Tensor,Tensor]|None:
+-  if not ONPU_NORM_QUANT or padded%16 or padded<x.shape[-1]:return None
++  global _decode_traces
++  if not (ONPU_NORM_QUANT or ONPU_NORM_QUANT_DECODE) or padded%16 or padded<x.shape[-1]:return None
++  # Decode fast path: one row, no shared host pool, exact arithmetic from both kernels.
++  if ONPU_NORM_QUANT_DECODE and not ONPU_NORM_QUANT:
++    depth = x.shape[-1]
++    rows = math.prod(x.shape[:-1])
++    if not (isinstance(rows,int) and isinstance(depth,int) and rows==1 and not sdk_prefill
++            and 4<=depth<=8192 and depth%4==0 and padded>=depth):return None
++    found = _recover(x.uop)
++    if found is None:return None
++    source,gamma,eps = found
++    a = Tensor(source,device='CPU').reshape(depth).contiguous()
++    weight = Tensor(gamma,device='CPU').contiguous()
++    result = Tensor.empty(round_up(1*4,64)+padded,device='CPU',dtype=dtypes.uint8).custom_kernel(
++      a,weight,Tensor.empty(1,device='CPU',dtype=dtypes.float),
++      fxn=lambda o,i,g,s:_decode_program(o,i,g,s,depth,padded,eps,g.dtype is dtypes.half))
++    _decode_traces += 1
++    return result[0],result[3]
+   # Decode norms arrive as (1,1,depth); prefill as (rows,depth). The fused kernel
+   # only needs the flattened row count and the width.
+   depth = x.shape[-1]
+@@ -116,4 +184,5 @@ def try_quantize(x:Tensor, padded:int, *, sdk_prefill:bool=False) -> tuple[Tenso
+ 
+ 
+ def norm_quant_stats() -> dict[str,Any]:
+-  return {'traces':sum(_traces.values()),'ordinary':_traces[False],'sdk':_traces[True]}
++  return {'traces':sum(_traces.values()),'ordinary':_traces[False],'sdk':_traces[True],
++          'decode':_decode_traces}
+-- 
+2.34.1
+
