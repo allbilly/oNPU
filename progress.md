@@ -40,6 +40,34 @@ model-specific); the remaining host levers total ~105 ms optimistically.
 wins; prefill is ≈-13% and needs the SDK tiling port. See `benchmark.md` and
 `analysis/minicpm3/prefill/`.
 
+**Session-5 update (2026-11-10 evening): the prefill gap is fully measured and the
+premise is corrected; the user authorised the vendor-style FP16 NPU attention.**
+A direct measurement of the stock RKLLM runner (LD_PRELOAD `ioctl` shim reading the
+driver's `hw_elapse_time`; reference-only, oNPU never calls librknnrt) gives vendor
+prefill = **1468 ms wall = ~780 ms NPU busy/core (690 matmul + 90 attention) + ~690 ms
+host**, vs oNPU = **462 ms NPU + ~1222 ms host** (TTFT 1683.9). The vendor's NPU is
+*slower* than ours, so the gap is host-side. Two premises are refuted at the register
+level: the vendor has **no m=128 deep-K tile** (executed prefill is 2x64-row A16/C4
+M-chains 14+50; weights stream twice, exactly like oNPU) and the *SDK M128/A16-C4
+tiling port* is at best an ioctl-count lever (~-11 ms, measured: `ONPU_SDK_DEEPK`
+gave 1826/1699 ms vs baseline 1749/1695, a wash/regression). The real vendor advantage
+is that it runs MLA attention **QK+PV as FP16 CNA matmuls on the NPU** (dom1 helper
+stream: 160 chains/layer = 40 heads x (QK+PV) x 2 chunks, 250 ms device; softmax stays
+on the CPU), while oNPU runs exact FP32 attention on the CPU (553 ms). Evidence:
+`analysis/minicpm3/rkllm-regs/{vendor-timing/VERIFY.md,DOM1_HELPERS.md}`,
+`analysis/minicpm3/prefill/HOST_GAP_STRATEGY.md`.
+Bit-exact margins measured/landed: `ONPU_PREFILL_QUANT_REUSE=1` (-11 ms, 64/64 ids
+identical), `ONPU_MLA_VALUE_ROWMAJOR + ONPU_INT8_ROW_FOLD` (~-35 ms, byte-identical),
+residual fold parked on a symbolic-shape guard crash. The user then authorised the
+vendor-style FP16 NPU attention for prefill (generated_ids will change; quality parity
+vs the FP32 reference + a new recorded reference become the gate). GO cost model:
+-491 ms central / -330 pessimistic (TTFT ~1193 ms vs RKLLM 1461.6 -> prefill flips
+from -13% to ~+18%); design and wiring plan in
+`analysis/minicpm3/prefill/attn-npu/REPORT.md`, implementation in progress.
+Negative results banked this session: m=128/128-row K-split and the SDK deep-K chain
+(wash/regression), FP16 NPU absorbed projections (ids diverge at token 3 -> rejected
+under the exact gate, reintroduced only as part of the authorised attention path).
+
 The gap is now **−2.2 ms/token in oNPU's favour** (195.3 vs 197.5 ms), from +11.74 ms
 against it at session start.
 
