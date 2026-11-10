@@ -26,7 +26,7 @@ Branch **`codex/decode-parity-20261110`**, based on `oNPU` HEAD `3a1b2e1c9`,
 built in the separate worktree **`/home/orangepi/tg-commit`** so the dirty main
 working tree (48 tracked + untracked files of other pending work) is untouched.
 
-13 commits, 172 files, +20096/-384:
+14 commits, 172 files, +20190/-386:
 
 | commit | files | what |
 |---|---|---|
@@ -43,9 +43,10 @@ working tree (48 tracked + untracked files of other pending work) is untouched.
 | `61a2bf6a0` | 1 | docs(agents): MiniCPM3-4B decode parity status (0.9979, −0.21%) and prefill blocker |
 | `9e6335f6f` | 3 | perf(rockchip): head-blocked MLA decode kernels (ONPU_MLA_HEAD_BLOCK) + MiniCPM3 decode win |
 | (13) | 1 | docs(agents): correct the MiniCPM3 prefill figure to the latest soak (−22.0% TTFT) |
+| (14) | 2 | perf(rockchip): extend head-blocked MLA kernels to the prefill rows (−3.4% TTFT) + AGENTS prefill status correction |
 
 Reproduce/export: `git format-patch 3a1b2e1c9..codex/decode-parity-20261110`
-is saved in `patches/tg-main-tree-20261110-commits/` (13 patches).
+is saved in `patches/tg-main-tree-20261110-commits/` (14 patches).
 
 ### Verification of the branch (done before export)
 
