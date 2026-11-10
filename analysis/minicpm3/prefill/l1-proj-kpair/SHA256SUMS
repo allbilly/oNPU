@@ -1,0 +1,7 @@
+7fb2cdd507d31d7a4b3e30f384be8c8d62d5a91001f689185231770da5f1c05b  ./drive_kernel_ab_4shape.c
+ff86a1b0e0fb9696dd2851f67539e11af1f6f4633ab661ac5b4df34a16ce8708  ./drive_kernel_ab.c
+35a31336e50347e4108c5f27869f5eb7bf63f8a68a341456931e88391812eec3  ./files/test/models/test_cpu_mla_projections.py
+4c84ad22bff82bf994953eb3ee70a53c0339544ce8a2e79ec0aa206003248b15  ./files/tinygrad/llm/kernels/rockchip_mla_cpu.c
+b492c22b3d4719e7ca4d02a4dd998426d97e9b0bef58ba48c66c22c473d63acc  ./files/tinygrad/llm/kernels/rockchip_mla_cpu.py
+1e1680dbf8693f5d5614373464765c07b886764041f693d201884016116dd13e  ./patch-vs-tg-exp-h1.diff
+5c42dd9d36ed8b6bb3c988b816916cc49feb8ae5285fe16849cd8fb375246e18  ./README.md

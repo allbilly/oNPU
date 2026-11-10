@@ -1,0 +1,200 @@
+--- tg-exp-h1/tinygrad/llm/kernels/rockchip_mla_cpu.c	2026-11-10 22:26:55.542880704 +0800
++++ tg-exp-h3/tinygrad/llm/kernels/rockchip_mla_cpu.c	2026-11-11 05:35:17.569215913 +0800
+@@ -3,6 +3,7 @@
+ #include <stdint.h>
+ typedef float MLA4 __attribute__((vector_size(16),aligned(16)));
+ typedef __fp16 MLAH4 __attribute__((vector_size(8),aligned(8)));
++typedef float MLA2 __attribute__((vector_size(8),aligned(8)));
+ typedef int (*MLAParallel)(void (*)(void**,int,int),void**,int);
+ typedef struct {
+   float *out;
+@@ -94,6 +95,60 @@
+   }
+ }
+ 
++/* Two-k-step variant of project_part_blocked (ONPU_MLA_PROJ_KPAIR). The 8-row x
++   two-column-vector tile is unchanged; the inner loop consumes two consecutive k
++   steps per iteration so one FP16 weight vector load feeds two accumulators and
++   the two gate broadcasts come from a single 8-byte load. Every output element
++   still runs `acc = acc + x[k]*w[k]` in ascending k with the same operand order:
++   the pair only interleaves two INDEPENDENT accumulator updates, which the
++   compiler cannot reassociate without fast-math. No value is computed from a
++   different expression, so the results are bit-identical. */
++static void project_part_kpair(MLAProjection *w,int group,int groups) {
++  for(int h=group;h<w->heads;h+=groups) {
++    const __fp16 *wt=w->weight+(size_t)h*w->columns*w->depth;
++    const float *xh=w->input+(size_t)h*w->capacity*w->depth;
++    for(int row=0;row<w->rows;row+=8) {
++      int count=w->rows-row<8?w->rows-row:8;
++      const float *x=xh+(size_t)row*w->depth;
++      for(int column=0;column<w->columns;column+=8) {
++        MLA4 a00={0,0,0,0},a01={0,0,0,0},a10={0,0,0,0},a11={0,0,0,0};
++        MLA4 a20={0,0,0,0},a21={0,0,0,0},a30={0,0,0,0},a31={0,0,0,0};
++        MLA4 a40={0,0,0,0},a41={0,0,0,0},a50={0,0,0,0},a51={0,0,0,0};
++        MLA4 a60={0,0,0,0},a61={0,0,0,0},a70={0,0,0,0},a71={0,0,0,0};
++        const __fp16 *w0=wt+(size_t)column*w->depth,*w1=wt+(size_t)(column+4)*w->depth;
++        for(int k=0;k<w->depth;k+=2) {
++          MLA4 c0=__builtin_convertvector(*(const MLAH4*)(w0+(size_t)k*4),MLA4);
++          MLA4 d0=__builtin_convertvector(*(const MLAH4*)(w0+(size_t)(k+1)*4),MLA4);
++          MLA4 c1=__builtin_convertvector(*(const MLAH4*)(w1+(size_t)k*4),MLA4);
++          MLA4 d1=__builtin_convertvector(*(const MLAH4*)(w1+(size_t)(k+1)*4),MLA4);
++#define MLA_K2(R,A0,A1)                                                        \
++          { MLA2 xs=*(const MLA2*)(x+(size_t)(R)*w->depth+k);                    \
++            MLA4 b0={xs[0],xs[0],xs[0],xs[0]},b1={xs[1],xs[1],xs[1],xs[1]};      \
++            A0=A0+b0*c0;A0=A0+b1*d0;A1=A1+b0*c1;A1=A1+b1*d1; }
++          MLA_K2(0,a00,a01);
++          if(count>1)MLA_K2(1,a10,a11);
++          if(count>2)MLA_K2(2,a20,a21);
++          if(count>3)MLA_K2(3,a30,a31);
++          if(count>4)MLA_K2(4,a40,a41);
++          if(count>5)MLA_K2(5,a50,a51);
++          if(count>6)MLA_K2(6,a60,a61);
++          if(count>7)MLA_K2(7,a70,a71);
++#undef MLA_K2
++        }
++        float *out=w->out+mla_out_offset(w,h,row,column);
++        *(MLA4*)out=a00;*(MLA4*)(out+4)=a01;
++        if(count>1){float *o=out+MLA_ROW_STRIDE(w);*(MLA4*)o=a10;*(MLA4*)(o+4)=a11;}
++        if(count>2){float *o=out+2*MLA_ROW_STRIDE(w);*(MLA4*)o=a20;*(MLA4*)(o+4)=a21;}
++        if(count>3){float *o=out+3*MLA_ROW_STRIDE(w);*(MLA4*)o=a30;*(MLA4*)(o+4)=a31;}
++        if(count>4){float *o=out+4*MLA_ROW_STRIDE(w);*(MLA4*)o=a40;*(MLA4*)(o+4)=a41;}
++        if(count>5){float *o=out+5*MLA_ROW_STRIDE(w);*(MLA4*)o=a50;*(MLA4*)(o+4)=a51;}
++        if(count>6){float *o=out+6*MLA_ROW_STRIDE(w);*(MLA4*)o=a60;*(MLA4*)(o+4)=a61;}
++        if(count>7){float *o=out+7*MLA_ROW_STRIDE(w);*(MLA4*)o=a70;*(MLA4*)(o+4)=a71;}
++      }
++    }
++  }
++}
++
+ #if MLA_FP16
+ /* Decode-only FP16 accumulation matching RKLLM's captured fmla v*.8h kv_b dot
+    (count 160 = key 96 + value 64); prefill keeps the FP32 sequential-K path. */
+@@ -123,14 +178,24 @@
+   if(group<0||group>=4)__builtin_trap();
+   project_part_blocked(args[0],group,4);
+ }
++static void project_worker_kpair(void **args,int unused,int group) {
++  (void)unused;
++  if(group<0||group>=4)__builtin_trap();
++  project_part_kpair(args[0],group,4);
++}
++/* `tiling` is the shipped selector argument: 0 = shipped 4x4, 1 = blocked 8x8,
++   2 = blocked 8x8 with the two-k-step inner loop. Keeping it one integer leaves
++   the emitted call site text unchanged from the shipped wrapper. */
+ static int mla_project(float *out,const float *input,const __fp16 *weight,
+-                int heads,int capacity,int rows,int depth,int columns,uintptr_t parallel,int blocked,
++                int heads,int capacity,int rows,int depth,int columns,uintptr_t parallel,int tiling,
+                 int transposed) {
+   if(heads<1||heads>128||rows<1||rows>capacity||capacity>128||
+-      depth<4||depth>4096||depth%4||columns<4||columns>4096||columns%4||blocked<0||blocked>1||transposed<0||transposed>1)return 1;
+-  /* The blocked tile writes two 4-column vectors at a time; other widths keep
+-     the shipped kernel (bit-identical either way, this only avoids an overrun). */
+-  if(blocked&&columns%8)blocked=0;
++      depth<4||depth>4096||depth%4||columns<4||columns>4096||columns%4||tiling<0||tiling>2||transposed<0||transposed>1)return 1;
++  /* The blocked tile writes two 4-column vectors at a time; the k-pair tile
++     also consumes two k steps per iteration. Other widths keep the shipped
++     kernel (bit-identical either way, this only avoids an overrun). */
++  if(tiling&&columns%8)tiling=0;
++  if(tiling==2&&depth%2)tiling=1;
+   /* The kernel writes all `rows` rows of every head; when rows==capacity no
+      output element is left unwritten, so the zero fill can be skipped. */
+   if(rows<capacity)for(size_t i=0;i<(size_t)heads*capacity*columns;i++)out[i]=0;
+@@ -138,7 +203,7 @@
+ #if MLA_FP16
+   if(rows==1&&!parallel){project_part_fp16(&work,0,1);return 0;}
+ #endif
+-  if(!parallel){(blocked?project_part_blocked:project_part)(&work,0,1);return 0;}
++  if(!parallel){(tiling==2?project_part_kpair:tiling?project_part_blocked:project_part)(&work,0,1);return 0;}
+   void *args[4]={&work,0,0,0};
+-  return ((MLAParallel)parallel)(blocked?project_worker_blocked:project_worker,args,0);
++  return ((MLAParallel)parallel)(tiling==2?project_worker_kpair:tiling?project_worker_blocked:project_worker,args,0);
+ }
+--- tg-exp-h1/tinygrad/llm/kernels/rockchip_mla_cpu.py	2026-11-10 22:26:55.552880573 +0800
++++ tg-exp-h3/tinygrad/llm/kernels/rockchip_mla_cpu.py	2026-11-11 05:35:25.589110331 +0800
+@@ -15,6 +15,13 @@
+ # weight vector feeds 8 rows x 2 column vectors so the FP16 table is re-read half
+ # as often and each row group covers twice the output columns.
+ ONPU_MLA_PROJ_BLOCKED = ContextVar('ONPU_MLA_PROJ_BLOCKED',0)
++# Opt-in two-k-step inner loop for the blocked tile: one FP16 weight load feeds two
++# consecutive k steps (and one 8-byte gate load feeds both), which cuts the load-slot
++# count per FMLA from 12/16 to 16/32. Every output keeps ascending-k `acc = acc + x*w`
++# with the same operand order, so the result is bit-identical to ONPU_MLA_PROJ_BLOCKED.
++# Falls back to the shipped kernel whenever depth is odd or columns is not a multiple
++# of 8. Default off.
++ONPU_MLA_PROJ_KPAIR = ContextVar('ONPU_MLA_PROJ_KPAIR',0)
+ # Opt-in: the value projection writes its output already row-major (rows, heads*v),
+ # so the attention-output linear consumes a contiguous tensor and the model drops
+ # the transpose/reshape materialisation. Bit-exact (same values, writes only).
+@@ -25,10 +32,14 @@
+ 
+ @functools.cache
+ def _program(out:UOp, inp:UOp, weight:UOp, rows:UOp, heads:int, capacity:int, depth:int, columns:int, pool:int|None,
+-             fp16:bool=False, blocked:bool=False, transposed:bool=False) -> UOp:
++             fp16:bool=False, blocked:bool=False, transposed:bool=False, kpair:bool=False) -> UOp:
++  # The k-pair tiling is selector value 2 of the shipped `blocked` argument, so a run
++  # with the new flag off emits the exact same call site (and the exact same source)
++  # as tg-exp-h1 did.
++  tiling = 2 if kpair else int(blocked)
+   source=f'#define MLA_FP16 {int(fp16)}\n'+Path(__file__).with_suffix('.c').read_text()+f'''
+ void rockchip_cpu_mla_projection(float *out,const float *input,const __fp16 *weight,const int *rows) {{
+-  if(mla_project(out,input,weight,{heads},{capacity},*rows,{depth},{columns},{pool or 0}ULL,{int(blocked)},{int(transposed)}))__builtin_trap();
++  if(mla_project(out,input,weight,{heads},{capacity},*rows,{depth},{columns},{pool or 0}ULL,{tiling},{int(transposed)}))__builtin_trap();
+ }}
+ '''
+   inputs=(out,inp,weight,rows)
+@@ -90,7 +101,8 @@
+                      device='CPU',dtype=dtypes.float).custom_kernel(
+       dense,packed[0 if key else 1],count,
+       fxn=lambda o,x,w,n:_program(o,x,w,n,self.heads,capacity,depth,columns,address,
+-                                  bool(ONPU_MLA_CPU_FP16) and capacity==1,bool(ONPU_MLA_PROJ_BLOCKED),transposed))[0]
++                                  bool(ONPU_MLA_CPU_FP16) and capacity==1,bool(ONPU_MLA_PROJ_BLOCKED),
++                                  transposed,bool(ONPU_MLA_PROJ_KPAIR)))[0]
+     if transposed:return out.reshape(1,capacity,self.heads*columns)[:,:rows,:]
+     return out.reshape(1,self.heads,capacity,columns)[:,:,:rows]
+ 
+--- tg-exp-h1/test/models/test_cpu_mla_projections.py	2026-11-10 06:08:44.568772402 +0800
++++ tg-exp-h3/test/models/test_cpu_mla_projections.py	2026-11-11 05:28:04.884958995 +0800
+@@ -278,3 +278,43 @@
+     with Context(ONPU_MLA_PROJ_BLOCKED=0): v0 = hook.value(xv).numpy()
+     with Context(ONPU_MLA_PROJ_BLOCKED=1): v1 = hook.value(xv).numpy()
+     np.testing.assert_array_equal(v0.view(np.uint32), v1.view(np.uint32))
++
++
++@pytest.mark.parametrize("heads,key_columns,key_depth,value_columns,value_depth",
++                         [(40, 256, 64, 64, 256), (4, 64, 64, 64, 64), (4, 68, 64, 64, 68)])
++def test_cpu_mla_projection_kpair_tiling_is_bitwise_identical(heads, key_columns, key_depth, value_columns, value_depth):
++  """ONPU_MLA_PROJ_KPAIR consumes two k steps per inner iteration without changing the
++  per-output ascending-k `acc = acc + x*w` sequence, so every result keeps its bits.
++  The 68-column case exercises the columns%8 fallback back to the shipped kernel."""
++  from tinygrad.helpers import Context
++  key, value = _tables(heads, key_columns, key_depth, value_columns, value_depth)
++  hook = CPUMLAProjections(key, value)
++  hook.prepare()
++  rng = np.random.default_rng(41)
++  for rows in (1, 7, 128):
++    x = Tensor(rng.normal(size=(1, heads, rows, key_depth)).astype(np.float32)).realize()
++    for blocked in (0, 1):
++      with Context(ONPU_MLA_PROJ_BLOCKED=blocked, ONPU_MLA_PROJ_KPAIR=0): q0 = hook.query(x).numpy()
++      with Context(ONPU_MLA_PROJ_BLOCKED=blocked, ONPU_MLA_PROJ_KPAIR=1): q1 = hook.query(x).numpy()
++      np.testing.assert_array_equal(q0.view(np.uint32), q1.view(np.uint32))
++    xv = Tensor(rng.normal(size=(1, heads, rows, value_depth)).astype(np.float32)).realize()
++    for blocked in (0, 1):
++      with Context(ONPU_MLA_PROJ_BLOCKED=blocked, ONPU_MLA_PROJ_KPAIR=0): v0 = hook.value(xv).numpy()
++      with Context(ONPU_MLA_PROJ_BLOCKED=blocked, ONPU_MLA_PROJ_KPAIR=1): v1 = hook.value(xv).numpy()
++      np.testing.assert_array_equal(v0.view(np.uint32), v1.view(np.uint32))
++
++
++def test_cpu_mla_projection_kpair_is_off_by_default_and_rowmajor_composes():
++  """The new flag defaults off (byte-identical to tg-exp-h1), and composes with
++  ONPU_MLA_VALUE_ROWMAJOR because it only changes the inner k loop."""
++  from tinygrad.helpers import Context
++  from tinygrad.llm.kernels.rockchip_mla_cpu import ONPU_MLA_PROJ_KPAIR
++  assert ONPU_MLA_PROJ_KPAIR.value == 0
++  key, value = _tables(40, 256, 64, 64, 256)
++  hook = CPUMLAProjections(key, value)
++  hook.prepare()
++  rng = np.random.default_rng(43)
++  xv = Tensor(rng.normal(size=(1, 40, 32, 256)).astype(np.float32)).realize()
++  with Context(ONPU_MLA_VALUE_ROWMAJOR=1, ONPU_MLA_PROJ_KPAIR=0): v0 = hook.value(xv).numpy()
++  with Context(ONPU_MLA_VALUE_ROWMAJOR=1, ONPU_MLA_PROJ_KPAIR=1): v1 = hook.value(xv).numpy()
++  np.testing.assert_array_equal(v0.view(np.uint32), v1.view(np.uint32))
