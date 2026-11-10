@@ -26,7 +26,54 @@ architectures (Gemma2, InternLM2, MiniCPM4, RWKV7) were smoke-tested
 successfully on the current benchmark tree. Full report:
 [analysis/regress-20261110/REPORT.md](analysis/regress-20261110/REPORT.md).
 
-## MiniCPM3-4B: decode reaches PARITY; prefill remains structurally behind — November 10, 2026
+## MiniCPM3-4B decode now WINS too — November 10, 2026 (latest)
+
+**All tracked models are now faster than local RKLLM in decode.** The MLA host
+path was the last big block (27.2 ms/token), and both of its dot kernels were
+re-reading their shared operand once per head: qk re-read the packed K block for
+each of 40 heads, pv re-read the latent cache row per head. The new opt-in
+`ONPU_MLA_HEAD_BLOCK=4` path (`ROCKCHIP_MLA_HEAD_BLOCK` kernels) loads the shared
+K block / cache row once for four heads, with 16 (qk) / 8 (pv) explicit
+accumulators that keep every output's ascending-c / ascending-key order — so it
+is bit-exact by construction. Measured on the model: qk 8.09 -> 7.46, pv
+8.07 -> **4.11**, CPU total 29.67 -> **25.12 ms/token** (pv is load-bound and
+nearly halves; qk is closer to the FMA roofline).
+
+Soak `soak-minicpm3-hb-v1` (55 °C cold start, n=3 pairs, 3 trials, 64 tokens,
+every arm started at 55 °C, all 64 ids bit-exact, gate checker PASS):
+
+| pair | oNPU tok/s | RKLLM tok/s | ratio |
+|---|---:|---:|---:|
+| 1 | 6.0195 | 5.6330 | 1.0686 |
+| 2 | 5.9810 | 5.8690 | 1.0191 |
+| 3 | 6.0529 | 5.8260 | 1.0389 |
+| **median** | **6.0195 (166.1 ms)** | **5.8260 (171.6 ms)** | **1.0389 (+3.89%)** |
+
+spread 1.0191–1.0686 (sd 0.0249; RKLLM's lowest run 5.633 is its own drift — against
+its usual 5.79–5.83 the ratio is ~+4%), decode gap **−5.5 ms/token**, 312
+submits/token (from 438), prefill TTFT ratio improved to 0.7804 (−22.0%, still
+behind). Trajectory: recorded 5.3807 tok/s (Nov-6) -> 5.87 at 1 GHz (parity) ->
+**6.02 (win)**.
+
+Updated target table:
+
+| Model (128 in / 64 out / ctx 512, W8A8) | Local RKLLM (clean) | Local oNPU (validated stack) | Verdict |
+|---|---:|---:|---|
+| LFM2.5-VL 450M | 103.70 ms / 54.58 tok/s | 70.13 ms / 67.59 tok/s | oNPU wins both |
+| ChatGLM3-6B | 1372.5 ms prefill / 5.0630 decode | **1261.5 ms prefill / 5.1212 decode** | prefill 1.09x, **decode 1.0115x (soak-v18)** |
+| MiniCPM3-4B | 1461.6 ms / 5.8260 tok/s | 2300.4 ms / **6.0195 tok/s** | **decode 1.0389x (win)**; prefill 0.78x (open) |
+
+What remains: **MiniCPM3-4B prefill** (−22% TTFT). It is structurally blocked
+host-side (measured NPU prefill phase alone 1486.3 ms >= RKLLM's whole 1461.6 ms
+— see `analysis/minicpm3/prefill/PREFILL_BUDGET.md` §6), so only SDK-style
+M128/A16-C4 tiling for k=2560/4096/2304 can close it (multi-week register work).
+A safe margin already exists: `ONPU_MLA_PROJ_BLOCKED=1` (projection kernel
+−35.5%, projected TTFT −165…−180 ms).
+
+Artifacts: `analysis/session3/minicpm3-hb-soak/` (soak.json + log),
+`analysis/minicpm3/mla-head-block/` (patch + measured table).
+
+## MiniCPM3-4B: decode reaches PARITY; prefill remains structurally behind — November 10, 2026 (superseded by the decode-win section above)
 
 After the session levers (submit merging 438 -> 312 ioctls/token, fast replay
 validation, the five MiniCPM3 host fusions + normative-width routing, and the

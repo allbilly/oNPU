@@ -5,16 +5,21 @@ operational facts that are not in the code and not in `progress.md`.
 
 ## 0. Status in one paragraph
 
-**MiniCPM3-4B (2026-11-10).** Decode is now at PARITY: soak-minicpm3-v1 (55 °C
-cold start, n=3 pairs, 5 trials, 64 tokens, all ids bit-exact, gate checker PASS)
-oNPU **5.7024 tok/s / 175.37 ms** vs RKLLM **5.7880 / 172.77 ms**, paired median
-**0.9979 (-0.21%, sd 0.0078)**; within clock buckets oNPU leads (1 GHz +0.10%,
-800 MHz +1.90%). Path: recorded 5.3807 -> 5.87 tok/s at 1 GHz (+9.1%) via submit
-merging (438 -> 312 ioctls), fast replay validation, five host fusions + norm
-width routing, and the MLA-projection retile. **Prefill remains -29.4%** and is
-structurally blocked (host-only floor: measured NPU phase 1486.3 ms >= RKLLM's
-whole 1461.6 ms; needs SDK M128/A16-C4 tiling for k=2560/4096/2304). Evidence:
-`analysis/minicpm3/`, `analysis/session3/minicpm3-soak/`, snapshot
+**MiniCPM3-4B (2026-11-10, latest).** Decode now **WINS**: soak-minicpm3-hb-v1
+(55 °C cold start, n=3 pairs x3 trials, 64 tokens, every arm at 55 °C, all 64 ids
+bit-exact, gate checker PASS) oNPU **6.0195 tok/s / 166.1 ms** vs local RKLLM
+**5.8260 / 171.6 ms**, paired median **1.0389 (+3.89%)**, pairs 1.0686 / 1.0191 /
+1.0389, decode gap **-5.5 ms/token**, 312 submits/token (from 438). The flip came
+from the CPU MLA host path: qk/pv re-read their shared operand once per head (40x
+traffic); the opt-in `ONPU_MLA_HEAD_BLOCK=4` path loads it once for four heads
+with 16/8 explicit accumulators, keeping each output's ascending-c/key order
+(bit-exact by construction): qk 8.09->7.46, pv 8.07->4.11, CPU total
+29.67->25.12 ms/token. Path overall: recorded 5.3807 -> 5.87 (parity) -> 6.02.
+**Prefill remains -22.0% TTFT** and is structurally blocked host-side (measured
+NPU prefill phase 1486.3 ms >= RKLLM whole 1461.6 ms; needs SDK M128/A16-C4
+tiling for k=2560/4096/2304 — multi-week). Evidence:
+`analysis/session3/minicpm3-hb-soak/`, `analysis/minicpm3/mla-head-block/`,
+`benchmark.md` latest section, snapshot
 `patches/tg-exp-stream-minicpm3-20261110/`.
 
 **Session-3 commits prepared (2026-11-10).** The oNPU series and the main-tree

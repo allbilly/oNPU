@@ -10,6 +10,14 @@
 - soak-v17: +1.72% on its accepted pairs (1.0184/1.0161; third pair rejected on a
   5 °C start gap but +1.43% anyway), sd 0.0016.
 
+**MiniCPM3-4B decode now WINS (2026-11-10).** soak-minicpm3-hb-v1: oNPU
+6.0195 vs RKLLM 5.8260 tok/s, paired median +3.89%, ids bit-exact, gates PASS.
+Lever: opt-in head-blocked MLA kernels (`ONPU_MLA_HEAD_BLOCK=4`) — the qk/pv dots
+re-read shared K/cache once per head (40x traffic); loading it once for 4 heads
+cut pv 8.07->4.11 ms and CPU total 29.67->25.12 ms/token, bit-exact. Record:
+`benchmark.md` latest section. MiniCPM3 prefill remains -22% and structurally
+blocked (NPU floor 1486.3 ms >= RKLLM whole 1461.6 ms).
+
 **Remaining benchmark target (not ChatGLM): MiniCPM3-4B, behind in both
 phases** (prefill 2300.4–2412.5 ms vs RKLLM 1461.6; decode 5.309–5.342 vs 5.785
 tok/s). The team is on it (shared tasks 11–17: model-agnostic levers, harness
