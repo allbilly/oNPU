@@ -119,6 +119,13 @@ def regcmd_region(directory: Path, alloc: list[dict], domain_hint: int | None = 
     return regions, []
 
 
+# The two IOMMU domains have independent IOVA spaces that OVERLAP numerically
+# (gem2 covers 0xfdcae000..0xff92bfff, gem6 0xfdcce000..0xff94bfff), so a regcmd
+# address alone cannot identify the domain. The task BO does: gem1 -> gem2 (domain 0),
+# gem5 -> gem6 (domain 1).
+TASK_BO_TO_REGCMD = {"gem1.bin": 0, "gem5.bin": 1}
+
+
 def load_tasks(directory: Path, alloc: list[dict], regions: dict) -> list[dict]:
     """Parse all task arrays from the captured regtask BOs, resolving regcmd containment."""
     tasks = []
@@ -137,10 +144,18 @@ def load_tasks(directory: Path, alloc: list[dict], regions: dict) -> list[dict]:
                 continue
             addr = fields["regcmd_addr"] & 0xffffffff  # vendor stores a sign-extended 32-bit IOVA
             target_domain, offset = None, None
-            for d, region in regions.items():
-                if region["data"] is not None and region["base"] <= addr < region["base"] + region["size"]:
+            # Prefer the domain implied by the task BO; the IOVA ranges overlap.
+            candidates = [TASK_BO_TO_REGCMD[name]] if name in TASK_BO_TO_REGCMD else list(regions)
+            for d in candidates:
+                region = regions.get(d)
+                if region and region["data"] is not None and region["base"] <= addr < region["base"] + region["size"]:
                     target_domain, offset = d, addr - region["base"]
                     break
+            if target_domain is None:  # fall back to any domain whose range contains it
+                for d, region in regions.items():
+                    if region["data"] is not None and region["base"] <= addr < region["base"] + region["size"]:
+                        target_domain, offset = d, addr - region["base"]
+                        break
             words = []
             if target_domain is not None and offset is not None and fields["regcfg_amount"] > 0:
                 words = [decode_word(regions[target_domain]["data"], offset + 8 * i, i)

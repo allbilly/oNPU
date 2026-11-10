@@ -342,3 +342,67 @@ When `analysis/minicpm3/rkllm-regs/bo/` and `submits/` land:
 ```
 (`--dir` defaults to the rkllm-regs capture dir; the script picks `bo/` when present and
 falls back to `bo-live/` only if asked or if `bo/` is absent.)
+
+---
+
+## 7. Deterministic capture (`bo/` + `submits/run1.jsonl`) — first structural decode
+
+The deterministic dump landed while this note was being written; this section records
+the first pass over it (my parser plus the `analysis/` scripts that appeared alongside
+the dump; conclusions cross-checked between both).
+
+**Capture shape:** `submits/run1.jsonl` = **12,890 submits / 25,765 task executions**
+for one 128-token prefill. Rows executed per (n,k) family, summed over the capture:
+q_a 23,808 = 62 layers x 3 cores x **128 rows**, i.e. the whole prompt goes through each
+matmul once, but as **two 64-row chunks** (not as m=128 tasks).
+
+**Per-core / per-chunk dispatch** (from the decoded submit trace, layer 1):
+
+| op | submits (core masks) | tasks per submit | rows per chunk |
+|---|---|---|---|
+| q_a (n=256,k=2560) | 3 (mask 4,1,2) | 2: m=14 then m=50 (one 108-word program each) | 64 = 50+14 |
+| q_b (n=1280,k=768) | 3 | 1: m=64 | 64 |
+| kv_a (n=96,k=2560) | 3 | 2: m=14 + m=50 | 64 = 50+14 |
+| attn_output (n=864/832,k=2560) | 3 | 2: m=14 + m=50 | 64 = 50+14 |
+| gate+up (n=2144/2112,k=2560) | 3 per projection | 2: m=14 + m=50 | 64 = 50+14 |
+| ffn_down (n=864/832,k=6400) | 3 | 4: m=4, m=20 + two continuation programs (20 and 12 words) | 64 = 4+20+20+20 |
+| n=1696/1728, k=256 | 1 per core | 1: m=64 | 64 |
+
+So the vendor does **not** use m=128 tiles either: it uses the same 64-row chunks as
+oNPU but splits each chunk's deep-K matmul into an M-bucket pair (50+14 for k=2560,
+20+20+20+4 for k=6400, single 64 for k<=768). This corrects the earlier assumption in
+the task brief.
+
+**Task chaining (new mechanism):** within a submit the vendor chains tasks: the first
+task carries the full 108-word register program (the one calibrated in section 2), the
+following tasks in the same chain are **incremental patch programs** of only 20 words
+(they rewrite the M-dependent registers and the three addresses) and the chain ends
+with a **12-word tail** program. The 4-word gap after each 108-word program
+(stride 0x380 = 112 words) holds the PC link to the next chain element. oNPU currently
+emits one full 108-word program per submit/task; adopting the delta-chain layout is a
+concrete, bit-exact dispatch-change candidate (same NPU instructions, far fewer command
+words per extra M chunk).
+
+**Domain-1 helper block:** between layer op groups the trace shows a large repeated block
+of domain-1 submits of `op_idx=1`, 69-word programs with tiny geometries
+(m=1, n=64/96/128, k=96/64/128; ~9,920 executions). Their programs use a different
+register block (`0x50xx`, `0x10/0x14/0x8` on targets `0x41/0x81/0x101`), so they are
+NOT matmuls — they look like NPU-side weight/data preparation for the 188 MB domain-1
+area. Their exact role is the main open item of the deterministic capture (see next).
+
+**Known parser caveat (fixed in the script):** the two IOMMU domains have numerically
+overlapping IOVA spaces (gem2 0xfdcae000..0xff92bfff, gem6 0xfdcce000..0xff94bfff), so a
+regcmd address alone cannot identify its domain. The task BO does (gem1->gem2 dom0,
+gem5->gem6 dom1); the parser now resolves by task BO first and the earlier
+address-range-only classification is superseded.
+
+**Next steps on the deterministic capture:**
+
+1. Decode the 20-word continuation and 12-word tail programs register-by-register
+   (which fields they patch; whether the 4-word tail PC link matches oNPU's PC
+   tail layout) -> the exact delta-chain recipe.
+2. Decode the `op_idx=1` 69-word dom1 programs (register block 0x50xx / targets
+   0x41/0x81/0x101) and classify what the vendor prepares on the NPU per layer.
+3. Reconstruct the ordered per-layer dispatch (104 submits/layer/chunk observed:
+   ~21 domain-0 matmul submits + ~80 domain-1 helpers + extras) and compare against
+   oNPU's 479 submits/prefill (3.74/token).
