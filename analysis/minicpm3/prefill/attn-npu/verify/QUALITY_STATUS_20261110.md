@@ -191,3 +191,16 @@ It captures: envelope arm (1), FP16 free-run (1, A2/A5 diagnostics), FP16 teache
 `--teacher-force` and `--inject-attn-rms` (sha256 `2c5a32db...`); ref ids `ref/ref_ids.json`
 (sha256 `dadb3420...`). Teacher-forced runtime: JIT=0 eager ~5.9 s/token -> ~6.3 min for 64
 forced steps + prefill ~0.5 min (~7 min/arm); 4-token smoke first.
+
+## Envelope calibration update (2026-11-10 19:30) - A2 re-anchored, no reference minted
+The tier-2a envelope arm succeeded and the verifier repeated it independently: FP32 teacher-forced
+control is bit-identical to the durable reference; the injected N(0,1.9e-3) envelope at step 0 is
+d_max=2.2169, d_mean=0.4320, dNLL=+0.1388, KL=0.0487 (per-row maxima: 3.0242 / 0.5819 / 0.4608 /
+0.2168). The FP16 arm's row 0 (2.4994 / 0.4668 / +0.4162 / 0.1150) is **within the 2x-envelope
+band**, so **A2 is NOISE-CONSISTENT**; the earlier "A2 BUG" wording (absolute d0_max>1.0 guard)
+was below the fp16-noise floor and is withdrawn. A3 awaits the corrected 16-token teacher-forced
+re-run (first artifact rows 1-15 invalid - teacher list exhausted by the warmup trial); A1 dump is
+still blocked. Free-run ids are diagnostics only; per verifier decision (`FIX_GATE_v2_1_AMENDMENT`
+§10) a degenerate free-run is **not** minted as a new quality reference and the soak's `--ids-ref`
+is not built from teacher-forced rows. The lever's quality remains provisional; competitor parity
+(oNPU-fp16 vs RKLLM W8A8) is now decisive for benchmark.md.

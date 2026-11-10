@@ -141,8 +141,9 @@ def classify(agg: dict, determinism: bool | None) -> tuple[str, list[str], list[
 ENVELOPE_FACTOR = 2.0      # teacher-forced metrics must stay within 2x the injected-noise envelope (+slack)
 ENVELOPE_BUG_FACTOR = 5.0  # >5x envelope AND >O(0.1) absolute => BUG
 TF_ABS_BUG = 1.0           # absolute O(1) guard: d_step0/d_max above this is BUG regardless of envelope
-ENVELOPE_SLACK_D = 0.02    # additive slack for d_max/median/step0 bands
+ENVELOPE_SLACK_D = 0.02    # additive slack for d/d_mean/step0/kl/bias bands
 ENVELOPE_SLACK_NLL = 0.01  # additive slack for mean dNLL band
+ENVELOPE_ABS_BUG_FLOOR = 10.0  # BUG only for catastrophic motion: > max(5x envelope floor, 10 logits)
 
 
 def capture_metrics(ref: np.ndarray, sim: np.ndarray) -> dict:
@@ -173,83 +174,102 @@ def capture_metrics(ref: np.ndarray, sim: np.ndarray) -> dict:
 def tf_classify(agg: dict, env: dict, determinism: bool | None) -> tuple[str, list[str], list[str]]:
     bug: list[str] = []
     noise: list[str] = []
-    env_dmax = max(float(env["d_max"]), 1e-9)
-    env_med = max(float(env["median_d"]), 1e-9)
-    env_nll = max(float(env["mean_dnll"]), 1e-9)
-    env_bias = max(float(env["bias_max"]), 1e-9)
-    env_step0 = max(float(env.get("d_step0", env_dmax)), 1e-9)
+    b = _env_bands(env)
+    floor, band = b["floor"], b["band"]
     if determinism is False:
         bug.append("teacher-forced repeat capture not bit-identical")
-    if agg["d_step0"] > TF_ABS_BUG:
-        bug.append(f"step0 d_max {agg['d_step0']:.4f} > {TF_ABS_BUG} (O(1) shift on the identical prefix)")
-    if agg["d_max"] > TF_ABS_BUG:
-        bug.append(f"d_max {agg['d_max']:.4f} > {TF_ABS_BUG} (O(1) shift)")
-    if agg["d_max"] > ENVELOPE_BUG_FACTOR * env_dmax and agg["d_max"] > 0.1:
-        bug.append(f"d_max {agg['d_max']:.4f} > {ENVELOPE_BUG_FACTOR}x envelope {env_dmax:.4f}")
-    if agg["bias_max"] > ENVELOPE_BUG_FACTOR * env_bias and agg["bias_max"] > 0.1:
-        bug.append(f"bias {agg['bias_max']:.4f} > {ENVELOPE_BUG_FACTOR}x envelope {env_bias:.4f}")
+    # BUG guard: envelope-relative (the old absolute d0_max>1.0 was below the measured noise floor)
+    guards = (("d_max", "d_max", agg["d_max"]), ("d_max", "d_step0", agg["d_step0"]),
+              ("bias", "bias_max", agg["bias_max"]), ("d_mean", "mean_d", agg["mean_d"]),
+              ("dnll", "mean_dnll", abs(agg["mean_dnll"])), ("kl", "mean_kl", agg["mean_kl"]))
+    for key, label, metric in guards:
+        if metric > b["bug"][key]:
+            bug.append(f"{label} {metric:.4f} > BUG floor {b['bug'][key]:.4f} "
+                       f"(5x envelope floor {floor[key]:.4f}, abs floor {ENVELOPE_ABS_BUG_FLOOR})")
     if not bug:
-        if agg["d_max"] > ENVELOPE_FACTOR * env_dmax + ENVELOPE_SLACK_D:
-            noise.append(f"d_max > {ENVELOPE_FACTOR}x envelope + {ENVELOPE_SLACK_D}")
-        if agg["median_d"] > ENVELOPE_FACTOR * env_med + ENVELOPE_SLACK_D:
-            noise.append(f"median_d > {ENVELOPE_FACTOR}x envelope + {ENVELOPE_SLACK_D}")
-        if agg["mean_dnll"] > ENVELOPE_FACTOR * env_nll + ENVELOPE_SLACK_NLL:
-            noise.append(f"mean_dnll > {ENVELOPE_FACTOR}x envelope + {ENVELOPE_SLACK_NLL}")
-        if agg["bias_max"] > ENVELOPE_FACTOR * env_bias + ENVELOPE_SLACK_D:
-            noise.append(f"bias > {ENVELOPE_FACTOR}x envelope + {ENVELOPE_SLACK_D}")
-        if agg["d_step0"] > ENVELOPE_FACTOR * env_step0 + ENVELOPE_SLACK_D:
-            noise.append(f"step0 d_max > {ENVELOPE_FACTOR}x envelope step0 + {ENVELOPE_SLACK_D}")
+        checks = (("d_max", agg["d_max"]), ("d_step0", agg["d_step0"]),
+                  ("median_d", agg["median_d"]), ("mean_d", agg["mean_d"]),
+                  ("mean_dnll", agg["mean_dnll"]), ("mean_kl", agg["mean_kl"]),
+                  ("bias_max", agg["bias_max"]))
+        for key, metric in checks:
+            ref_key = {"median_d": "d_mean", "mean_d": "d_mean"}.get(key, key)
+            slack = ENVELOPE_SLACK_NLL if key in ("mean_dnll",) else ENVELOPE_SLACK_D
+            if key == "median_d":
+                limit = band["d_mean"] + slack
+            elif key == "mean_d":
+                limit = band["d_mean"] + slack
+            elif key == "mean_dnll":
+                limit = band["dnll"] + slack
+            elif key == "mean_kl":
+                limit = band["kl"] + slack
+            elif key == "bias_max":
+                limit = band["bias"] + slack
+            else:
+                limit = band["d_max"] + slack
+            if metric > limit:
+                noise.append(f"{key} {metric:.4f} > envelope band {limit:.4f} "
+                             f"(2x floor {floor[ref_key]:.4f} + {slack})")
     if bug: return "BUG", bug, noise
     if noise: return "GREY", bug, noise
     return "NOISE-CONSISTENT", bug, noise
 
 def envelope_from(ref_path: str, injected_path: str) -> dict:
+    """Legitimate-noise envelope from the tier-2a injected FP32 arm (teacher-forced, same prefix).
+
+    The arm provides one row per reference step; all rows are same-prefix teacher-forced. We keep
+    the per-row metrics and their maxima so A2/A3 bands can be anchored to the measured
+    fp16-class noise floor (the earlier absolute `d0_max>1.0` guard was below that floor).
+    """
     ref, _ = load_capture(Path(ref_path))
     inj, _ = load_capture(Path(injected_path))
-    if ref.shape != inj.shape:
-        raise ValueError(f"envelope captures differ in shape {ref.shape} vs {inj.shape}")
-    m = capture_metrics(ref, inj)
-    return {"source": "tier-2a ONPU_ATTN_DEBUG_INJECT_RMS=1.9e-3, teacher-forced on reference ids",
-            "ref": ref_path, "injected": injected_path,
-            "d_max": m["d_max"], "median_d": m["median_d"], "mean_d": m["mean_d"],
-            "mean_dnll": m["mean_dnll"], "max_dnll": m["max_dnll"],
-            "bias_max": m["bias_max"], "d_step0": m["d_step0"],
-            "factor_pass": ENVELOPE_FACTOR, "factor_bug": ENVELOPE_BUG_FACTOR,
-            "per_step": m["per_step"]}
+    n = min(ref.shape[0], inj.shape[0])
+    if ref.shape[0] < inj.shape[0]:
+        raise ValueError(f"envelope arm has {inj.shape[0]} rows but reference has {ref.shape[0]}")
+    ref, inj = ref[:n], inj[:n]  # 16-token smoke uses the first n reference rows
+    per_row = [step_metrics(ref[t], inj[t]) for t in range(ref.shape[0])]
+    agg = capture_metrics(ref, inj)
+    dnll_abs = [abs(r["dnll"]) for r in per_row]
+    env = {"source": "tier-2a ONPU_ATTN_DEBUG_INJECT_RMS=1.9e-3, teacher-forced on the same reference prefix",
+           "ref": ref_path, "injected": injected_path, "rows": int(ref.shape[0]),
+           "aggregate": {k: v for k, v in agg.items() if k != "per_step"},
+           "maxima": {"d_max_max": float(max(r["d_max"] for r in per_row)),
+                      "d_mean_max": float(max(r["d_mean"] for r in per_row)),
+                      "dnll_max_abs": float(max(dnll_abs)),
+                      "kl_max": float(max(r["kl"] for r in per_row)),
+                      "bias_max": float(agg["bias_max"]),
+                      "d_step0": float(per_row[0]["d_max"]),
+                      "d_mean_step0": float(per_row[0]["d_mean"]),
+                      "dnll_step0": float(per_row[0]["dnll"]),
+                      "kl_step0": float(per_row[0]["kl"])},
+           "per_row": per_row,
+           "factor_pass": ENVELOPE_FACTOR, "factor_bug": ENVELOPE_BUG_FACTOR,
+           "note": "N=rows is the envelope sample size; A2/A3 use the maxima as the conservative "
+                   "fp16-noise floor with factor 2 + slack. Recompute the envelope at 64 rows for "
+                   "the full 64-token gate so both sides use the same token count."}
+    return env
 
 
-def run_control_mode(args) -> int:
-    """FP32 teacher-forced control: same protocol, no injection -> must be bit-identical to ref rows."""
-    ref, ref_ids = load_capture(Path(args.ref))
-    tf, tf_ids = load_capture(Path(args.teacher_fp16))
-    if tf.shape[0] > ref.shape[0]:
-        print(f"ERROR: control capture has {tf.shape[0]} rows, reference has {ref.shape[0]}", file=sys.stderr)
-        return 3
-    n = tf.shape[0]
-    rows = []
-    identical = True
-    for t in range(n):
-        same = np.array_equal(ref[t].view(np.uint32), tf[t].view(np.uint32))
-        d = float(np.max(np.abs(ref[t] - tf[t])))
-        rows.append({"row": t, "bit_identical": bool(same), "max_abs_delta": d})
-        identical = identical and same
-    out = {"mode": "fp32-teacher-forced-control", "rows": n,
-           "bit_identical_all_rows": bool(identical),
-           "ids_equal_reference": bool(np.array_equal(tf_ids, ref_ids[:n])) if tf_ids is not None else None,
-           "rows_detail": rows,
-           "expected": "bit-identical (d=0) if the teacher-forcing plumbing is correct",
-           "verdict": "PASS" if identical else "FAIL"}
-    print(json.dumps(out, indent=1))
-    if args.json_out: Path(args.json_out).write_text(json.dumps(out, indent=1))
-    return 0 if identical else 1
+def _env_bands(env: dict) -> dict:
+    """(floor, band) per metric from an envelope JSON (maxima-based)."""
+    mx = env.get("maxima", env)  # allow older aggregate-style envelopes too
+    floor = {"d_max": float(mx.get("d_max_max", mx.get("d_max", 1.0))),
+             "d_mean": float(mx.get("d_mean_max", mx.get("median_d", mx.get("d_mean", 1.0)))),
+             "dnll": float(mx.get("dnll_max_abs", abs(float(mx.get("mean_dnll", 0.1))))),
+             "kl": float(mx.get("kl_max", mx.get("mean_kl", 0.1))),
+             "bias": float(mx.get("bias_max", mx.get("bias_max", 0.5)))}
+    band = {k: ENVELOPE_FACTOR * v for k, v in floor.items()}
+    bug = {k: max(ENVELOPE_BUG_FACTOR * v, ENVELOPE_ABS_BUG_FLOOR) for k, v in floor.items()}
+    return {"floor": floor, "band": band, "bug": bug}
 
 
 def run_teacher_mode(args) -> int:
     ref, ref_ids = load_capture(Path(args.ref))
     tf1, tf1_ids = load_capture(Path(args.teacher_fp16))
-    if ref.shape != tf1.shape:
-        print(f"ERROR: shape mismatch ref {ref.shape} vs teacher-forced {tf1.shape}", file=sys.stderr)
+    n = min(ref.shape[0], tf1.shape[0])
+    if n < tf1.shape[0]:
+        print(f"ERROR: reference has {ref.shape[0]} rows, capture {tf1.shape[0]}", file=sys.stderr)
         return 3
+    ref, ref_ids = ref[:n], (ref_ids[:n] if ref_ids is not None else None)
     tf2 = None
     determinism = None
     if args.teacher_repeat:

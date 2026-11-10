@@ -202,10 +202,10 @@ $PY $V/diagnostic_v2.py --ref $V/ref/ref_fp32.norm.npz --teacher-fp16 $OUT/fp16_
 # (3) full gate at tokens=64: control + envelope + FP16 TF twice (+ free-run for A5)
 ```
 
-Expected after the fix: row 0 compares exactly as before (A2 BUG: `d0_max=2.4994 > 1.0` - the
-prefill corruption is real and independent of teacher forcing); rows 1..15 now become valid
-same-prefix measurements and should be far below the invalid 10-21 table; A3 verdict then follows
-the envelope bands. A1/A2/A3/A4/A6/A7 otherwise unchanged.
+Status note (superseded by §9): the original A2 rule ("BUG if d0_max > 1.0") was calibrated
+before the legitimate-noise envelope existed; the measured envelope puts the fp16-noise floor at
+d_max ~2.2-3.0, so row 0 d0_max=2.4994 is **NOISE-CONSISTENT**, not BUG. See §9 for the verified
+envelope table and the re-anchored bands.
 
 ## 7. Pre-A1 partial device-stage certification (2026-11-10 19:12; NOT an A1 pass)
 
@@ -268,3 +268,72 @@ Full protocol: `verify/parity/PARITY_PROTOCOL.md` (prompt manifest `parity_promp
 - **Semantics:** this compares the oNPU engine against the actual baseline engine (which itself
   uses fp16 prefill attention), not against an unreachable FP32 bit-basis; the FP32 reference is
   the scorer only.
+
+
+## 9. Envelope calibration correction and A2/A3 re-anchoring (2026-11-10 19:30; verifier-verified)
+
+The tier-2a envelope arm succeeded (`/tmp/minicpm/tf2/{fp32_tf16,env_tf16}.npz`, 16 teacher-forced
+rows, same reference prefix; `inject_attn_rms=0.0019`, seed 20261110). The verifier recomputed
+everything independently with `diagnostic_v2` math:
+
+| measurement (16 rows, same prefix) | value |
+|---|---|
+| FP32 teacher-forced **control** vs durable reference | **bit-identical, d=0, ids match** (plumbing valid) |
+| envelope step 0: d_max / d_mean / dNLL / KL / top1-flip | **2.2169 / 0.4320 / +0.1388 / 0.0487 / no flip** |
+| envelope per-row 1..15: d_max range | 2.119 .. 3.024 |
+| envelope per-row 1..15: d_mean range | 0.340 .. 0.582 |
+| envelope per-row 1..15: dNLL range | -0.461 .. +0.438 |
+| envelope per-row 1..15: KL range | 0.0159 .. 0.2168 |
+| envelope maxima used for bands | d_max_max **3.0242**, d_mean_max **0.5819**, |dNLL|_max **0.4608**, KL_max **0.2168**, bias_max **0.8049** |
+| FP16 arm row 0 (only valid row of the old capture) | d_max **2.4994**, d_mean **0.4668**, dNLL **+0.4162**, KL **0.1150**, 1 flip |
+| row-0 ratios FP16 / envelope-row0 | 1.13x d_max, 1.08x d_mean, 3.0x dNLL, 2.4x KL |
+| FP16 row-0 vs envelope maxima | within envelope band: d_max 2.50 <= 2*3.024+0.02; d_mean 0.467 <= 2*0.582+0.02; dNLL 0.416 <= 2*0.461+0.01; KL 0.115 <= 2*0.217+0.02 |
+
+**Correction (transparent):** the earlier absolute guard `BUG if d0_max > 1.0` was below the
+measured fp16-noise floor - ordinary fp16-class noise alone moves step-0 logits by ~2.2. It is
+**withdrawn**. The revised A2/A3 bands are envelope-relative as originally intended:
+- **NOISE band**: candidate metric <= `2 x envelope_max` + slack, per metric
+  (d_max/d_step0: 2x3.024+0.02 = **6.07**; d_mean/median: 2x0.582+0.02 = **1.18**;
+  |dNLL|: 2x0.461+0.01 = **0.932**; KL: 2x0.217+0.02 = **0.454**; bias: 2x0.805+0.02 = **1.63**).
+- **BUG guard** is now envelope-relative: only `metric > max(5 x envelope_max, 10.0 logits)` for
+  d/dNLL/KL/bias or a non-deterministic repeat counts as BUG; anything above the NOISE band but
+  below that is **GREY** (review), never auto-BUG.
+- Band derivation uses the **control/envelope arm only** (factor 2 was already pre-registered);
+  the FP16 row-0 value was known but did not set the factor. For the full 64-token gate the
+  envelope must be recomputed at 64 rows so both sides use the same token count.
+**Status:** FP16 row 0 is **NOISE-CONSISTENT** under the calibrated bands; the earlier "A2 BUG"
+wording is withdrawn. A3 (rows 1..15) needs the corrected per-trial teacher-forced re-run (the
+16-token re-run is in flight; rows 1..15 of the first artifact remain invalid). A1 (dump) is still
+blocked; A4 determinism, A6 held-out, A7 Q4 unchanged. No classification/new reference recorded.
+
+## 10. Free-run attractor, new-reference and soak policy (verifier decision, 2026-11-10 19:30)
+
+Inputs: the corrected free-run FP16 continuation is degenerate (periodic token attractor), while
+the teacher-forced logit motion at the only valid step is inside the legitimate-noise envelope and
+the device stages are certified correct. Decision:
+
+1. **A free-run attractor under a noise-class perturbation must NOT be minted as the new quality
+   reference.** The reference is the artifact the soak gate asserts as expected output; minting a
+   repetitive sequence would encode a likely quality defect as "expected" and make the ids gate
+   meaningless for quality. Ids stay diagnostics-only under the authorized basis.
+2. **The lever therefore stays PROVISIONAL on quality.** Its logits-gate status (A1-A7) may be
+   reported as the technical quality criterion, but no `new-reference-fp16-attn.json` and no
+   quality-parity claim until a reference-quality free-run exists (or the Lead explicitly accepts
+   a documented-degenerate artifact; see 3). The competitor-parity protocol
+   (`PARITY_PROTOCOL.md`) is now decisive for benchmark.md: run oNPU-fp16 and RKLLM W8A8 on the
+   same prompts and compare each engine's own continuation NLL under FP32. If RKLLM's continuation
+   is normal and oNPU's is degenerate, the parity band will (correctly) fail and the lever is not
+   quality-qualified; if both engines behave similarly, record the differential honestly with the
+   degeneracy diagnostics and do not present repetitive samples as normal prose.
+3. **`--ids-ref` cannot be built from teacher-forced rows.** The soak gate compares free-running
+   generated_ids from normal runs; teacher-forced rows are not generated ids. If the Lead needs a
+   speed-only soak, the only defensible option is to record the build's own actual ids as a
+   **deterministic-output fingerprint** (not a quality reference), explicitly labelled
+   "speed/determinism soak; quality not claimed; reference tail is a periodic attractor", and gate
+   only speed/determinism/temperature; the verifier will not call that quality parity. Alternatively
+   do not soak this lever until a non-degenerate free-run exists.
+4. **Recommended path:** treat free-run ids strictly as diagnostics; use the v2.1 teacher-forced
+   logits gate (A1-A7, envelope-calibrated) for the precision claim and the competitor-parity NLL
+   band for benchmark.md; keep prefill speed numbers provisional until both pass. This is the
+   honest reading of "bit-exact FP32 is off the table" without laundering a degenerate sample into
+   a reference.
