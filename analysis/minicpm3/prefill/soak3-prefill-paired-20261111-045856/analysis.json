@@ -1,0 +1,26 @@
+{
+ "pre": {
+  "n": 6,
+  "median_delta": 110.98847597477402,
+  "sign": "1/6",
+  "ci": [
+   -22.871661497017385,
+   229.94493749067374
+  ],
+  "rule": "PARITY/INCONCLUSIVE"
+ },
+ "sensitivity": {
+  "n": 5,
+  "median_delta": 107.78554494874174,
+  "sign": "1/5",
+  "ci": [
+   -73.99100599370149,
+   139.5068189826086
+  ],
+  "rule": "PARITY/INCONCLUSIVE"
+ },
+ "contaminated": [
+  2,
+  3
+ ]
+}
