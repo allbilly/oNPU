@@ -70,13 +70,19 @@ def _install_attn_injection(rms: float, seed: int) -> bool:
   orig = cls.query_key_softmax_value
   state = {"n": 0}
 
+  CAP = 128  # prefill capacity; the fused path's context length is at most this
+
   def patched(self, *args, **kwargs):
     out = orig(self, *args, **kwargs)
-    if out is None:
+    if out is None or len(out.shape) != 4:
       return out
     rng = np.random.default_rng(seed + state["n"]); state["n"] += 1
-    noise = np.asarray(rng.standard_normal(tuple(out.shape)), dtype=np.float32) * np.float32(rms)
-    return out + Tensor(noise, device=out.device, dtype=out.dtype)
+    heads = int(getattr(self, "heads", out.shape[1] if isinstance(out.shape[1], int) else 0))
+    values = int(getattr(self, "values", out.shape[3] if isinstance(out.shape[3], int) else 0))
+    noise = np.asarray(rng.standard_normal((1, heads, CAP, values)), dtype=np.float32) * np.float32(rms)
+    nt = Tensor(noise, device=out.device, dtype=out.dtype)
+    rows = out.shape[2]  # may be a symbolic UOp ("toks"); Tensor slicing supports symbolic bounds
+    return out + nt[:, :, :rows, :]
 
   cls.query_key_softmax_value = patched
   return True
@@ -171,7 +177,11 @@ def main() -> int:
         captured.append(arr[-1].copy() if arr.ndim >= 2 else arr.copy())
         if teacher is None:
             return original(logits)
-        step = len(captured) - 1
+        # Per-trial restart: benchmark runs --warmups trial(s) before the measured trial and each
+        # generate() call makes exactly --tokens greedy calls (prefill + decode). A global counter
+        # would exhaust a tokens-length teacher list during the warmup trial and fall back to the
+        # last id for the measured trial (observed on hardware 2026-11-10: measured ids all 1358).
+        step = (len(captured) - 1) % args.tokens
         forced = teacher[step] if step < len(teacher) else teacher[-1]
         from tinygrad import Tensor, dtypes
         return Tensor(np.asarray([[forced]], dtype=np.int32), device=logits.device, dtype=dtypes.int32)

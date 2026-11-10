@@ -17,7 +17,7 @@ mkdir -p "$OUT"; LOG="$OUT/capture.log"; say(){ echo "$*" | tee -a "$LOG"; }
 REF=${REF:-$V/ref/ref_fp32.norm.npz}
 if [ ! -f "$REF" ]; then REF=/tmp/minicpm/gate2/ref_fp32.norm.npz; fi
 REF_SHA=afdc0ff83486af683cc1e06865b936d5382976d0edf31a1a58a17258e1896cb6
-CAP_SHA=2c5a32dbbc52996abd8f2225013cf9a2d32a99b4b256378c01e253ff9d7fb331
+CAP_SHA=b96b48858e39fac916f5dbbce620fe7d0c9eaf1ca594c039e24c8ca6bdadd042
 NORM_SHA=fd01dfe95bd152805aac650b00ec1f023c86d5338469733cedb27bcd47bec9d0
 [ -f "$REF" ] || REFUSE "reference capture missing (see QUALITY_STATUS v2 S0-regeneration)" 5
 [ "$(sha256sum "$REF" | cut -d' ' -f1)" = "$REF_SHA" ] || REFUSE "reference sha256 mismatch (expected $REF_SHA)" 5
@@ -51,7 +51,8 @@ EXTRA=(); for kv in "${WIN_ENV[@]}"; do EXTRA+=(--extra-env "$kv"); done
 
 say "== fix-gate v2.1 captures start $(date -Is) =="
 say "OUT=$OUT FIXED_TREE=$FIXED_TREE FIX_MANIFEST=$FIX_MANIFEST"
-say "ref=$REF sha256=$REF_SHA capture_logits=$CAP_SHA diagnostic_v2=$(sha256sum "$V/diagnostic_v2.py"|cut -d' ' -f1)"
+say "ref=$REF sha256=$REF_SHA capture_logits=$CAP_SHA"
+say "diagnostic_v2=$(sha256sum "$V/diagnostic_v2.py"|cut -d' ' -f1) a1_check=$(sha256sum "$V/a1_check.py" 2>/dev/null|cut -d' ' -f1)"
 say "FIX_MANIFEST sha256=$(sha256sum "$FIX_MANIFEST"|cut -d' ' -f1)"
 # fixed-tree integrity against the re-issued manifest (no hardcoded fixed hashes)
 "$PY" - "$FIXED_TREE" "$FIX_MANIFEST" <<'PYEOF' || REFUSE "fixed tree does not match FIX_MANIFEST (re-issue after any edit)" 9
@@ -74,6 +75,16 @@ z=np.load(sys.argv[1]); ids=[int(v) for v in z["ids"]]
 if len(ids)!=64: print(f"reference has {len(ids)} ids, expected 64"); sys.exit(2)
 json.dump(ids, open(sys.argv[2],"w")); print("ref ids exported:", len(ids))
 PYEOF
+
+say "== FP32 teacher-forced control (must be BIT-IDENTICAL to the reference rows) =="
+if ! JIT=0 taskset -c 4-7 "$PY" "$V/capture_logits.py" --tree "$REF_TREE" --checkpoint "$CKPT" \
+     --input "$TOK" --tokens 64 --teacher-force "$OUT/ref_ids.json" \
+     --out "$OUT/fp32_tf.npz" --report "$OUT/fp32_tf.report.json" "${EXTRA[@]}" 2>&1 | tee -a "$LOG"; then
+  REFUSE "FP32 teacher-forced control capture failed" 7
+fi
+"$PY" "$V/diagnostic_v2.py" --ref "$REF" --teacher-fp16 "$OUT/fp32_tf.npz" --control \
+  --json-out "$OUT/tf_control.json" 2>&1 | tee -a "$LOG" || REFUSE "teacher-forcing control FAILED (not bit-identical to ref): fix plumbing before trusting deltas" 8
+say "== control PASS: teacher-forcing plumbing is bit-identical =="
 
 capture(){ # out tag extra... (extra = --extra-env pairs / flags)
   local out=$1 tag=$2; shift 2

@@ -218,6 +218,32 @@ def envelope_from(ref_path: str, injected_path: str) -> dict:
             "per_step": m["per_step"]}
 
 
+def run_control_mode(args) -> int:
+    """FP32 teacher-forced control: same protocol, no injection -> must be bit-identical to ref rows."""
+    ref, ref_ids = load_capture(Path(args.ref))
+    tf, tf_ids = load_capture(Path(args.teacher_fp16))
+    if tf.shape[0] > ref.shape[0]:
+        print(f"ERROR: control capture has {tf.shape[0]} rows, reference has {ref.shape[0]}", file=sys.stderr)
+        return 3
+    n = tf.shape[0]
+    rows = []
+    identical = True
+    for t in range(n):
+        same = np.array_equal(ref[t].view(np.uint32), tf[t].view(np.uint32))
+        d = float(np.max(np.abs(ref[t] - tf[t])))
+        rows.append({"row": t, "bit_identical": bool(same), "max_abs_delta": d})
+        identical = identical and same
+    out = {"mode": "fp32-teacher-forced-control", "rows": n,
+           "bit_identical_all_rows": bool(identical),
+           "ids_equal_reference": bool(np.array_equal(tf_ids, ref_ids[:n])) if tf_ids is not None else None,
+           "rows_detail": rows,
+           "expected": "bit-identical (d=0) if the teacher-forcing plumbing is correct",
+           "verdict": "PASS" if identical else "FAIL"}
+    print(json.dumps(out, indent=1))
+    if args.json_out: Path(args.json_out).write_text(json.dumps(out, indent=1))
+    return 0 if identical else 1
+
+
 def run_teacher_mode(args) -> int:
     ref, ref_ids = load_capture(Path(args.ref))
     tf1, tf1_ids = load_capture(Path(args.teacher_fp16))
@@ -267,9 +293,17 @@ def main() -> int:
     ap.add_argument("--teacher-fp16", default=None, help="teacher-forced FP16 capture (v2.1 acceptance)")
     ap.add_argument("--teacher-repeat", default=None, help="second teacher-forced FP16 capture (determinism)")
     ap.add_argument("--envelope", default=None, help="tier-2a envelope JSON (v2.1 bands)")
+    ap.add_argument("--control", action="store_true",
+                    help="FP32 teacher-forced control mode: require the capture to be BIT-IDENTICAL to the "
+                         "reference rows (validates the teacher-forcing plumbing; exit 0 identical, 1 not)")
     ap.add_argument("--envelope-from", default=None,
                     help="injected 1.9e-3 teacher-forced FP32 capture to compute the envelope inline")
     args = ap.parse_args()
+    if args.control:
+        if not args.teacher_fp16:
+            print("ERROR: --control needs --teacher-fp16 <FP32 teacher-forced capture>", file=sys.stderr)
+            return 3
+        return run_control_mode(args)
     if args.envelope_from and not args.teacher_fp16:
         try:
             env = envelope_from(args.ref, args.envelope_from)

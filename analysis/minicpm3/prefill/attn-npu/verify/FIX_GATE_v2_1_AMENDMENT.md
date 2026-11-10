@@ -133,3 +133,65 @@ amortised). Practical budget: envelope 1 + FP16 TF x2 + FP16 free-run 1 + held-o
 ~65-75 min of hardware; A2 can reuse the TF run's row 0, so the free-run arm is optional
 (A5 is diagnostics-only), reducing to 9. **First do a 4-token smoke** (`--tokens 4
 --teacher-force <first 4 ids>`) to validate the forcing plumbing in ~40 s before full runs.
+
+## 6. v2.1.1 correction (2026-11-10 19:07) - teacher-forcing per-trial restart, symbolic-safe envelope, FP32 control
+
+**Two artifacts were found in the first hardware teacher-forced run and are now fixed; before
+trusting any per-step table, rerun with `capture_logits.py` sha256 `b96b4885...` (script fixes)
+and pass the FP32 control below.**
+
+1. **Teacher list must restart each `generate()` call.** `benchmark_inference` runs a warmup trial
+   before the measured trial; each generate call makes exactly `--tokens` greedy calls. The first
+   implementation used a global captured-row counter, so a `tokens`-long teacher list was consumed
+   during the warmup trial and the measured trial fell back to `teacher[-1]`.
+   Hardware evidence: `/tmp/minicpm/tf/fp16_tf16.npz` measured ids were all 1358
+   (= ref id[15], the last of the 16-id teacher list), and the warmup ids were the correct
+   reference sequence. **Consequence: row 0 of that artifact is valid** (prefill logits on the
+   identical 128-token prompt: `d0_max=2.4994`, `d0_mean=0.4668`, ref margin 1.0138 -> A2 BUG,
+   confirmed independently by the verifier with `diagnostic_v2` math), but **rows 1..15 are
+   invalid teacher-forced rows** (their input prefixes were `[1358]*k`, not the reference prefix),
+   so the reported per-step d_max 10-21 must be discarded. Fixed: `step = (len(captured)-1) %
+   tokens` (per-trial restart); `capture_logits.py` sha256 `b96b4885...`.
+2. **Symbolic-shape-safe envelope injection.** The runtime injection built its numpy field from
+   `tuple(out.shape)`, which contains the symbolic `toks` UOp (range 1..128) -> `ValueError: eval
+   failed to be a single number`. Fixed: a fixed-capacity (1,heads,128,values) deterministic field
+   is sliced with the symbolic row bound (`out + field[:, :, :rows, :]`), which tinygrad supports
+   (the model itself slices with the same variable). Same injected method/path and per-call seeded
+   RNG; no tree edit; envelope arm can now run.
+3. **FP32 teacher-forced control is mandatory before reading any deltas.** Same protocol (tokens,
+   teacher ids, WIN_ENV) on the FP32 tree with **no injection**; it must be **bit-identical** to
+   the reference rows (uint32) and ids equal `ref_ids[:tokens]`. `diagnostic_v2.py --control`
+   implements this (exit 0 identical, 1 not). If it is not identical, the teacher-forcing plumbing
+   or the reference is wrong - stop, do not interpret per-step deltas.
+
+### Corrected commands for the next window (Lead runs; CPU commands are for the verifier)
+
+```
+PY=/home/orangepi/tinygrad/.venv/bin/python; V=.../attn-npu/verify
+CKPT=/home/orangepi/vlm-bench/baseline-20261021/checkpoints/MiniCPM3-4B/MiniCPM3-4B.Q8_0.gguf
+TOK=/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/staged/w8a8-missing-domains-v1/minicpm3-4b.tokens
+OUT=/tmp/minicpm/tf2; mkdir -p $OUT        # WIN_ENV pairs as in FIX_GATE/QUALITY_STATUS
+# (0) FP32 teacher-forced CONTROL (must be bit-identical) - tokens=16 smoke first
+JIT=0 taskset -c 4-7 $PY $V/capture_logits.py --tree /home/orangepi/tg-exp-stream \
+  --checkpoint "$CKPT" --input "$TOK" --tokens 16 --teacher-force $V/ref/ref_ids.json \
+  --out $OUT/fp32_tf16.npz --report $OUT/fp32_tf16.report.json <WIN_ENV>
+$PY $V/diagnostic_v2.py --ref $V/ref/ref_fp32.norm.npz --teacher-fp16 $OUT/fp32_tf16.npz --control
+# (1) ENVELOPE: FP32 + teacher-forced + injected 1.9e-3 (statistic for A2/A3 bands)
+JIT=0 taskset -c 4-7 $PY $V/capture_logits.py --tree /home/orangepi/tg-exp-stream \
+  --checkpoint "$CKPT" --input "$TOK" --tokens 16 --teacher-force $V/ref/ref_ids.json \
+  --inject-attn-rms 1.9e-3 --inject-seed 20261110 \
+  --out $OUT/env_tf16.npz --report $OUT/env_tf16.report.json <WIN_ENV>
+$PY $V/diagnostic_v2.py --ref $V/ref/ref_fp32.norm.npz --envelope-from $OUT/env_tf16.npz --json-out $OUT/envelope16.json
+# (2) FP16 corrected teacher-forced (fixed tree)
+JIT=0 taskset -c 4-7 $PY $V/capture_logits.py --tree <FIXED_TREE> \
+  --checkpoint "$CKPT" --input "$TOK" --tokens 16 --teacher-force $V/ref/ref_ids.json \
+  --out $OUT/fp16_tf16.npz --report $OUT/fp16_tf16.report.json <WIN_ENV> --extra-env ONPU_ATTN_FP16_NPU=1
+$PY $V/diagnostic_v2.py --ref $V/ref/ref_fp32.norm.npz --teacher-fp16 $OUT/fp16_tf16.npz \
+  --envelope $OUT/envelope16.json --json-out $OUT/fp16_tf16_gate.json
+# (3) full gate at tokens=64: control + envelope + FP16 TF twice (+ free-run for A5)
+```
+
+Expected after the fix: row 0 compares exactly as before (A2 BUG: `d0_max=2.4994 > 1.0` - the
+prefill corruption is real and independent of teacher forcing); rows 1..15 now become valid
+same-prefix measurements and should be far below the invalid 10-21 table; A3 verdict then follows
+the envelope bands. A1/A2/A3/A4/A6/A7 otherwise unchanged.
