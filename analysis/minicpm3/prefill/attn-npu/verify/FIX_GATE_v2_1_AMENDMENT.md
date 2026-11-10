@@ -175,6 +175,15 @@ and pass the FP32 control below.**
    implements this (exit 0 identical, 1 not). If it is not identical, the teacher-forcing plumbing
    or the reference is wrong - stop, do not interpret per-step deltas.
 
+**Cross-reference (2026-11-10 19:36):** the corrected block-0 expectation (~1e-3 band; 2.7e-4
+rounding-point prediction; 5.8e-3 reference-contaminated) and the GREY read are now stated in
+minicpm-prefill's `debug-dump/artifacts/FINAL_STAGE_ANSWER.md` sha256
+`0b07d99f927cb2948421c260fe8b35a3d48cfade623095097712b305d98360ba` (SHA256SUMS refreshed; harness
+`run_attn_dump_arm.py` `aced8539...`, `compare_attn_dump.py` `b12068d1...`), with attribution to
+this amendment §7/§9, commit `fd1ee01`, and `OFFLINE_BLOCK0_ANALYSIS.md` §5 sha `5368c1e2...`.
+A1's band is unchanged (2e-4..3e-3 per required block) and the strict A1 verdict still awaits the
+fixed v5 dump (minicpm-prefill produces the comparator JSON for `a1_check.py`).
+
 ### Corrected commands for the next window (Lead runs; CPU commands are for the verifier)
 
 ```
