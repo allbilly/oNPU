@@ -28,7 +28,13 @@ successfully on the current benchmark tree. Full report:
 
 ## MiniCPM3-4B prefill now WINS on the authorized basis — November 10, 2026 (latest)
 
-**The last open phase flips from −13 % to a win: prefill TTFT 1319.7 ms vs local
+**STATUS: SPEED MEASURED, QUALITY NOT YET PASSED — PROVISIONAL.** The FP16 build's
+64-token greedy output is degenerate (repetition of 73440/1217 after token 2 vs the
+reference's normal sequence), which is a red flag for an implementation bug, not
+fp16 noise; see `analysis/minicpm3/prefill/attn-npu/verify/QUALITY_STATUS_20261110.md`.
+Do not claim MiniCPM3 prefill parity until the bug is fixed and the pre-registered
+v2 quality gate passes. The measured speed result:
+**The last open phase flips from −13 % to a win in speed: prefill TTFT 1319.7 ms vs local
 RKLLM 1462.5 ms (in-session paired cohort) and 1697.3 ms for the previous oNPU
 baseline — a 22.2 % prefill improvement, decode unchanged at 6.02 tok/s.**
 This required the vendor's actual mechanism, which the register capture proved and

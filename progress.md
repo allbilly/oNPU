@@ -76,6 +76,13 @@ unabsorbed MLA form with two grouped FP16 expansion matmuls (k_nope/v from the l
 cache), QK (40 groups, m=128, n=128, k=96) and PV (k=128, n=64) as version-9/10
 row-major FP16 grouped plans on the NPU, and the exact-order CPU softmax (pool-
 parallel, byte-identical to the serial path) in between; decode untouched.
+**SPEED measured but PROVISIONAL — the quality gate has NOT passed (see
+`analysis/minicpm3/prefill/attn-npu/verify/QUALITY_STATUS_20261110.md`): the FP16
+build's 64-token greedy sequence is degenerate (repetition of 73440/1217 after
+token 2 vs the FP32 reference's normal sequence), which points at an implementation
+bug rather than fp16 rounding. The speed numbers below are real and reproducible,
+but MiniCPM3 prefill parity must not be claimed until that bug is fixed and the
+pre-registered v2 gate passes.**
 Measured (clean paired sequence, 2-token prefill probe, same session, clocks pinned):
 oNPU baseline **1697.3 ms** TTFT, vendor RKLLM **1462.5/1440.1/1579.1 ms** (median
 1462.5), FP16-attention build **1319.7 ms** (earlier clean run 1289.2) -> **-377.6 ms

@@ -1,5 +1,5 @@
 {
-  "complete": false,
+  "complete": true,
   "device": "CPU",
   "context": 512,
   "input_ids": [
@@ -203,7 +203,140 @@
     "/sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq": "2256000",
     "/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq": "1800000"
   },
-  "trials": [],
+  "trials": [
+    {
+      "index": 0,
+      "warmup": true,
+      "prompt_tokens": 128,
+      "clocks_before": {
+        "/sys/class/devfreq/fdab0000.npu/cur_freq": "1000000000",
+        "/sys/class/devfreq/fb000000.gpu/cur_freq": "1000000000",
+        "/sys/class/devfreq/dmc/cur_freq": "2112000000",
+        "/sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq": "2256000",
+        "/sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq": "2256000",
+        "/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq": "1800000"
+      },
+      "generated_ids": [
+        1544,
+        59324
+      ],
+      "first_token_ms": 18880.65462198574,
+      "prefill_tps": 6.779425955440618,
+      "decode_tps": 0.12183783661227894,
+      "prefill_submits": 1182,
+      "decode_submits": 438,
+      "clocks_after": {
+        "/sys/class/devfreq/fdab0000.npu/cur_freq": "1000000000",
+        "/sys/class/devfreq/fb000000.gpu/cur_freq": "1000000000",
+        "/sys/class/devfreq/dmc/cur_freq": "2112000000",
+        "/sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq": "2256000",
+        "/sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq": "2256000",
+        "/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq": "1800000"
+      },
+      "matches_stock": null,
+      "allocated_bytes": 4361209568,
+      "peak_rss_bytes": 9552461824
+    },
+    {
+      "index": 1,
+      "warmup": true,
+      "prompt_tokens": 128,
+      "clocks_before": {
+        "/sys/class/devfreq/fdab0000.npu/cur_freq": "1000000000",
+        "/sys/class/devfreq/fb000000.gpu/cur_freq": "1000000000",
+        "/sys/class/devfreq/dmc/cur_freq": "2112000000",
+        "/sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq": "2256000",
+        "/sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq": "2256000",
+        "/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq": "1800000"
+      },
+      "generated_ids": [
+        1544,
+        59324
+      ],
+      "first_token_ms": 13474.923017987749,
+      "prefill_tps": 9.499126624258416,
+      "decode_tps": 0.16051645813435533,
+      "prefill_submits": 1182,
+      "decode_submits": 438,
+      "clocks_after": {
+        "/sys/class/devfreq/fdab0000.npu/cur_freq": "1000000000",
+        "/sys/class/devfreq/fb000000.gpu/cur_freq": "1000000000",
+        "/sys/class/devfreq/dmc/cur_freq": "2112000000",
+        "/sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq": "2256000",
+        "/sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq": "2256000",
+        "/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq": "1800000"
+      },
+      "matches_stock": null,
+      "allocated_bytes": 4559208680,
+      "peak_rss_bytes": 9552461824
+    },
+    {
+      "index": 2,
+      "warmup": true,
+      "prompt_tokens": 128,
+      "clocks_before": {
+        "/sys/class/devfreq/fdab0000.npu/cur_freq": "1000000000",
+        "/sys/class/devfreq/fb000000.gpu/cur_freq": "1000000000",
+        "/sys/class/devfreq/dmc/cur_freq": "2112000000",
+        "/sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq": "2256000",
+        "/sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq": "2256000",
+        "/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq": "1800000"
+      },
+      "generated_ids": [
+        1544,
+        59324
+      ],
+      "first_token_ms": 150430.693317001,
+      "prefill_tps": 0.8508901819010232,
+      "decode_tps": 0.051944014807952035,
+      "prefill_submits": 1182,
+      "decode_submits": 438,
+      "clocks_after": {
+        "/sys/class/devfreq/fdab0000.npu/cur_freq": "1000000000",
+        "/sys/class/devfreq/fb000000.gpu/cur_freq": "1000000000",
+        "/sys/class/devfreq/dmc/cur_freq": "2112000000",
+        "/sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq": "2256000",
+        "/sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq": "2256000",
+        "/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq": "1800000"
+      },
+      "matches_stock": null,
+      "allocated_bytes": 4559210728,
+      "peak_rss_bytes": 9552461824
+    },
+    {
+      "index": 3,
+      "warmup": false,
+      "prompt_tokens": 128,
+      "clocks_before": {
+        "/sys/class/devfreq/fdab0000.npu/cur_freq": "1000000000",
+        "/sys/class/devfreq/fb000000.gpu/cur_freq": "1000000000",
+        "/sys/class/devfreq/dmc/cur_freq": "2112000000",
+        "/sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq": "2256000",
+        "/sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq": "2256000",
+        "/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq": "1800000"
+      },
+      "generated_ids": [
+        1544,
+        59324
+      ],
+      "first_token_ms": 1305.369995010551,
+      "prefill_tps": 98.0564901056772,
+      "decode_tps": 6.020882539772867,
+      "prefill_submits": 1180,
+      "decode_submits": 312,
+      "clocks_after": {
+        "/sys/class/devfreq/fdab0000.npu/cur_freq": "1000000000",
+        "/sys/class/devfreq/fb000000.gpu/cur_freq": "1000000000",
+        "/sys/class/devfreq/dmc/cur_freq": "2112000000",
+        "/sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq": "2256000",
+        "/sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq": "2256000",
+        "/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq": "1800000"
+      },
+      "matches_stock": null,
+      "allocated_bytes": 4559210728,
+      "peak_rss_bytes": 9552461824
+    }
+  ],
   "source_sha256": {
     "tinygrad/__init__.py": "fc24d5d0df1b1a14bbee0bd2641a61ca5f34ec7d83f1b0b755adf6eb83d5c0be",
     "tinygrad/codegen/__init__.py": "b8fc262121b861659cf777d19544138e5a4d9582c5277dd6f93e914e30423727",
@@ -517,5 +650,642 @@
     "tinygrad/viz/serve.py": "77c9b2341762caedaa8e6204bec29b95605119400373c5029480127115fa6d87",
     "extra/rockchip/benchmark_inference.py": "117b465f9057dc3362520f915b2eafd95cece1f8955e73a386286486660c8009"
   },
-  "npu_prefill_attention": false
+  "npu_prefill_attention": false,
+  "gpu_kernels": null,
+  "chunk_size": 128,
+  "requested_chunk_size": 128,
+  "recurrent_model": false,
+  "cpu_recurrent_blocks": 0,
+  "warmup_tokens": null,
+  "model_reused": false,
+  "load_seconds": 5.647284195991233,
+  "gguf_loading": {
+    "streamed": false,
+    "resident_fp16": true,
+    "devices": [
+      "CPU"
+    ],
+    "bounded_layout_conversions": false,
+    "mapped_cpu": true
+  },
+  "placement": {
+    "layers": 435,
+    "scaled_layers": 0,
+    "fused_groups": 62,
+    "tile_columns": 24384,
+    "cpu_shortconv_weight_tensors": 0,
+    "cpu_rwkv_weight_tensors": 0,
+    "fused_recurrent_projection_blocks": 0,
+    "shared_host_pool": false,
+    "shared_host_pool_requested": false,
+    "cpu_preparation_pool_requested": false,
+    "cpu_decode_preparation_pool_requested": false,
+    "cpu_preparation_programs": [],
+    "cpu_static_projections": 0,
+    "cpu_static_row_block": null,
+    "cpu_exact_rows": false,
+    "cpu_sparse_lookup": false,
+    "cpu_exact_preparation_sources": [],
+    "cpu_mla_weights": 124,
+    "cpu_mla_attention_blocks": 62,
+    "cpu_mla_projection_blocks": 62,
+    "cpu_mla_pack_once": true,
+    "cpu_mla_decode_pool": true,
+    "cpu_mla_projection_packed_weight_bytes": 162529280,
+    "cpu_expert_layers": 0,
+    "npu_expert_blocks": 0,
+    "npu_expert_packed_weight_bytes": 0,
+    "npu_mla_projection_blocks": 0,
+    "npu_mla_prefill": false,
+    "npu_mla_decode": false,
+    "npu_mla_projection_phase_split": false,
+    "npu_mla_projection_precision": null,
+    "npu_mla_projection_selection": null,
+    "npu_mla_packed_weight_bytes": 0,
+    "cpu_softcap": false,
+    "cpu_gelu_blocks": 0,
+    "cpu_erf_gelu_blocks": 0,
+    "fused_gelu_ffn_blocks": 0,
+    "fused_gelu_sdk_prefill_blocks": 0,
+    "fused_gelu_decode_blocks": 0,
+    "fused_erf_gelu_ffn_blocks": 0,
+    "fused_erf_gelu_decode_blocks": 0,
+    "fused_swiglu_ffn_blocks": 62,
+    "fused_swiglu_decode_blocks": 62,
+    "share_projection_weights": true,
+    "shared_projection_layers": 124,
+    "packed_weight_bytes": 3992289280,
+    "k_split_layers": 0,
+    "grouped_split_layers": 0,
+    "batch_prefill": false,
+    "cpu_attention_blocks": 0,
+    "cpu_head_gate_blocks": 0,
+    "npu_prefill_attention_blocks": 0,
+    "cpu_recurrent_scan": false,
+    "cpu_recurrent_blocks": 0,
+    "cpu_gdn_direct_decode": false,
+    "cpu_recurrent_pool": false,
+    "packed_attention_blocks": 0,
+    "cpu_fp16_qk": false,
+    "cpu_int8_qk": false,
+    "precision": "int8",
+    "cpu_pool": true,
+    "host_event_wait": true,
+    "cpu_prefill_pool": true,
+    "cpu_fast_softmax": true,
+    "cache_cleaning": true,
+    "wake_helper": true,
+    "native_replay": true,
+    "fused_ffn_blocks": 62,
+    "prepared_qkv_blocks": 0,
+    "cpu_norms": 125,
+    "decode_layers": 435,
+    "prefill_layers": 435,
+    "decisions": [],
+    "cpu_preparation_cache_trim_bytes": 807066432
+  },
+  "cpu_mla_weights_prepared": 124,
+  "cpu_mla_attention_blocks": 62,
+  "cpu_mla_causal_work": true,
+  "prepare_seconds": 49.91182717800257,
+  "grouped_mla_precision": null,
+  "npu_resident_bytes_after_prepare": {
+    "ROCKCHIP": 3190620160,
+    "ROCKCHIP:1": 801669120
+  },
+  "captured_calls": {
+    "prefill": {
+      "PROGRAM:CPU": 3361,
+      "STORE:CPU": 1058,
+      "PROGRAM:ROCKCHIP": 1028,
+      "STORE:ROCKCHIP": 1028,
+      "PROGRAM:ROCKCHIP:1": 154,
+      "STORE:ROCKCHIP:1": 154
+    },
+    "decode": {
+      "PROGRAM:CPU": 2246,
+      "STORE:CPU": 438,
+      "PROGRAM:ROCKCHIP": 364,
+      "STORE:ROCKCHIP": 364,
+      "PROGRAM:ROCKCHIP:1": 74,
+      "STORE:ROCKCHIP:1": 74
+    }
+  },
+  "native_execution": {
+    "prefill": {
+      "runs": 1,
+      "reason": null,
+      "direct_inputs": 563,
+      "borrowed_outputs": 371,
+      "borrow_outputs_enabled": true,
+      "profile": [
+        {
+          "name": "ROCKCHIP:rockchip_int8_64_12288_2560",
+          "ms": 177.154598,
+          "calls": 104
+        },
+        {
+          "name": "ROCKCHIP:rockchip_grouped_40_128_64_256_3_row",
+          "ms": 93.903501,
+          "calls": 124
+        },
+        {
+          "name": "CPU:mla_npu_softmax_pack",
+          "ms": 87.204585,
+          "calls": 62
+        },
+        {
+          "name": "COPY:ROCKCHIP->CPU",
+          "ms": 80.970568,
+          "calls": 1028
+        },
+        {
+          "name": "CPU:rockchip_int8_swiglu_pack",
+          "ms": 77.008048,
+          "calls": 62
+        },
+        {
+          "name": "ROCKCHIP:rockchip_int8_64_2560_4096",
+          "ms": 68.802986,
+          "calls": 104
+        },
+        {
+          "name": "COPY:CPU->ROCKCHIP",
+          "ms": 66.044457,
+          "calls": 954
+        },
+        {
+          "name": "CPU:rockchip_quantize",
+          "ms": 57.320495,
+          "calls": 562
+        },
+        {
+          "name": "CPU:rockchip_dequantize",
+          "ms": 40.07185,
+          "calls": 376
+        },
+        {
+          "name": "ROCKCHIP:rockchip_int8_64_2560_2560",
+          "ms": 37.321187,
+          "calls": 104
+        },
+        {
+          "name": "CPU:E_28toks2A256029",
+          "ms": 35.576169,
+          "calls": 123
+        },
+        {
+          "name": "ROCKCHIP:rockchip_int8_64_2560_2304",
+          "ms": 34.463184,
+          "calls": 104
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_64_12288_2560",
+          "ms": 33.760855,
+          "calls": 20
+        },
+        {
+          "name": "ROCKCHIP:rockchip_grouped_40_128_128_96_3_dynamic_row",
+          "ms": 32.784949,
+          "calls": 62
+        },
+        {
+          "name": "ROCKCHIP:rockchip_grouped_40_128_64_128_3_dynamic_row",
+          "ms": 25.061135,
+          "calls": 62
+        },
+        {
+          "name": "CPU:mla_npu_pack_v",
+          "ms": 23.691188,
+          "calls": 62
+        },
+        {
+          "name": "CPU:mla_npu_unpack_context",
+          "ms": 20.826193,
+          "calls": 62
+        },
+        {
+          "name": "ROCKCHIP:rockchip_int8_128_3840_768",
+          "ms": 20.720316,
+          "calls": 52
+        },
+        {
+          "name": "CPU:E_81920_4",
+          "ms": 18.832091,
+          "calls": 186
+        },
+        {
+          "name": "CPU:mla_npu_expand_lhs",
+          "ms": 18.453219,
+          "calls": 62
+        },
+        {
+          "name": "CPU:rockchip_cpu_rmsnorm",
+          "ms": 17.663979,
+          "calls": 125
+        },
+        {
+          "name": "ROCKCHIP:rockchip_int8_64_768_2560",
+          "ms": 17.621978,
+          "calls": 104
+        },
+        {
+          "name": "CPU:E_160_8_16_8_4",
+          "ms": 16.280623,
+          "calls": 124
+        },
+        {
+          "name": "CPU:rockchip_mla_query_head_entry",
+          "ms": 16.171833,
+          "calls": 62
+        },
+        {
+          "name": "CPU:E_128_640_4",
+          "ms": 14.432061,
+          "calls": 124
+        },
+        {
+          "name": "ROCKCHIP:rockchip_int8_64_512_2560",
+          "ms": 13.932146,
+          "calls": 104
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_64_2560_4096",
+          "ms": 13.227786,
+          "calls": 20
+        },
+        {
+          "name": "CPU:E_163840_4",
+          "ms": 11.944176,
+          "calls": 62
+        },
+        {
+          "name": "CPU:E_40960_4",
+          "ms": 11.628602,
+          "calls": 248
+        },
+        {
+          "name": "COPY:ROCKCHIP:1->CPU",
+          "ms": 11.584271,
+          "calls": 154
+        },
+        {
+          "name": "ROCKCHIP:rockchip_int8_64_288_2560",
+          "ms": 11.394981,
+          "calls": 104
+        },
+        {
+          "name": "CPU:mla_npu_pack_k",
+          "ms": 10.755652,
+          "calls": 62
+        },
+        {
+          "name": "CPU:E_32_256_4_3",
+          "ms": 10.16591,
+          "calls": 62
+        },
+        {
+          "name": "CPU:E_128_960_4",
+          "ms": 9.290051,
+          "calls": 62
+        },
+        {
+          "name": "CPU:mla_npu_pack_query",
+          "ms": 7.323358,
+          "calls": 62
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_64_2560_2560",
+          "ms": 7.23703,
+          "calls": 20
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_64_2560_2304",
+          "ms": 6.681706,
+          "calls": 20
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_1_24384_2560",
+          "ms": 5.848717,
+          "calls": 3
+        },
+        {
+          "name": "CPU:r_toks_192_4",
+          "ms": 5.391684,
+          "calls": 62
+        },
+        {
+          "name": "CPU:E_64_640_4",
+          "ms": 5.0866,
+          "calls": 124
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_128_3840_768",
+          "ms": 4.249236,
+          "calls": 10
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_64_768_2560",
+          "ms": 3.53612,
+          "calls": 20
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_64_512_2560",
+          "ms": 2.677466,
+          "calls": 20
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_64_288_2560",
+          "ms": 2.204389,
+          "calls": 20
+        },
+        {
+          "name": "CPU:E_32_64_4_4",
+          "ms": 2.146354,
+          "calls": 62
+        },
+        {
+          "name": "COPY:CPU->ROCKCHIP:1",
+          "ms": 1.908065,
+          "calls": 104
+        },
+        {
+          "name": "CPU:r_toks_64_4",
+          "ms": 1.717603,
+          "calls": 62
+        },
+        {
+          "name": "CPU:E_128_16_2",
+          "ms": 0.521787,
+          "calls": 62
+        },
+        {
+          "name": "CPU:E_toks_80_8_4",
+          "ms": 0.381496,
+          "calls": 1
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_1_320_2560",
+          "ms": 0.044624,
+          "calls": 1
+        },
+        {
+          "name": "CPU:E_18362_4",
+          "ms": 0.044333,
+          "calls": 1
+        },
+        {
+          "name": "CPU:E_16_4",
+          "ms": 0.042876,
+          "calls": 186
+        },
+        {
+          "name": "CPU:E",
+          "ms": 0.033537,
+          "calls": 248
+        },
+        {
+          "name": "CPU:gpt2_argmax",
+          "ms": 0.025666,
+          "calls": 1
+        },
+        {
+          "name": "CPU:E_640_4",
+          "ms": 0.002041,
+          "calls": 2
+        }
+      ]
+    },
+    "decode": {
+      "runs": 1,
+      "reason": null,
+      "direct_inputs": 66,
+      "borrowed_outputs": 188,
+      "borrow_outputs_enabled": true,
+      "profile": [
+        {
+          "name": "ROCKCHIP:rockchip_int8_1_12800_2560",
+          "ms": 53.876552,
+          "calls": 52
+        },
+        {
+          "name": "ROCKCHIP:rockchip_int8_1_2560_2304",
+          "ms": 30.51086,
+          "calls": 52
+        },
+        {
+          "name": "ROCKCHIP:rockchip_int8_1_2560_2560",
+          "ms": 11.608765,
+          "calls": 52
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_1_12800_2560",
+          "ms": 10.358701,
+          "calls": 10
+        },
+        {
+          "name": "CPU:rockchip_cpu_mla_projection",
+          "ms": 7.555824,
+          "calls": 124
+        },
+        {
+          "name": "CPU:rockchip_cpu_mla_qk",
+          "ms": 7.529276,
+          "calls": 62
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_1_24384_2560",
+          "ms": 5.893632,
+          "calls": 3
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_1_2560_2304",
+          "ms": 5.87351,
+          "calls": 10
+        },
+        {
+          "name": "ROCKCHIP:rockchip_int8_1_3840_768",
+          "ms": 5.783092,
+          "calls": 52
+        },
+        {
+          "name": "ROCKCHIP:rockchip_int8_1_288_2560",
+          "ms": 5.504847,
+          "calls": 52
+        },
+        {
+          "name": "CPU:rockchip_cpu_mla_pv",
+          "ms": 3.869784,
+          "calls": 62
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_1_2560_2560",
+          "ms": 2.23618,
+          "calls": 10
+        },
+        {
+          "name": "CPU:rockchip_int8_swiglu_pack",
+          "ms": 2.049224,
+          "calls": 62
+        },
+        {
+          "name": "CPU:rockchip_norm_quantize_decode",
+          "ms": 1.320936,
+          "calls": 186
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_1_3840_768",
+          "ms": 1.110068,
+          "calls": 10
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_1_288_2560",
+          "ms": 1.084402,
+          "calls": 10
+        },
+        {
+          "name": "CPU:rockchip_cpu_mla_softmax",
+          "ms": 0.767659,
+          "calls": 62
+        },
+        {
+          "name": "COPY:ROCKCHIP->CPU",
+          "ms": 0.475412,
+          "calls": 364
+        },
+        {
+          "name": "CPU:rockchip_dequantize",
+          "ms": 0.41999,
+          "calls": 252
+        },
+        {
+          "name": "CPU:rockchip_quantize",
+          "ms": 0.32666,
+          "calls": 128
+        },
+        {
+          "name": "CPU:rockchip_ffn_down_merge_parts",
+          "ms": 0.233618,
+          "calls": 62
+        },
+        {
+          "name": "CPU:E_192_4",
+          "ms": 0.223996,
+          "calls": 62
+        },
+        {
+          "name": "COPY:CPU->ROCKCHIP",
+          "ms": 0.194249,
+          "calls": 364
+        },
+        {
+          "name": "CPU:E_640_4",
+          "ms": 0.182297,
+          "calls": 187
+        },
+        {
+          "name": "COPY:ROCKCHIP:1->CPU",
+          "ms": 0.137371,
+          "calls": 74
+        },
+        {
+          "name": "CPU:E_80_32_2_4",
+          "ms": 0.083124,
+          "calls": 1
+        },
+        {
+          "name": "CPU:E_9_16_2",
+          "ms": 0.077576,
+          "calls": 62
+        },
+        {
+          "name": "CPU:r_192_4",
+          "ms": 0.051916,
+          "calls": 62
+        },
+        {
+          "name": "CPU:E_1040_4",
+          "ms": 0.046662,
+          "calls": 62
+        },
+        {
+          "name": "CPU:E_18362_4",
+          "ms": 0.044041,
+          "calls": 1
+        },
+        {
+          "name": "COPY:CPU->ROCKCHIP:1",
+          "ms": 0.039079,
+          "calls": 74
+        },
+        {
+          "name": "CPU:E_40_16_4",
+          "ms": 0.033548,
+          "calls": 62
+        },
+        {
+          "name": "CPU:E_40_16_2",
+          "ms": 0.029456,
+          "calls": 62
+        },
+        {
+          "name": "CPU:E",
+          "ms": 0.026545,
+          "calls": 558
+        },
+        {
+          "name": "CPU:gpt2_argmax",
+          "ms": 0.025958,
+          "calls": 1
+        },
+        {
+          "name": "CPU:r_64_4",
+          "ms": 0.018381,
+          "calls": 62
+        },
+        {
+          "name": "CPU:E_592_4",
+          "ms": 0.015461,
+          "calls": 62
+        },
+        {
+          "name": "CPU:r_640_4_8",
+          "ms": 0.007875,
+          "calls": 1
+        },
+        {
+          "name": "CPU:rockchip_cpu_rmsnorm",
+          "ms": 0.005541,
+          "calls": 1
+        },
+        {
+          "name": "ROCKCHIP:rockchip_int8_1_768_2560",
+          "ms": 0.003499,
+          "calls": 52
+        },
+        {
+          "name": "ROCKCHIP:rockchip_int8_1_2560_4096",
+          "ms": 0.002042,
+          "calls": 52
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_1_2560_4096",
+          "ms": 0.000291,
+          "calls": 10
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_1_768_2560",
+          "ms": 0.0,
+          "calls": 10
+        },
+        {
+          "name": "ROCKCHIP:1:rockchip_int8_1_320_2560",
+          "ms": 0.0,
+          "calls": 1
+        }
+      ]
+    }
+  },
+  "median_decode_tps": 6.020882539772867,
+  "median_first_token_ms": 1305.369995010551
 }
