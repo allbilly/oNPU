@@ -508,6 +508,18 @@ changes the FP32-arm logits (guards the `mark_zero_tail`/`_zeroed` recovery inte
 exclude `tier2/files/__pycache__` and `.ruff_cache` from the staged delivery (hygiene; not in
 the hashed files).
 
+**Corrected bundle/manifest hashes recorded (17:48):** `GATE_BUNDLE.md f3f8a2f5...`
+(capture provenance `a87ef7d9...`, lineage `254eb78f -> 0d48850d -> a87ef7d9`, warmup-hook bug,
+in-flight-reference consequence and both normalize/rerun options), `MANIFEST.md 169dc0ab...`,
+`manifest.json 7e1eb0c8...` (gate_status content verified: two harness bugs, lineage, block
+conditions). Runtime set still FINAL/frozen 12/12, `dd00c63...`/`dce81c87...` unchanged.
+**Normalization helper added** (`verify/normalize_capture.py`, sha256 `fd01dfe9...`,
+self-tested): if `ref_fp32.npz` has `2*tokens` rows it requires the warmup and measured halves
+to be bit-identical, then writes the last `--tokens` rows + the measured-trial ids and prints
+input/output sha256 for the log (rc 0); if the halves differ it refuses (rc 2) and the arm must
+be rerun with `capture_logits.py a87ef7d9...`. Command:
+`normalize_capture.py --npz /tmp/minicpm/gate2/ref_fp32.npz --report /tmp/minicpm/gate2/ref.report.json --tokens 64 --out /tmp/minicpm/gate2/ref_fp32.norm.npz`.
+
 **Second capture-harness bug found while the retry is live (17:46): warmup rows pollute the
 npz.** With the fixed `--warmups 1` default the benchmark runs one warmup trial before the
 measured trial, and the greedy hook fires for every generate call, so the old save path
