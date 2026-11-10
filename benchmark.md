@@ -51,9 +51,10 @@ every arm started at 55 °C, all 64 ids bit-exact, gate checker PASS):
 
 spread 1.0191–1.0686 (sd 0.0249; RKLLM's lowest run 5.633 is its own drift — against
 its usual 5.79–5.83 the ratio is ~+4%), decode gap **−5.5 ms/token**, 312
-submits/token (from 438). Prefill: qk+exact-softmax fusion (`ONPU_MLA_QK_SOFTMAX=1`,
-bit-exact) cut TTFT 1850.5 → 1799.5 ms (−2.8%); trajectory 2407 → 1799 ms, still
-~−18% behind the recorded RKLLM 1461.6 ms. Trajectory: recorded 5.3807 tok/s (Nov-6) -> 5.87 at 1 GHz (parity) ->
+submits/token (from 438). Prefill: the attention fusions (`ONPU_MLA_QK_SOFTMAX=1`
+and `ONPU_MLA_FUSED_ATTN=1`, both bit-exact — the latter gated on the 64 generated
+ids matching the recorded reference) cut TTFT 1850.5 → 1799.5 → ~1706 ms;
+trajectory 2407 → 1706 ms, still ~−14% behind the recorded RKLLM 1461.6 ms. Trajectory: recorded 5.3807 tok/s (Nov-6) -> 5.87 at 1 GHz (parity) ->
 **6.02 (win)**.
 
 Updated target table:
@@ -62,16 +63,17 @@ Updated target table:
 |---|---:|---:|---|
 | LFM2.5-VL 450M | 103.70 ms / 54.58 tok/s | 70.13 ms / 67.59 tok/s | oNPU wins both |
 | ChatGLM3-6B | 1372.5 ms prefill / 5.0630 decode | **1261.5 ms prefill / 5.1212 decode** | prefill 1.09x, **decode 1.0115x (soak-v18)** |
-| MiniCPM3-4B | 1461.6 ms / 5.8260 tok/s | **1799.5 ms** / **6.0195 tok/s** | **decode 1.0389x (win)**; prefill 0.81x (open, TTFT −2.8% via the qk+softmax fusion) |
+| MiniCPM3-4B | 1461.6 ms / 5.8260 tok/s | **~1706 ms** / **6.0195 tok/s** | **decode 1.0389x (win)**; prefill 0.86x (open, TTFT −7.8% via the full attention fusion) |
 
-What remains: **MiniCPM3-4B prefill** (~−18% TTFT; 1799.5 ms vs the recorded
+What remains: **MiniCPM3-4B prefill** (~−14% TTFT; ~1706 ms vs the recorded
 RKLLM 1461.6). The earlier "NPU-floor" claim was **corrected**: the recorded
 budget came from a non-native 32-second profile, and on the current stack the
 native prefill NPU phase is only ~462 ms and is host-bound (CPU MLA
 qk+softmax 346 + pv 292 + projection 256 + other host ~430 + copies; NPU tiling
 empirically at a local optimum — a bit-exact 128-row K-split variant measured
-150 ms *slower*). The qk+exact-softmax fusion (`ONPU_MLA_QK_SOFTMAX=1`, bit-exact)
-already cut TTFT 1850 → 1799.5 ms; the ranked residual plan is in
+150 ms *slower*). The attention fusion (`ONPU_MLA_QK_SOFTMAX=1` then `ONPU_MLA_FUSED_ATTN=1`,
+bit-exact) cut TTFT 1850 → 1799.5 → ~1706 ms (trajectory from the recorded
+2407 ms); the ranked residual plan is in
 `analysis/minicpm3/prefill/PREFILL_DECOMPOSITION_CURRENT.md` (fuse pv into the
 same kernel, E_* layout folding ~140 ms, padded-score-stride ~-50 ms).
 

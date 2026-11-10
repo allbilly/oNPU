@@ -80,3 +80,25 @@ New ranking of the remaining host work (TTFT ~1799 vs local RKLLM ~1450-1500):
 3. padded-score/probability stride reduction (tail traffic ~1.3 GB/prefill).
 qk compute itself is now closer to its ~164 ms FMA floor; pv (292 ms) is the
 next compute item.
+
+## Update (2026-11-10, round 10): full attention fusion (ONPU_MLA_FUSED_ATTN=1)
+
+The weighted value is now fused into the same prefill kernel: the padded
+probability matrix (13 MB padded, 2.6 MB used) is never written or read either,
+and the attention pair collapses into one label. The weighted-value row math is
+shared: the reference pv kernel and the fused kernel call the same noinline
+`mla_pv_row4` helper, so the FP order is identical by construction.
+
+Measured (prefill probe, bit-exact: 64/64 generated ids match the recorded
+reference; decode unchanged):
+- attention pair: qk+softmax 346.5 + pv 292.3 = 638.8 ms -> **553.0 ms** (-85.8)
+- TTFT: 1799.5/1799.3 -> **1699.8/1712.4 ms (-5.2%)**
+- prefill trajectory: 2407 recorded -> 2300 -> 1911 -> 1850 -> 1799 -> **1706 ms**
+
+Remaining host work (~1706 vs local RKLLM ~1461.6; need ~-245 ms):
+1. E_* layout folding (~140 ms measured: q_nope pad copy 27, residual f16->f32
+   casts 36, rope rotations 58, misc 36),
+2. the residual other-host items (swiglu pack 76, quantize 57, dequantize 39,
+   copies ~50, rmsnorm 16),
+3. padded-score/probability tail traffic in the remaining buffers,
+4. NPU phase 462 ms (needs SDK tiling; K-split empirically rejected).

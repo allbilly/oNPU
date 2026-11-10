@@ -1,7 +1,7 @@
 From 582b2564999435ce3e6ac91aa8d482524efff5e4 Mon Sep 17 00:00:00 2001
 From: lead <lead@local>
 Date: Tue, 10 Nov 2026 05:14:51 +0800
-Subject: [PATCH 10/16] docs(agents): session-3 status - ChatGLM3-6B decode
+Subject: [PATCH 10/18] docs(agents): session-3 status - ChatGLM3-6B decode
  qualified, MiniCPM3-4B remaining
 
 Replace the stale RKLLM benchmark section (which still said ChatGLM decode was

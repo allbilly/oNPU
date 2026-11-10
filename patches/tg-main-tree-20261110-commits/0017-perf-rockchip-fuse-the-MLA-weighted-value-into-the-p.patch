@@ -1,0 +1,339 @@
+From 267a87d79ca912b771a7db74221805489c60e595 Mon Sep 17 00:00:00 2001
+From: lead <lead@local>
+Date: Tue, 10 Nov 2026 11:51:34 +0800
+Subject: [PATCH 17/18] perf(rockchip): fuse the MLA weighted value into the
+ prefill attention kernel
+
+ONPU_MLA_FUSED_ATTN=1 extends the prefill fusion one step further: the same kernel
+that computes the scores and the exact softmax now also applies the weighted
+value, so the padded probability matrix (13 MB: 40 heads x 128 rows x 639 stride,
+only 2.6 MB used) is never written or read either. The weighted-value row math is
+not duplicated: the reference pv kernel and the fused kernel both call the new
+shared noinline mla_pv_row4 helper, so the four-head, ascending-key accumulation,
+the causal zero-tail shortcut and the signed-zero/non-finite tail guard are the
+identical floating-point code.
+
+Measured (prefill probe): the attention pair drops from qk+softmax 346.5 + pv
+292.3 = 638.8 ms to 553.0 ms (-85.8), TTFT 1799.5/1799.3 -> 1699.8/1712.4 ms
+(-5.2%). Bit-exactness gated on hardware: the 64 generated ids are identical to
+the recorded reference; decode is unchanged (fusion requires capacity>1). The
+CPU-side comparison uses the generic softmax fallback in the test harness and is
+therefore not the gate for this path.
+---
+ tinygrad/llm/kernels/rockchip_mla_attention.c | 124 +++++++++++-------
+ .../llm/kernels/rockchip_mla_attention.py     |  42 +++++-
+ tinygrad/llm/model.py                         |  26 ++--
+ 3 files changed, 132 insertions(+), 60 deletions(-)
+
+diff --git a/tinygrad/llm/kernels/rockchip_mla_attention.c b/tinygrad/llm/kernels/rockchip_mla_attention.c
+index 5308156c7..8fd844e60 100644
+--- a/tinygrad/llm/kernels/rockchip_mla_attention.c
++++ b/tinygrad/llm/kernels/rockchip_mla_attention.c
+@@ -13,6 +13,7 @@ typedef struct {
+   float scale;
+   int done[4];
+   int causal_safe;
++  int fused_pv;
+ } MLAWork;
+ 
+ /* Restrict the shortcut to a range that cannot overflow a width<=512 dot
+@@ -355,6 +356,43 @@ static void mla_pv_single_rows(MLAWork *w,int head) {
+     }
+   }
+ }
++/* One shared implementation of the four-head weighted-value row: both the
++   reference pv kernel and the fused qk+softmax+value kernel call it, so the
++   floating-point operation order is identical by construction. */
++static __attribute__((noinline)) void mla_pv_row4(MLAWork *w,const float *p0,const float *p1,
++    const float *p2,const float *p3,float *o0,float *o1,float *o2,float *o3,int row) {
++  const int total=w->start+w->rows;
++  int end=total;
++  if(w->causal_safe&&w->start+row+1<total) {
++    int candidate=w->start+row+1,zero_tail=1;
++    for(int key=candidate;key<total&&zero_tail;key++) {
++      if(p0[key]!=0.0f||p1[key]!=0.0f||p2[key]!=0.0f||p3[key]!=0.0f)zero_tail=0;
++    }
++    if(zero_tail)end=candidate;
++  }
++  for(int c=0;c<w->values;c+=4) {
++    M4 a0={0,0,0,0},a1={0,0,0,0},a2={0,0,0,0},a3={0,0,0,0};
++    for(int key=0;key<end;key++) {
++      M4 value=*(const M4*)(w->cache+(size_t)key*w->width+c);
++      float p;M4 b;
++      p=p0[key];b=(M4){p,p,p,p};a0=a0+b*value;
++      p=p1[key];b=(M4){p,p,p,p};a1=a1+b*value;
++      p=p2[key];b=(M4){p,p,p,p};a2=a2+b*value;
++      p=p3[key];b=(M4){p,p,p,p};a3=a3+b*value;
++    }
++    if(end<total&&(mla_tail_needed(a0)||mla_tail_needed(a1)||mla_tail_needed(a2)||mla_tail_needed(a3))) {
++      for(int key=end;key<total;key++) {
++        M4 value=*(const M4*)(w->cache+(size_t)key*w->width+c);
++        float p;M4 b;
++        p=p0[key];b=(M4){p,p,p,p};a0=a0+b*value;
++        p=p1[key];b=(M4){p,p,p,p};a1=a1+b*value;
++        p=p2[key];b=(M4){p,p,p,p};a2=a2+b*value;
++        p=p3[key];b=(M4){p,p,p,p};a3=a3+b*value;
++      }
++    }
++    *(M4*)(o0+c)=a0;*(M4*)(o1+c)=a1;*(M4*)(o2+c)=a2;*(M4*)(o3+c)=a3;
++  }
++}
+ static void mla_pv_part_hb_rows(MLAWork *w,int group,int groups) {
+   const int HB=MLA_HB;const int total=w->start+w->rows;
+   const int nblocks=(w->heads+HB-1)/HB;
+@@ -369,42 +407,9 @@ static void mla_pv_part_hb_rows(MLAWork *w,int group,int groups) {
+     float *oh1=w->out+(size_t)(hb+1)*w->capacity*w->values;
+     float *oh2=w->out+(size_t)(hb+2)*w->capacity*w->values;
+     float *oh3=w->out+(size_t)(hb+3)*w->capacity*w->values;
+-    for(int row=0;row<w->rows;row++) {
+-      const float *p0=ph0+(size_t)row*w->stride,*p1=ph1+(size_t)row*w->stride;
+-      const float *p2=ph2+(size_t)row*w->stride,*p3=ph3+(size_t)row*w->stride;
+-      float *o0=oh0+(size_t)row*w->values,*o1=oh1+(size_t)row*w->values;
+-      float *o2=oh2+(size_t)row*w->values,*o3=oh3+(size_t)row*w->values;
+-      int end=total;
+-      if(w->causal_safe&&w->start+row+1<total) {
+-        int candidate=w->start+row+1,zero_tail=1;
+-        for(int key=candidate;key<total&&zero_tail;key++) {
+-          if(p0[key]!=0.0f||p1[key]!=0.0f||p2[key]!=0.0f||p3[key]!=0.0f)zero_tail=0;
+-        }
+-        if(zero_tail)end=candidate;
+-      }
+-      for(int c=0;c<w->values;c+=4) {
+-        M4 a0={0,0,0,0},a1={0,0,0,0},a2={0,0,0,0},a3={0,0,0,0};
+-        for(int key=0;key<end;key++) {
+-          M4 value=*(const M4*)(w->cache+(size_t)key*w->width+c);
+-          float p;M4 b;
+-          p=p0[key];b=(M4){p,p,p,p};a0=a0+b*value;
+-          p=p1[key];b=(M4){p,p,p,p};a1=a1+b*value;
+-          p=p2[key];b=(M4){p,p,p,p};a2=a2+b*value;
+-          p=p3[key];b=(M4){p,p,p,p};a3=a3+b*value;
+-        }
+-        if(end<total&&(mla_tail_needed(a0)||mla_tail_needed(a1)||mla_tail_needed(a2)||mla_tail_needed(a3))) {
+-          for(int key=end;key<total;key++) {
+-            M4 value=*(const M4*)(w->cache+(size_t)key*w->width+c);
+-            float p;M4 b;
+-            p=p0[key];b=(M4){p,p,p,p};a0=a0+b*value;
+-            p=p1[key];b=(M4){p,p,p,p};a1=a1+b*value;
+-            p=p2[key];b=(M4){p,p,p,p};a2=a2+b*value;
+-            p=p3[key];b=(M4){p,p,p,p};a3=a3+b*value;
+-          }
+-        }
+-        *(M4*)(o0+c)=a0;*(M4*)(o1+c)=a1;*(M4*)(o2+c)=a2;*(M4*)(o3+c)=a3;
+-      }
+-    }
++    for(int row=0;row<w->rows;row++) mla_pv_row4(w,
++      ph0+(size_t)row*w->stride,ph1+(size_t)row*w->stride,ph2+(size_t)row*w->stride,ph3+(size_t)row*w->stride,
++      oh0+(size_t)row*w->values,oh1+(size_t)row*w->values,oh2+(size_t)row*w->values,oh3+(size_t)row*w->values,row);
+   }
+ }
+ static void mla_pv_part_hb(MLAWork *w,int group,int groups) {
+@@ -456,7 +461,7 @@ static void mla_pv_part_hb(MLAWork *w,int group,int groups) {
+    accumulation (causal end, ascending c), the -inf causal mask, the sequential
+    max/sum and the vector exp2 polynomial are reproduced exactly, so the
+    probabilities are bit-identical to running the two reference kernels. */
+-static void mla_qk_softmax_part(MLAWork *w,int group,int groups) {
++static void mla_qk_softmax_part(MLAWork *w,int group,int groups,int pv) {
+   const int total=w->start+w->rows;
+   const int pstride=((w->context+15)&~15)+4;
+   float sc[4][1024];
+@@ -520,7 +525,6 @@ static void mla_qk_softmax_part(MLAWork *w,int group,int groups) {
+       }
+       for(int key=(end+15)&~15;key<total;key++)for(int h=0;h<nh;h++)sc[h][key]=-__builtin_inff();
+       for(int h=0;h<nh;h++) {
+-        float *out=w->out+((size_t)(hb+h)*w->capacity+row)*w->stride;
+         float maximum=-__builtin_inff();
+         for(int k=0;k<total;k++)if(maximum<sc[h][k])maximum=sc[h][k];
+         float sum=0.0f;
+@@ -529,16 +533,45 @@ static void mla_qk_softmax_part(MLAWork *w,int group,int groups) {
+           float4 x={sc[h][k],sc[h][k+1],sc[h][k+2],sc[h][k+3]};
+           x=(x-(float4)maximum)*(float4)1.4426950216293335f;
+           float4 e=rockchip_exp2_vector(x);
+-          out[k]=e[0];out[k+1]=e[1];out[k+2]=e[2];out[k+3]=e[3];
++          sc[h][k]=e[0];sc[h][k+1]=e[1];sc[h][k+2]=e[2];sc[h][k+3]=e[3];
+           sum+=e[0];sum+=e[1];sum+=e[2];sum+=e[3];
+         }
+         for(;k<total;k++) {
+           float x=(sc[h][k]-maximum)*1.4426950216293335f;
+           float4 e4=rockchip_exp2_vector((float4){x,x,x,x});
+-          out[k]=e4[0];sum+=e4[0];
++          sc[h][k]=e4[0];sum+=e4[0];
++        }
++        for(k=0;k<total;k++)sc[h][k]/=sum;
++        if(!pv) {
++          float *po=w->out+((size_t)(hb+h)*w->capacity+row)*w->stride;
++          for(k=0;k<total;k++)po[k]=sc[h][k];
++          for(;k<w->stride;k++)po[k]=0.0f;
++        }
++      }
++      if(pv&&nh==4) {
++        mla_pv_row4(w,sc[0],sc[1],sc[2],sc[3],
++          w->out+((size_t)(hb+0)*w->capacity+row)*w->values,
++          w->out+((size_t)(hb+1)*w->capacity+row)*w->values,
++          w->out+((size_t)(hb+2)*w->capacity+row)*w->values,
++          w->out+((size_t)(hb+3)*w->capacity+row)*w->values,row);
++      } else if(pv) {
++        for(int h=0;h<nh;h++) {
++          float *o=w->out+((size_t)(hb+h)*w->capacity+row)*w->values;
++          int pvend=total;
++          if(w->causal_safe&&w->start+row+1<total) {
++            int candidate=w->start+row+1,zero=1;
++            for(int key=candidate;key<total;key++)if(sc[h][key]!=0.0f){zero=0;break;}
++            if(zero)pvend=candidate;
++          }
++          for(int c=0;c<w->values;c+=4) {
++            M4 a={0,0,0,0};
++            for(int key=0;key<pvend;key++) {
++              M4 value=*(const M4*)(w->cache+(size_t)key*w->width+c);
++              float p=sc[h][key];a=a+(M4){p,p,p,p}*value;
++            }
++            *(M4*)(o+c)=a;
++          }
+         }
+-        for(k=0;k<total;k++)out[k]/=sum;
+-        for(;k<w->stride;k++)out[k]=0.0f;
+       }
+     }
+   }
+@@ -565,14 +598,15 @@ static void mla_pv_worker(void **args,int unused,int group) {
+ #ifdef MLA_FUSED_QK_SOFTMAX
+ static void mla_qk_softmax_worker(void **args,int unused,int group) {
+   (void)unused;MLAWork *w=args[0];if(group<0||group>=4)return;
+-  mla_qk_softmax_part(w,group,4);
++  mla_qk_softmax_part(w,group,4,w->fused_pv);
+   w->done[group]=1;
+ }
+-static void mla_execute_qk_softmax(MLAWork *w,mla_parallel_fn parallel) {
++static void mla_execute_qk_softmax(MLAWork *w,mla_parallel_fn parallel,int pv) {
+   if(w->start<0||w->rows<1||w->rows>w->capacity||w->start+w->rows>w->context)__builtin_trap();
+   w->causal_safe=MLA_CAUSAL_WORK&&w->capacity>1&&w->scale>0.0f&&w->scale<=1024.0f&&
+     mla_causal_safe_values(w->cache,(size_t)(w->start+w->rows)*w->width);
+-  if(!parallel){mla_qk_softmax_part(w,0,1);return;}
++  w->fused_pv=pv;
++  if(!parallel){mla_qk_softmax_part(w,0,1,pv);return;}
+   void *args[4]={w,0,0,0};
+   if(parallel(mla_qk_softmax_worker,args,0))__builtin_trap();
+   for(int i=0;i<4;i++)if(!w->done[i])__builtin_trap();
+diff --git a/tinygrad/llm/kernels/rockchip_mla_attention.py b/tinygrad/llm/kernels/rockchip_mla_attention.py
+index 184bce43b..59eb2c1c6 100644
+--- a/tinygrad/llm/kernels/rockchip_mla_attention.py
++++ b/tinygrad/llm/kernels/rockchip_mla_attention.py
+@@ -25,6 +25,10 @@ ONPU_MLA_HEAD_BLOCK = ContextVar('ONPU_MLA_HEAD_BLOCK',0)
+ # in a small local buffer, removing the 13 MB score write + read + memset per
+ # layer while producing bit-identical probabilities.
+ ONPU_MLA_QK_SOFTMAX = ContextVar('ONPU_MLA_QK_SOFTMAX',0)
++# Opt-in (default 0): additionally fuse the weighted value into the same prefill
++# kernel, so the probability matrix never reaches memory either (13 MB write +
++# read per layer removed). Same exact pv accumulation/shortcut/tail guard.
++ONPU_MLA_FUSED_ATTN = ContextVar('ONPU_MLA_FUSED_ATTN',0)
+ 
+ 
+ @functools.cache
+@@ -63,8 +67,8 @@ void {name}({args}) {{
+ @functools.cache
+ def _fused_program(out:UOp, inp:UOp, rope_inp:UOp, cache:UOp, start:UOp, rows:UOp, heads:int, capacity:int,
+                    context:int, width:int, rope_width:int, values:int, stride:int, scale:float, pool:int|None,
+-                   causal_work:bool=True, head_block:int=0) -> UOp:
+-  name='rockchip_cpu_mla_qk_softmax'
++                   causal_work:bool=True, head_block:int=0, pv:bool=False) -> UOp:
++  name='rockchip_cpu_mla_fused_attn' if pv else 'rockchip_cpu_mla_qk_softmax'
+   pstride=((context+15)//16*16+4)
+   scratch=('float packed['+str(width*pstride)+'] __attribute__((aligned(16)));\n'
+            '  for(int c=0;c<'+str(width)+';c++) {\n'
+@@ -80,9 +84,10 @@ def _fused_program(out:UOp, inp:UOp, rope_inp:UOp, cache:UOp, start:UOp, rows:UO
+              +float(scale).hex()+'f,{0,0,0,0}};')
+   body=('void '+name+'('+args+') {\n'
+         '  if(*start<0||*rows<1||*rows>'+str(capacity)+'||*start+*rows>'+str(context)+')__builtin_trap();\n'
+-        '  '+scratch+'\n'
++        + ('  for(unsigned long i=0;i<'+str(heads*capacity*values)+'UL;i++)out[i]=0;\n' if pv else '')
++        + '  '+scratch+'\n'
+         '  '+work_init+'\n'
+-        '  mla_execute_qk_softmax(&work,(mla_parallel_fn)'+(str(pool or 0))+'ULL);\n'
++        '  mla_execute_qk_softmax(&work,(mla_parallel_fn)'+(str(pool or 0))+'ULL,'+('1' if pv else '0')+');\n'
+         '}\n')
+   source=(f'#define MLA_CAUSAL_WORK {int(causal_work)}\n#define MLA_FP16 0\n#define MLA_HEAD_BLOCK {int(head_block)}\n#define MLA_FUSED_QK_SOFTMAX 1\n'
+           +_vector_exp2_source()+Path(__file__).with_suffix('.c').read_text()+body)
+@@ -111,6 +116,7 @@ class MLAAttention:
+     self.causal_work=bool(getenv('ONPU_MLA_CAUSAL_WORK',1))
+     self.fused_softmax=bool(ONPU_MLA_FUSED_SOFTMAX)
+     self.qk_softmax=bool(ONPU_MLA_QK_SOFTMAX) and (heads,context,width,values)==(40,512,288,256)
++    self.fused_attn=bool(ONPU_MLA_FUSED_ATTN) and (heads,context,width,values)==(40,512,288,256)
+     self._pool=lambda:pool  # Keep worker-library internals out of state-dict walks.
+ 
+   def _validate(self, x:Tensor, cache:Tensor, start:int|UOp, rope:Tensor|None=None):
+@@ -171,6 +177,34 @@ class MLAAttention:
+     logical=out.shrink(((0,1),(0,self.heads),(0,rows),(0,start+rows if qk else self.values)))
+     return mark_zero_tail(logical,out,'mla_scores' if qk else 'mla_context') if self.fused_softmax else logical
+ 
++  def query_key_softmax_value(self, query:Tensor, cache:Tensor, start:int|UOp, *, rope:Tensor|None=None) -> Tensor:
++    """Fused prefill qk + exact softmax + weighted value: returns the context the
++    three-kernel path would produce, with no score or probability buffer traffic."""
++    if not self.fused_attn:raise ValueError('Fused MLA attention is not enabled for this geometry')
++    rows,capacity=self._validate(query,cache,start,rope)
++    if capacity<2:raise ValueError('Fused MLA attention is a prefill path')
++    rope_width=0 if rope is None else rope.shape[-1]
++    assert isinstance(rope_width,int)
++    stride=self.context+capacity-1
++    dense=capacity_input(query).contiguous()
++    dense_rope=None if rope is None else capacity_input(rope).contiguous()
++    position=Tensor(start,device='CPU',dtype=dtypes.int).reshape(1).clone()
++    count=Tensor(rows,device='CPU',dtype=dtypes.int).reshape(1).clone()
++    pool=self._pool()
++    address=pool.prefill_address if pool is not None and pool.active and self.heads>=4 else None
++    head_block=int(ONPU_MLA_HEAD_BLOCK.value)
++    head_block=4 if head_block else 0
++    out=Tensor.empty(1,self.heads,capacity,self.values,device='CPU',dtype=dtypes.float)
++    if dense_rope is None:
++      full=out.custom_kernel(dense,cache,position,count,fxn=lambda o,a,k,s,n:_fused_program(
++        o,a,a,k,s,n,self.heads,capacity,self.context,self.width,0,self.values,stride,self.scale,address,
++        self.causal_work,head_block,True))[0]
++    else:
++      full=out.custom_kernel(dense,dense_rope,cache,position,count,fxn=lambda o,a,r,k,s,n:_fused_program(
++        o,a,r,k,s,n,self.heads,capacity,self.context,self.width,rope_width,self.values,stride,self.scale,address,
++        self.causal_work,head_block,True))[0]
++    return mark_zero_tail(full[:,:,:rows,:],full,'mla_fused_attn')
++
+   def softmax(self, scores:Tensor, start:int|UOp) -> Tensor:
+     if not self.fused_softmax or self.heads!=40 or self.context!=512 or self.width!=288 or self.values!=256:
+       return scores.softmax(-1)
+diff --git a/tinygrad/llm/model.py b/tinygrad/llm/model.py
+index d83463d55..f737b317b 100644
+--- a/tinygrad/llm/model.py
++++ b/tinygrad/llm/model.py
+@@ -468,19 +468,23 @@ class MLATransformerBlock(FFNBlock):
+     v = k[..., :self.config.kv_lora_rank]
+ 
+     mla = getattr(self,'cpu_mla_attention',None)
+-    fused_qk_softmax = (mla is not None and getattr(mla,'qk_softmax',False) and int(q_nope.max_shape[2])>1
+-                        and not getenv('ONPU_MLA_LEGACY_Q',0))
+-    if mla is not None and fused_qk_softmax:
+-      attn = mla.query_key_softmax(q_nope,cache,start_pos,rope=q_rope)
++    fused_prefill = (mla is not None and int(q_nope.max_shape[2])>1 and not getenv('ONPU_MLA_LEGACY_Q',0))
++    fused_attn = fused_prefill and getattr(mla,'fused_attn',False)
++    fused_qk_softmax = fused_prefill and getattr(mla,'qk_softmax',False)
++    if fused_attn:
++      context = mla.query_key_softmax_value(q_nope,cache,start_pos,rope=q_rope)
+     else:
+-      if mla is not None:
+-        if getenv('ONPU_MLA_LEGACY_Q',0): attn = mla.query_key(q_nope.cat(q_rope,dim=-1),cache,start_pos)
+-        else: attn = mla.query_key(q_nope,cache,start_pos,rope=q_rope)
++      if mla is not None and fused_qk_softmax:
++        attn = mla.query_key_softmax(q_nope,cache,start_pos,rope=q_rope)
+       else:
+-        attn = q_nope.cat(q_rope, dim=-1) @ k.transpose(-1, -2) * (1.0 / self.config.head_dim ** 0.5)
+-        if (mask:=self._attn_mask(x, start_pos)) is not None: attn = attn + mask
+-      attn = mla.softmax(attn,start_pos) if mla is not None else attn.softmax(-1)
+-    context = mla.weighted_value(attn,cache,start_pos) if mla is not None else attn @ v
++        if mla is not None:
++          if getenv('ONPU_MLA_LEGACY_Q',0): attn = mla.query_key(q_nope.cat(q_rope,dim=-1),cache,start_pos)
++          else: attn = mla.query_key(q_nope,cache,start_pos,rope=q_rope)
++        else:
++          attn = q_nope.cat(q_rope, dim=-1) @ k.transpose(-1, -2) * (1.0 / self.config.head_dim ** 0.5)
++          if (mask:=self._attn_mask(x, start_pos)) is not None: attn = attn + mask
++        attn = mla.softmax(attn,start_pos) if mla is not None else attn.softmax(-1)
++      context = mla.weighted_value(attn,cache,start_pos) if mla is not None else attn @ v
+     attn = (projections.value(context) if projections is not None else context @ self.attn_v_b["weight"].transpose(-1, -2)).transpose(
+       1, 2).reshape(B, T, -1)
+     return self.attn_output(attn)
+-- 
+2.34.1
+
