@@ -35,7 +35,7 @@ constant). Host budget items from the RFPOOL-A profile.
 | lever | mechanism | label Δ | projected TTFT | basis |
 |---|---|---:|---:|---|
 | **NPU MLA-projection prefill** — **MEASURED 2026-11-11 04:25, projection was WRONG** | CPU absorbed q/v projections (258 ms) move to grouped FP16 NPU (ABI 9); real costs: grouped NPU **111.6** (0.9 ms/call, task-bound: 40 tasks/call), pack/layout **95** (not 53), copies **+50.7** | **+3 (net-neutral)** | **1568.5 (measured)** | hardware A/B, `npu-proj-hw/README.md`; ids differ ⇒ numerics lever |
-| FFN-site residual fold (pack route, in progress) | register the per-K-group dequantizers of the SwiGLU pack down output so the block residual folds into them | −24 to −34 | ≈1518–1528 | profile: `E_28toks2A256029` 24 ms + part of dequantize 34 |
+| **FFN-site residual fold — MEASURED 2026-11-11 04:42, bit-exact WIN** | registers the per-K-group dequantizers of the SwiGLU-pack down route so the block residual folds in; also adds a row-major layout descriptor for the (ChatGLM-style) grouped split-linear route | **−42 label / −43.7 TTFT (in-window A/B)** | **≈1509–1522** | hardware same-tree A/B both ids 64/64; `ffn-fold/README.md` |
 | SwiGLU pack fusion (audit pending) | fold the pack's elementwise companions (`E_40960_4` 5.4 + part of `E_40_128_64_4` 26.8) into the pack | 0 to −20 | ≈1533–1553 | label arithmetic only |
 | Attention issue-slot work (mostly closed) | 8-unit blocking, pointer hoist, pv8, vector-max all tried: −1 % … +66 % (negatives) | 0 to −20 | ≈1533–1553 | attn6/attn7/attn-round4 measurements |
 | Copy reduction (not yet investigated) | 1558 copies / 52 ms across the prefill | 0 to −10 | ≈1543–1553 | label arithmetic only |
@@ -47,7 +47,7 @@ constant). Host budget items from the RFPOOL-A profile.
 |---|---:|---|---|---|
 | current (five levers, measured) | 1552.6 | **+135.6 slower** | +127.6 slower | +23.4 slower |
 | + NPU projection (**measured**) | 1568.5 | +151.5 slower | +143.5 slower | +39.3 slower |
-| + FFN residual fold (projected) | ≈1518–1528 | +101…+111 slower | +93…+103 slower | **≈−1…−11 (parity)** |
+| + FFN residual fold (**measured** −43.7 ms) | ≈1509 | +92 slower | +84 slower | **−20 (win vs v2 median)** |
 | + all remaining host items ideal | ≈1320–1340 | −77…−97 (win) | — | — |
 
 > **CASE STUDY — the projection in this table was wrong by 166 ms and the arm proved it.**
@@ -72,6 +72,15 @@ claim; neither alone should be reported as "faster than RKLLM".
    levers in the same claim.
 2. **RKLLM variance** (49 % spread in soak v2) means a 5-pair cohort cannot resolve a ~10 ms gap;
    a win claim needs 7–9 pairs or a much larger margin.
+
+## D2. Best measured configuration to date (five levers + FFN fold)
+
+Same-tree A/B in one window (ids 64/64 both): fold ON **1597.1 ms** vs fold OFF 1640.8 ms
+(**−43.7 ms**). The window was ~35 ms slower than the RFCOMBINED window (fused attention
+483–500 vs 465 ms), so the *comparable* figure is the earlier five-lever soak median **1552.6 ms
+minus 43.7 ≈ 1509 ms**. Against RKLLM: best 1417 (+92 slower), v1 median 1425 (+84 slower),
+v2 median 1529 (**−20 faster**). So this configuration **wins only against RKLLM's slower
+sub-cohorts and loses against its best** — not yet a defensible win.
 
 ## E. What is measured vs what is projected — summary
 
