@@ -513,6 +513,18 @@ the hashed files).
 in-flight-reference consequence and both normalize/rerun options), `MANIFEST.md 169dc0ab...`,
 `manifest.json 7e1eb0c8...` (gate_status content verified: two harness bugs, lineage, block
 conditions). Runtime set still FINAL/frozen 12/12, `dd00c63...`/`dce81c87...` unchanged.
+**Normalization helper accepted into the bundle (17:49):** `GATE_BUNDLE.md 14986db5...`
+(option-a command + rc-2-rerun rule), `manifest.json 36105572...`, `MANIFEST.md 3ce604a1...`;
+runtime set still FINAL/frozen (`dd00c63...`/`dce81c87...` unchanged). Capability verification:
+`normalize_capture.py fd01dfe9...`, `capture_logits.py a87ef7d9...`, `quality_harness.py
+f9d6a3fe...` all match the recorded values.
+**Live capture progress (17:49, read-only):** the reference arm is on its measured trial -
+the warmup trial completed (`ref.report.json` has 1 warmup trial, 64 ids; log shows `first_token`
+for run 0 at 18.5 s); no npz yet. JIT=0 eager per-arm wall is much longer than the earlier
+~2 min estimate (measured trial at ~7 min and still running at 17:49), so the three arms may
+need ~20-30 min of window; not a blocker, just budget information. Classification waits for
+`ref_fp32.npz` (+ normalizer if 128 rows) and the two FP16 arms with `a87ef7d9...`.
+
 **Normalization helper added** (`verify/normalize_capture.py`, sha256 `fd01dfe9...`,
 self-tested): if `ref_fp32.npz` has `2*tokens` rows it requires the warmup and measured halves
 to be bit-identical, then writes the last `--tokens` rows + the measured-trial ids and prints
