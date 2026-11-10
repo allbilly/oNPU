@@ -427,6 +427,23 @@ tier-2 discriminators need the small env-gated debug edits in npu-fuse's hook (p
 if BUG, the lever stops and the npz/classification is reported; if NOISE-CONSISTENT, the
 held-out prompts run and the new reference is minted.
 
+**Gate bundle revision re-acknowledged (17:32) - reference-arm pin added, audit unchanged.**
+New hashes: `run_gate_captures.sh` **`169d7df5...`**, `GATE_BUNDLE.md` **`58e25733...`**
+(superseding the audited `c389d2e`-era versions); diff is a **log-only block inserted
+immediately before the `WIN_ENV` array** - no new refusal path, no reordering: the guards
+remain `WINDOW_CLOSED` (line 15, rc 2) -> `.hw-lock` (line 16, rc 1) -> fresh `OUT` (line 27,
+rc 3) -> tree integrity (line 57, rc 9). Verified the reference-arm pin itself:
+`tg-exp-stream` hashes match GATE_BUNDLE's stated provenance exactly (`model.py 4d1acc97`,
+`rockchip_mla_attention.py 6c6ddbe0`, `rockchip.py 9a99f3f6`, `ops_rockchip.py 18c04c1f`,
+`rockchip_replay.py 29a5a701`, `benchmark_inference.py 117b465f`) and the two FP16 wiring files
+are absent from the reference tree, so the FP32 arm is provably the baseline, not a partial
+wiring. `capture_logits.py`/`quality_harness.py` remain bound at `254eb78f`/`f9d6a3fe`.
+Candidate tree re-verified **12/12** at 17:32. **Tier-2 ownership confirmed:** npu-fuse owns
+both post-window debug edits (`ONPU_ATTN_DEBUG_INJECT_RMS` in `rockchip_mla_attention.py`,
+`ONPU_ATTN_FP16_NPU_SKIP_LAYERS` in `rockchip_mla_npu_attn.py`; both env-off/byte-identical),
+to be re-audited and hashed before any tier-2 capture. Launch still gated on the Lead's
+"window closed" message + the confirmation-arm result and unchanged-tree statement.
+
 **stream-diag canonical validation script: CLOSED.** All four requested fixes verified
 (`WINDOW_CLOSED=1` guard exercised -> refusal rc=2 with zero kernels run and no lock touched;
 sorted `tree_digest` + per-file sha256/bytes lines; `pytest_rc` immediately after the pytest
