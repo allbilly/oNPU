@@ -406,6 +406,26 @@ or timestamp the `OUT` directory at start and record sha256 of the produced npz 
 (guard against stale captures mixing after a retry); (iv) log the CPU4-7/NPU clock state
 before/after (pin evidence). Capture budget note: three JIT=0 captures, each a full prefill +
 64 decode steps plus ~14 GB RSS, run sequentially.
+**Gate-bundle fixes verified (17:30, text-only) - LAUNCH-READY.** The updated
+`../wiring/gate/run_gate_captures.sh` now has, in order: `WINDOW_CLOSED=1` guard (rc 2),
+`.hw-lock` guard (rc 1), fresh-`OUT` refusal (rc 3, timestamped default), and a
+**candidate-tree integrity check against `wiring/merged/manifest.json`** (rc 9) that re-runs
+the same 12/12 sha256 verification I did at 17:24 (npu-fuse independently re-verified
+12/12 immediately before this audit; any post-audit tree change therefore forces a re-issued
+bundle instead of silently gating a different build). Clock state is logged
+before / after-reference / after-captures (`policy4/6 scaling_cur_freq`,
+`fdab0000.npu min_freq/cur_freq`, `dmc/cur_freq`), produced npz sha256 are recorded in
+`$OUT/capture.log`, and the exact gate command is printed at the end. The
+"Expected result" section is correctly rewritten for v2: ids equality explicitly NOT
+required, identical BUG/NOISE/GREY thresholds to §3.2, D3 `m[0]` bands, D1 determinism,
+prefill-row localization, and the budget note. I exercised only the refusal path
+(`WINDOW_CLOSED` unset -> rc 2, no kernels, nothing touched). **Launch precondition:** the
+Lead's "window closed" message + npu-fuse's confirmation-arm result and unchanged-tree
+statement; after launch I will not edit `capture_logits.py`/`quality_harness.py` (bundle
+hashes `254eb78f...`/`f9d6a3fe...` are bound to the capture). If the gate returns GREY, the
+tier-2 discriminators need the small env-gated debug edits in npu-fuse's hook (post-window);
+if BUG, the lever stops and the npz/classification is reported; if NOISE-CONSISTENT, the
+held-out prompts run and the new reference is minted.
 
 **stream-diag canonical validation script: CLOSED.** All four requested fixes verified
 (`WINDOW_CLOSED=1` guard exercised -> refusal rc=2 with zero kernels run and no lock touched;
