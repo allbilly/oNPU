@@ -374,6 +374,20 @@ Then: `quality_harness.py --logits ref_fp32.npz fp16.npz --v2 --repeat fp16b.npz
 `new-reference-fp16-attn.json` from a normal (non-capture) FP16 run and soak with
 `verify_soak_gates.py --profile minicpm3 --ids-ref ...`.
 
+**Audit of the deferred-test validation script** (`stream/logs/run_canonical_validation.sh`,
+reviewed 17:27, text-only): the binding log format is correct (date, tree, tree_digest,
+test_file + sha256 + bytes, exact command, pytest summary, pytest_rc) and it refuses on
+`.hw-lock`; requested fixes before it is used as mint evidence: (i) require an explicit
+window-closed acknowledgment (e.g. `WINDOW_CLOSED=1`) - `.hw-lock` is **absent while the
+window is active** (no lock at 17:26 with PAIRED-B1 running), so the current guard cannot
+prevent an in-window run; (ii) add `sort` to the tree digest or fix its "sorted" wording
+(code hashes the array order); (iii) move `pytest_rc` next to the pytest summary (it is
+currently printed after the bench section); (iv) record the deferred-mint context
+("canonical-updated tests, DEFERRED; mint keeps frozen `f457bf81` until Lead approves") and
+fix the "canononical" typo. The canonical tree's four test paths all exist and the test file
+is `fcd7b06a...` (15 test functions + subtests covering the exp2 guard, large-magnitude
+byte-exact, pool bytes and PACK_CHECK) - good coverage for the swap review.
+
 ## 4. Hardware protocol (Lead runs; single-owner, clocks pinned)
 
 ```
