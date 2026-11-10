@@ -705,3 +705,55 @@ token (npu-fuse/Lead decision); the criterion is unchanged.
 * Also noted from the stopped attn2 task (recorded here for completeness): a bit-exact
   row-paired CPU attention kernel was implemented and measured (-94 ms, uint32-exact at
   rows 1..128) but is obsolete under the new basis; keep for the record only.
+
+## 6. Gate status at window close (2026-11-10 18:06) - FAILED-PENDING-FIX / provisional
+
+**Outcome (Lead):** reference capture SUCCEEDED; FP16 arm #1 failed (`PACK_CHECK` debug hook);
+FP16 arm #2 produced a **degenerate 64-token greedy sequence**; no FP16 npz exists. The v2
+gate was therefore **not run**, **no classification is recorded**, and **no new reference is
+minted**. The FP16 speed result (prefill TTFT 1289.2/1305.4/1319.7 ms vs RKLLM 1462.5 ms,
+baseline 1697.3) is measured/reproducible but **PROVISIONAL pending the quality fix**; docs are
+marked provisional. Tier-2 staging (`960472ad...`/`b4317477...`) remains the debug toolset.
+
+**Reference artifacts verified by the verifier (read-only):**
+`/tmp/minicpm/gate2/ref_fp32.npz` sha256 `949ea352...`, 128 rows, logits finite, ids = the
+recorded reference `[59320,0,1345,28191,1377,1358,2017,...]`, warmup/measured halves
+**bit-identical**; normalized `ref_fp32.norm.npz` sha256 `afdc0ff8...`, 64 rows, bit-identical
+to the last 64 rows, measured-trial ids. This is a valid FP32 reference for the next attempt.
+
+**FP16 arm #1 failure root cause (PACK_CHECK):** `ONPU_MLA_NPU_PACK_CHECK=1` makes the pack
+module call `.numpy()` inside the JIT/replay graph construction; tinygrad then hits
+`ALLOW_DEVICE_USAGE` -> `AssertionError: usage of device CPU disallowed`
+(`device.py:31`, `realize.py:232`). **Protocol amendment (verifier error corrected):** PACK_CHECK
+must never be enabled on a captured/JIT/native-replay run. Boundedness is covered instead by
+( a) the offline CPU tests (`test_pack_outputs_all_finite` on real-scale data), ( b) a post-hoc
+`np.isfinite(captured_logits).all()` scan of every capture, and optionally (c) a separate eager
+`ONPU_REPLAY_NATIVE_FROM=0` probe. The next two FP16 captures should run WITHOUT PACK_CHECK.
+
+**FP16 arm #2 red flag:** `fp16_2.report.json` shows the completed **warmup** trial ids
+`[1544,59324,73440,73440,1217,73440,73440,1217,73440,1217,...]` - a period-3 attractor after
+token 2 - versus the reference's normal sequence; the measured trial never finished (JIT=0
+eager decode ~0.17 tok/s; ~6 min/arm observed), so no npz exists. A changed first token alone
+would be fp16 rounding; a repetitive attractor points to an **implementation bug** in the FP16
+prefill attention path (most likely operand/layout orientation or the K/V cache written by the
+unabsorbed path), not ordinary rounding. This is exactly the class the v2 gate exists to catch;
+the degenerate tail also means the earlier speed arms' `ids [1544,59324]` (head only) did not
+demonstrate healthy generation - treating the win as provisional is correct.
+
+**Diagnostic plan already staged:** (1) one FP16 capture WITHOUT PACK_CHECK (fixed capture
+script, fixed ABI/replay, two captures for determinism) -> v2 diagnostic (expected BUG
+magnitude, gives D3 m[0] and dlogit distribution as evidence, still do not record a reference);
+(2) tier-2b `ONPU_ATTN_FP16_NPU_SKIP_LAYERS` single-block localiser (first run: only block 0
+FP16; if degeneracy persists the bug is in the FP16 path itself, not a per-block mix);
+(3) tier-2a noise injection on the FP32 arm must produce a *normal* generation with small
+logit error, proving ordinary fp16-level noise cannot reproduce the attractor;
+(4) offline pack tests + real-layer numeric report to check expansion orientation/layouts
+against `attn_k_b`/`attn_v_b`, QK n=128/k=96, PV n=64/k=128, softmax mask and unpack ordering.
+
+**Canonical validation (post-window, verifier-run at 18:08): PASS.** `WINDOW_CLOSED=1
+logs/run_canonical_validation.sh` -> 41 passed, 5 skipped, 23 subtests passed, `pytest_rc: 0`
+(pytest `-n4`, tree `/home/orangepi/tg-exp-mlaproj`), binding log
+`wiring/stream/logs/tests.log` with `tree_digest 1849f8c9...`, test file
+`fcd7b06a...` (16,637 B), `manifest_pin_required fcd7b06a...`; host pack bench 3.859 ms/layer
+(239.3/prefill). This satisfies the deferred-test swap evidence for npu-fuse/stream-diag; the
+Lead still approves the swap.
