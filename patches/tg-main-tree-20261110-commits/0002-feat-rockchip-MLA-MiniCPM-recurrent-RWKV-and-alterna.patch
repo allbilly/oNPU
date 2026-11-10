@@ -1,7 +1,7 @@
 From 23957a56c191c4df66d2548e2e6d6c380c7751c4 Mon Sep 17 00:00:00 2001
 From: lead <lead@local>
 Date: Tue, 10 Nov 2026 05:00:49 +0800
-Subject: [PATCH 02/20] feat(rockchip): MLA/MiniCPM, recurrent/RWKV and
+Subject: [PATCH 02/21] feat(rockchip): MLA/MiniCPM, recurrent/RWKV and
  alternate model kernels
 
 The model-specific kernel half of the verified worktree:

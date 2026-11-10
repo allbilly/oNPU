@@ -1,7 +1,7 @@
 From af7c8349b0695ebbbc24fe058f2c2dc8a4606292 Mon Sep 17 00:00:00 2001
 From: lead <lead@local>
 Date: Tue, 10 Nov 2026 11:37:29 +0800
-Subject: [PATCH 16/20] docs(agents): MiniCPM3 prefill status - qk+softmax
+Subject: [PATCH 16/21] docs(agents): MiniCPM3 prefill status - qk+softmax
  fusion, TTFT 1799 ms (-2.8%)
 
 Records the new ONPU_MLA_QK_SOFTMAX lever (fused prefill qk + exact softmax,

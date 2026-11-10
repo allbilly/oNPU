@@ -1,7 +1,7 @@
 From 267a87d79ca912b771a7db74221805489c60e595 Mon Sep 17 00:00:00 2001
 From: lead <lead@local>
 Date: Tue, 10 Nov 2026 11:51:34 +0800
-Subject: [PATCH 17/20] perf(rockchip): fuse the MLA weighted value into the
+Subject: [PATCH 17/21] perf(rockchip): fuse the MLA weighted value into the
  prefill attention kernel
 
 ONPU_MLA_FUSED_ATTN=1 extends the prefill fusion one step further: the same kernel

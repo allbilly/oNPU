@@ -1,0 +1,42 @@
+From 11088af9ba664e24eac0604a85db1d49c34bf8f9 Mon Sep 17 00:00:00 2001
+From: lead <lead@local>
+Date: Tue, 10 Nov 2026 12:37:56 +0800
+Subject: [PATCH 21/21] diagnostics(replay): opt-in ONPU_REPLAY_DUMP_DTYPES
+ call dump
+
+Dumps one JSONL row per captured replay call (label + input dtypes/shapes/numels)
+to the given path. This maps the opaque shape-derived labels (E_*/r_*) back to
+their tensors: it showed that MiniCPM3 prefill's E_28toks2A256029 calls are the
+f32 residual adds (128x2560, 5-input and 2-input variants), NOT the fp16->fp32
+cast the JIT-cache kernel name suggested (that kernel came from a different
+model's capture). No behaviour change; the dump is off by default.
+---
+ tinygrad/llm/kernels/rockchip_replay.py | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/tinygrad/llm/kernels/rockchip_replay.py b/tinygrad/llm/kernels/rockchip_replay.py
+index 325d53a70..67eda8db9 100644
+--- a/tinygrad/llm/kernels/rockchip_replay.py
++++ b/tinygrad/llm/kernels/rockchip_replay.py
+@@ -444,6 +444,18 @@ class NativeReplay:
+       label = (f'{call.device}:{call.body.src[0].arg.function_name}' if call.body.op is Ops.PROGRAM else
+                f'COPY:{call.src[2].device}->{call.src[1].device}')
+       self.labels.append(label)
++      if dump_path := os.getenv('ONPU_REPLAY_DUMP_DTYPES'):
++        # Map opaque replay labels (E_*/r_*) back to their tensors: one JSONL row
++        # per captured call with its input dtypes/shapes/numels. Opt-in only.
++        info={'label':label,'ins':[]}
++        for u in call.src[1:]:
++          try:
++            ins=info['ins']
++            ins.append({'dtype':getattr(u.dtype,'name',str(u.dtype)),'shape':str(u.shape),
++                        'numel':u.numel() if hasattr(u,'numel') else None})
++          except Exception as exc: info['ins'].append({'err':str(exc)})
++        with open(dump_path,'a') as f:
++          f.write(json.dumps(info)+'\n')
+       if self.profiling:
+         self.statements[start:] = ['{U64 begin=now();']+self.statements[start:]+[f'stats[{index+2}]=now()-begin;}}']
+     self._finalize_merged_submits()
+-- 
+2.34.1
+

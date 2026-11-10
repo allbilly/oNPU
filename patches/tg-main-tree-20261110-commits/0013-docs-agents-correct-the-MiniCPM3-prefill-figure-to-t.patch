@@ -1,7 +1,7 @@
 From ba0c574918e3f5dbed4d4f1d8275dc562f99126c Mon Sep 17 00:00:00 2001
 From: lead <lead@local>
 Date: Tue, 10 Nov 2026 09:00:50 +0800
-Subject: [PATCH 13/20] docs(agents): correct the MiniCPM3 prefill figure to
+Subject: [PATCH 13/21] docs(agents): correct the MiniCPM3 prefill figure to
  the latest soak (-22.0% TTFT)
 
 The parity-config soak read -29.4%; the winning config (levers + MLA head-block)

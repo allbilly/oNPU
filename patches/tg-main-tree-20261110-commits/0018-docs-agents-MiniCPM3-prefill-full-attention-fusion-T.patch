@@ -1,7 +1,7 @@
 From d94184a50924bb3e8f96c9024b4fe3eeabfa6e66 Mon Sep 17 00:00:00 2001
 From: lead <lead@local>
 Date: Tue, 10 Nov 2026 11:51:45 +0800
-Subject: [PATCH 18/20] docs(agents): MiniCPM3 prefill - full attention fusion,
+Subject: [PATCH 18/21] docs(agents): MiniCPM3 prefill - full attention fusion,
  TTFT 1706 ms (-14% gap)
 
 Records ONPU_MLA_FUSED_ATTN (weighted value fused into the prefill attention
