@@ -82,24 +82,45 @@ per-head work into 40-group plans). The report's "current prefill 932 submits" i
 oNPU baseline; the vendor's measured prefill stream is 12,890 submits - both numbers are
 internally consistent, but do not mix them in one comparison.
 
-### 1.5 Host-cost model - arithmetic verified; measurements NOT reproducible as stated
+### 1.5 Host-cost model - canonical numbers corrected by npu-fuse (central delta **-373 ms**, not -491)
 
-Reported table: packs 0.777 + transfers 1.010 + syncs 0.120 (host) + softmax 1.266 =
-3.23 ms/layer; x62 = 200.3 ms. Delta = -835.7 (removed CPU attention+projection)
-+200.3+128 (NPU expansions+QK+PV)+16 (replay weight scan) = **-491.4 ms** (matches
-report -491). Pessimistic (-330): 324.3+166+16 -> -329.4; optimistic (-546):
-180+110+0 -> -545.7. All three arithmetic paths are exact.
+The production path that the replay actually executes is **stream-diag's single-threaded
+pack module** (`test/runtime/bench_rockchip_mla_npu_pack.py`, pinned `taskset -c 4-7`,
+loadavg 1.05, CPU6=2256000), measured by npu-fuse at **4.005 ms/layer** = 248.3 ms/prefill
+(query .768, expand .589, k .820, v .635, prob .579, unpack .614). Add the 13.1 MB/layer
+transfers (1.01 ms) and the sync ioctls (0.12 ms) -> **host 5.14 ms/layer = 318.4
+ms/prefill**. NPU +128 ms and the version-8 finiteness scan +16 ms. Recomputing the
+arithmetic (removed budget 553.0+255.7+27.0 = 835.7 ms):
+`-835.7 + 318.4 + 128.0 + 16.0 = -373.4 ms`.
 
-Independent re-measurement on this box (`attn_pack_bench_check` bench_main, 4 threads):
-`HOST_TOTAL_MS_PER_LAYER = 2.001` (qpack .162, kpack .253, vpack .120,
-softmax_pack .643, unpack_quant .283, exp_payload .148, 2x memcpy .394) vs the
-report's 3.23. The per-kernel numbers differ in both directions (their softmax 1.266 vs
-mine .643; their kpack .107 vs mine .253), which is consistent with their bench having
-run under CPU contention (many teammates active earlier) rather than a different
-configuration. With my measured host number the delta would be **-565 ms**, i.e. the
-report's -491 is conservative. Verdict: cost GO holds under either measurement; but the
-primitive table should be regenerated on an idle box before the number is quoted.
-Red flag #3: ask npu-fuse for the exact bench command/pinning/conditions.
+* npu-fuse quoted **-390 ms**: that is ~17 ms optimistic (a slip in the delta
+  arithmetic; -390 would require host+NPU+scan = 445.7 ms vs the measured 462.4 ms).
+  The correct central figure is **-373 ms**; still clears the >=-200 ms bar by 1.87x.
+* The old report table (3.23 ms/layer, -491 ms) was contaminated by CPU load; the raw
+  C bench re-runs give 2.82-2.83 ms/layer 4-worker (npu-fuse idle) / 2.001 (my idle),
+  but **the 4-worker pool variant is NOT wired in this tree** - it is future work, not
+  part of the current cost model. Do not quote 3.23/-491 or the 4-worker numbers.
+* The report's *pessimistic* scenario (host x1.7) was calibrated against the 4-worker
+  raw number; applying it to the canonical single-threaded production module now
+  double-counts the single-thread penalty (older -330; with the new base it would give
+  -112 ms and fail the bar). Re-derived pessimistic (host x1.1, NPU x1.3):
+  `-835.7 + 350.2 + 166.4 + 16 = -303 ms` -> still passes by 1.5x. npu-fuse should
+  re-base the report's pessimistic column this way.
+
+### 1.5b Provenance of the measured primitives - VERIFIED (red flag #1 resolved)
+
+* Expansion rate: `/home/orangepi/oNPU/analysis/minicpm3/prefill/npumla-ab/D1/minicpm3-backend.json`
+  -> `native_execution.prefill.profile`: `rockchip_grouped_40_128_64_256_3` 54.207287 ms /
+  124 calls = **0.4372 ms/call**, `rockchip_grouped_40_128_256_64_3` 49.752124 / 124 =
+  **0.4012 ms/call** - exactly as claimed (124 = 62 layers x 2 profiling runs).
+* QK/PV basis: `.../qwen3-npu-attention-v2/results/probe.json` cases[0] (rows=128,total=128)
+  `compiled_components_samples_ms.qk_call` median **0.39258** (n=20), `pv_call` median
+  **0.36647**; scaling to MLA QK (x40/16 tasks x 96/128 k = x1.875) gives **0.736 ms**
+  (report uses 0.72, ~2% low) and PV (x84/67 MFLOP) **0.4595 ms** (report 0.47, ~2% high)
+  - the two rounding differences cancel. v3 numbers (0.416/0.374) are from a different
+  artifact structure; re-check after the window. So the data source is real; the
+  remaining uncertainty is the **scaling assumption** (geometry change), not the numbers.
+* Remaining largest uncertainty: QK/PV scaling (2x worse -> delta ~-330 ms, still GO).
 
 ### 1.6b Plan table cross-check (from `plan_dump.json`) + integration constraints
 
@@ -172,7 +193,10 @@ would likely have failed**, and the new-reference protocol is mandatory. This al
 means the plan's "quality plausible" argument is directionally right but optimistic -
 only the hardware logits gate can decide.
 
-**Gate self-test (harness correctness):** constructed synthetic reference/fp16 logit
+**Independent agreement:** npu-fuse's own simulation gives 1.40%/1.75% INT8 code
+mismatch (max delta 1 LSB, rel_rms 5.0e-4/7.8e-4) vs my 1.23-1.33% - two independent
+simulations agree that the INT8 transition is not exact under the authorized basis; the
+new-reference protocol stands. **Gate self-test (harness correctness):** constructed synthetic reference/fp16 logit
 captures (64 steps x 128 vocab): a 0.2-std perturbation with stable top-1 returns
 PASS (max|dlogit| 0.73 < 0.5*min margin 3.004, factor 0.243); a 6.0 logit push at one
 step returns FAIL (1 flip, factor 1.946, exit code 1). So Q1/Q2 are implemented and
@@ -247,29 +271,57 @@ JIT=0 taskset -c 4-7 ... capture_logits.py --tree <fp16 tree> \
 # 4) held-out prompts: rerun 1-3 with the tokens file shifted; compare per-prompt margins
 # 5) if accepted: record new-reference-fp16-attn.json, then the cold-start soak + verify_soak_gates --ids-ref
 ```
-Note: `capture_logits.py` sets `JIT=0` so the greedy-argmax hook fires eagerly; that
-makes the prefill slower than the replay path (per-op executor) but does not change
-numerics. If the eager path is unusable in a window, the fallback is a temporary
+**Preferred once validated: stream-diag's native capture.** A text-complete patch in
+`../wiring/stream/logits-capture/` (README + 3 diffs) adds `--logits-out <prefix>` to
+`benchmark_inference.py`: it keeps the JIT/replay path, wraps `TinyJit(self.logits)` in the
+same `in_phase` set as the greedy jits, and per generated token saves the production
+last-token logits + the Python argmax id; one `<prefix>.trial<index>.npz` per measured
+trial with `logits` float32 (64,vocab), `ids` int64 (64,) (row 0 = prefill last token,
+rows 1..63 = decode), `first_token_ms`. `quality_harness.py --logits ref.trial0.npz
+fp16.trial0.npz` now reads the ids from the npz automatically. Audit: the design is
+sound (production `Transformer.logits` projects only the last token, so `reshape(-1)` is
+exactly the vocab row; argmax outside the JIT is the same deterministic decision as
+inside it; 64 rows for 64 tokens). Two caveats: (i) the bundle also carries
+stream-diag's separate projection-phase work (ABI 9/10, `validate_finite`,
+`ONPU_MLA_NPU_PROJECTION_PREFILL`, `mla_projection_hook`) - split the diffs and validate
+flag-off byte-identical before merging; (ii) the capture branch replaces the
+`ONPU_STATIC_PREFILL`/`greedy_uncached_jit` prefill variant with the dynamic prefill jit
+(numerics identical, replay variant differs) and its `first_token_ms` includes the
+0.1-0.3 ms/token capture copy - do not use capture-run timing for the TTFT A/B.
+    Until stream-diag's tiny-model validation passes (ids equal normal generate, row argmax
+    equals generated token, row count == tokens), `capture_logits.py` (JIT=0) remains the
+protocol of record. Note on npu-fuse's request for per-step **prefill-position** logits of the 128-token
+prompt: the production `Transformer.logits()`/`logits_from_embeddings()` projects **only
+the last token** (`_project_logits(hidden[:,-1:])[:,-1,:]`), so those rows are not part of
+the production graph; capturing them needs a new output-projection variant over all 128
+rows (extra NPU work + validation). Q2 does not need them - generated-token steps plus the
+held-out prompts give the margin evidence. Feasible as a separate capture variant later if
+the Lead wants it. Note: `capture_logits.py` sets `JIT=0` so the greedy-argmax hook fires
+eagerly; that makes the prefill slower than the replay path (per-op executor) but does not
+change numerics. If the eager path is unusable in a window, the fallback is a temporary
 `--logits-hook` capture inside the tree's `greedy_forward` with replay disabled for one
 token (npu-fuse/Lead decision); the criterion is unchanged.
 
 ## 5. Audit verdict / red flags
 
-* **GO on cost** - arithmetic is clean, the report's -491 ms is credible and probably
-  conservative (my re-measured host cost gives -565 ms); the bar survives +30% NPU
-  pessimism and doubled transfers. Regenerate the primitive table on an idle box before
-  quoting the number.
+* **GO on cost, central -373 ms** (corrected canonical numbers, §1.5), not -491: still
+  clears the -200 ms bar by 1.87x, and the re-based pessimistic case is -303 ms (1.5x).
+  The report's -491 table and its 1.7x-host pessimistic column are superseded; the 4-worker
+  pack variant is future work, not wired today.
 * **NO-GO on the "quality plausible / ids unchanged" narrative as a gate**: simulated
   INT8 code mismatch 1.2-1.3% and attention error ~8x the Qwen3 precedent. This is
   consistent with the authorized new-reference approach, not with a same-ids gate.
-* **Red flag #1**: QK/PV NPU rate is extrapolated, not measured for these geometries;
-  expansion-rate label source could not be independently reproduced from the artifacts.
+* **Red flag #1 (partially resolved)**: expansion rate now verified exactly from
+  `D1/minicpm3-backend.json` (0.4372/0.4012 ms/call, 124 calls); QK/PV probe medians
+  verified (0.39258/0.36647); the remaining uncertainty is the geometry-scaling assumption
+  for QK/PV (2x worse -> ~-330 ms, still GO).
 * **Red flag #2**: pack verified against a numpy model, not the tree's actual emitted
   reference arithmetic; clang contraction/flag parity must be settled before claiming
   "byte-identical softmax".
-* **Red flag #3**: host-cost primitive table not reproducible as delivered (mine 2.00 vs
-  reported 3.23 ms/layer); likely CPU contention during their measurement, but the raw
-  command/pinning must be recorded.
+* **Red flag #3 (resolved)**: host-table contamination confirmed by npu-fuse; canonical
+  numbers are now the production single-threaded module (4.005 ms/layer pack + transfers
+  + syncs = 318.4 ms/prefill, §1.5). Remaining action: re-base the report's pessimistic
+  column (old 1.7x host factor now double-counts) and fix the -390 -> -373 arithmetic.
 * **Red flag #4**: replay integration (7-input signature, 4 embedded ioctls/layer,
   version-8 weight finiteness scan) is planned but unvalidated; it is the main schedule
   risk, not a cost risk.

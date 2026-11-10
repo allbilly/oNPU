@@ -259,9 +259,18 @@ def run_logits(ref_path: str, sim_path: str, ids_ref: str | None, ids_sim: str |
                      "violates_margin": dlogit >= margin})
     ids_ok = None
     if ids_ref and ids_sim:
-        a = np.load(ids_ref) if Path(ids_ref).suffix == ".npy" else np.array(json.loads(Path(ids_ref).read_text()))
-        b = np.load(ids_sim) if Path(ids_sim).suffix == ".npy" else np.array(json.loads(Path(ids_sim).read_text()))
-        ids_ok = bool(np.array_equal(a, b))
+        def load_ids(path: str):
+            if path.endswith(".npz"):
+                return np.asarray(np.load(path)["ids"])
+            return np.load(path) if Path(path).suffix == ".npy" else np.asarray(json.loads(Path(path).read_text()))
+        ids_ok = bool(np.array_equal(load_ids(ids_ref), load_ids(ids_sim)))
+    elif ref_path.endswith(".npz") and sim_path.endswith(".npz"):
+        # native capture (stream-diag --logits-out) bundles ids in the npz: compare automatically
+        try:
+            ids_ok = bool(np.array_equal(np.asarray(np.load(ref_path)["ids"]),
+                                         np.asarray(np.load(sim_path)["ids"])))
+        except Exception:
+            ids_ok = None
     verdict = "PASS" if (flips == 0 and max_dlogit < min_margin and ids_ok is not False) else "FAIL"
     return {"mode": "logits", "steps": steps, "vocab": vocab, "ids_identical": ids_ok,
             "top1_flips": flips, "min_top1_top2_margin": min_margin,
