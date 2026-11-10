@@ -48,3 +48,28 @@ pending a fix.** Do not claim MiniCPM3 prefill parity on this basis yet.
    row-paired attention kernel (-95 ms, `../attn3/`) -> prefill ~1554 ms, still
    ~6% behind RKLLM 1461.6, so the FP16 path (once correct) remains the only
    measured route to a prefill win.
+
+## Gate-state update (2026-11-10 18:15, after verifier diagnostics)
+- **Reference arm is valid and REUSABLE** (no recapture needed next session):
+  `ref_fp32.npz` sha256 `949ea352…` (128 rows, finite, ids exactly the recorded
+  reference), warmup/measured halves bit-identical; `ref_fp32.norm.npz`
+  `afdc0ff8…` = last 64 rows, 64 rows, ids from the measured trial.
+- **PACK_CHECK protocol corrected (my earlier recipe was wrong):**
+  `ONPU_MLA_NPU_PACK_CHECK=1` calls `.numpy()` inside JIT/replay graph construction
+  -> `AssertionError: usage of device CPU disallowed`. It must NEVER be enabled on
+  a captured/JIT/native-replay run. Boundedness is covered instead by the offline
+  `test_pack_outputs_all_finite`, a post-hoc `np.isfinite(logits).all()` scan of
+  every capture, and optionally a separate eager probe (`ONPU_REPLAY_NATIVE_FROM=0`).
+  Next FP16 captures run WITHOUT PACK_CHECK.
+- **Canonical validation PASSED** (`WINDOW_CLOSED=1 logs/run_canonical_validation.sh`):
+  41 passed, 5 skipped, 23 subtests, `pytest_rc 0`; binding log
+  `analysis/minicpm3/prefill/attn-npu/wiring/stream/logs/tests.log` with
+  `tree_digest 1849f8c9…`, test file `fcd7b06a…` (16,637 B); host pack bench
+  3.859 ms/layer = 239.3 ms/prefill. The updated canonical test file is therefore
+  cleared for the NEXT mint (a fix will re-manifest anyway); the CURRENT frozen
+  12-file set stays exactly as measured (test file `f457bf81…`).
+- **Degenerate ids confirmed implementation-bug-class** (period-3 attractor after
+  token 2 vs normal reference) — no reference is recorded and no soak is run until
+  a fixed build passes v2 NOISE-CONSISTENT on the reference prompt + 3 held-out
+  prompts. v2 will first be run as a *diagnostic* on the fixed build's two valid
+  FP16 captures (expected: BUG-class magnitude / D3 m[0]) before any acceptance.
