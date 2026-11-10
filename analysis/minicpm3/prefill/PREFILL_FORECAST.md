@@ -34,21 +34,30 @@ constant). Host budget items from the RFPOOL-A profile.
 
 | lever | mechanism | label Δ | projected TTFT | basis |
 |---|---|---:|---:|---|
-| **NPU MLA-projection prefill** (merged, ready to arm) | CPU absorbed q/v projections (258 ms / 124 calls) + their `E_40_128_*` companions (45 ms) move to grouped FP16 NPU matmuls (ABI 9 row-major); costs: fp32→fp16 pack 53.3, grouped NPU 26.0, copies +60.2 | **−163.5** | **≈1414** | measured pack timings + measured copy deltas; `rfproj/README.md` |
+| **NPU MLA-projection prefill** — **MEASURED 2026-11-11 04:25, projection was WRONG** | CPU absorbed q/v projections (258 ms) move to grouped FP16 NPU (ABI 9); real costs: grouped NPU **111.6** (0.9 ms/call, task-bound: 40 tasks/call), pack/layout **95** (not 53), copies **+50.7** | **+3 (net-neutral)** | **1568.5 (measured)** | hardware A/B, `npu-proj-hw/README.md`; ids differ ⇒ numerics lever |
 | FFN-site residual fold (pack route, in progress) | register the per-K-group dequantizers of the SwiGLU pack down output so the block residual folds into them | −24 to −34 | ≈1518–1528 | profile: `E_28toks2A256029` 24 ms + part of dequantize 34 |
 | SwiGLU pack fusion (audit pending) | fold the pack's elementwise companions (`E_40960_4` 5.4 + part of `E_40_128_64_4` 26.8) into the pack | 0 to −20 | ≈1533–1553 | label arithmetic only |
 | Attention issue-slot work (mostly closed) | 8-unit blocking, pointer hoist, pv8, vector-max all tried: −1 % … +66 % (negatives) | 0 to −20 | ≈1533–1553 | attn6/attn7/attn-round4 measurements |
 | Copy reduction (not yet investigated) | 1558 copies / 52 ms across the prefill | 0 to −10 | ≈1543–1553 | label arithmetic only |
-| **NPU projection + FFN fold combined** | the two above | **−187.5 to −197.5** | **≈1355–1365** | additive label deltas |
+| ~~NPU projection + FFN fold combined~~ | **withdrawn**: the NPU-projection term is measured net-neutral, so the combination is ≈ the FFN fold alone | −24 to −34 | ≈1518–1528 | measurement supersedes projection |
 
 ## D. Forecast scenarios against RKLLM
 
 | scenario | oNPU TTFT | vs RKLLM 1417 (best) | vs RKLLM 1425 (v1 median) | vs RKLLM 1529 (v2 median) |
 |---|---:|---|---|---|
 | current (five levers, measured) | 1552.6 | **+135.6 slower** | +127.6 slower | +23.4 slower |
-| + NPU projection (projected) | ≈1414 | **≈−3 (parity)** | ≈−11 (slight win) | ≈−115 (win) |
-| + NPU projection + FFN fold (projected) | ≈1355–1365 | **−52…−62 (win)** | −60…−70 (win) | −164…−174 (win) |
+| + NPU projection (**measured**) | 1568.5 | +151.5 slower | +143.5 slower | +39.3 slower |
+| + FFN residual fold (projected) | ≈1518–1528 | +101…+111 slower | +93…+103 slower | **≈−1…−11 (parity)** |
 | + all remaining host items ideal | ≈1320–1340 | −77…−97 (win) | — | — |
+
+> **CASE STUDY — the projection in this table was wrong by 166 ms and the arm proved it.**
+> The NPU-projection lever was projected at −163.5 ms label-level (≈1414 ms TTFT, parity with
+> RKLLM's best). The hardware arm measured **1568.5 ms vs 1566.4 control (+3.4 ms, net-neutral)**,
+> with `generated_ids` differing from the reference (so it is also a numerics lever, not bit-exact).
+> Offline pack/copy measurements were real; what they missed is that the **grouped matmul is
+> task-bound**: 40 tasks per call at k=64/k=256 stream only ~2.6 MB per call, and 124 calls cost
+> 111.6 ms (predicted 26 ms), plus the pack materialised 95 ms (predicted 53 ms). Recorded in
+> `npu-proj-hw/README.md`; the lever needs a task-granularity redesign before it can be reconsidered.
 
 **Honest reading:** the NPU-projection lever alone is *at parity*, not a win, against RKLLM's best
 case — it lands us at the boundary the prompt's margin of noise can flip either way. The FFN
