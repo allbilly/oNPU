@@ -372,3 +372,47 @@ the device stages are certified correct. Decision:
    band for benchmark.md; keep prefill speed numbers provisional until both pass. This is the
    honest reading of "bit-exact FP32 is off the table" without laundering a degenerate sample into
    a reference.
+
+## 11. Precision-fork controls and decision rule (2026-11-10 19:52)
+
+**Verified control results** (Lead artifacts; independently recomputed by the verifier):
+- **FLAGOFF TF** (same debug tree, flag off, teacher-forced): 16/16 rows **bit-identical** to the
+  durable reference -> tree/teacher/determinism clean.
+- **FP32 + injected-noise free-run** (`DBG-NOISE-FREERUN`, 64 tokens): generated ids **64/64
+  identical to the reference** -> the iid envelope alone does not produce the attractor; the
+  systematic component of fp16 rounding is required. This strengthens §10: the free-run attractor
+  is **not** mere trajectory sensitivity (iid noise at the declared scale leaves the reference
+  trajectory intact for 64 tokens); it is a systematic-precision effect.
+- **CPU_EMU free-run** (intended fp16 math on CPU ops): degenerate too, but a different trajectory;
+  its first token matches the reference while the NPU arm flips at token 0. So precision-class is
+  sufficient to explain the degeneracy (an NPU-side effect H2 is not required), but it does **not
+  prove** the NPU chain equals intended fp16 math.
+- Reproducibility: three independent computations (verifier `diagnostic_v2`, stream-diag, npu-fuse
+  `compare_tf_triptych.py`) agree on A3: d_max_max 13.2264, median 7.5765, mean dNLL +2.8367,
+  mean KL 2.1109, 12/16 top-1 flips; FP16 row 0 is deterministic across captures; FLAGOFF is
+  bit-identical.
+
+**Open implementation-vs-intended check (one hardware command, pending):** CPU_EMU teacher-forced
+on the same reference prefix vs the corrected FP16 TF capture.
+- teacher ids: `verify/ref/ref_ids16.json` (sha256 `110cdb2d...`; equals durable ref ids[:16]);
+- capture: `JIT=0 taskset -c 4-7 capture_logits.py --tree /home/orangepi/tg-debug-fixes
+  --checkpoint <MiniCPM3 ckpt> --input <minicpm3-4b.tokens> --tokens 16
+  --teacher-force verify/ref/ref_ids16.json --out /tmp/minicpm/tf3/cpuemu_tf16.npz --report <...>
+  <WIN_ENV> --extra-env ONPU_ATTN_FP16_NPU=1 --extra-env ONPU_ATTN_CPU_EMU=1`;
+- compare: `diagnostic_v2.py --compare-captures /tmp/minicpm/tf3/cpuemu_tf16.npz
+  /tmp/minicpm/tf2/fp16_tf16.npz --json-out /tmp/minicpm/tf3/cpuemu_vs_fp16.json`.
+- pre-registered **diagnostic** class (not an acceptance criterion): **FAITHFUL-CLASS** iff
+  aggregate d_max <= 0.5 logits AND |mean dNLL| <= 0.05 nats AND top-1 agreement >= 75% of rows
+  (12/16); otherwise **REVIEW**.
+
+**Decision table (recorded before the check):**
+1. **FAITHFUL-CLASS** (NPU chain matches intended fp16 math) -> the GREY A3 is
+   precision-limited, not an implementation defect; lever = **speed-positive / quality-not-parity**
+   on the authorized basis. Fork: (a) accept precision-limited status, or (b) one precision-oriented
+   fix (e.g. double-fp16 expansion LHS, which removes 1.2e-4 of the 2.7e-4 block-0 error at ~+54 ms
+   NPU) only if competitor parity fails. No quality reference / quality soak in either case (§10).
+2. **REVIEW** (NPU plans add systematic error beyond intended fp16 rounding) -> one more
+   precision-oriented wiring fix attempt is warranted before calling the lever precision-limited.
+3. **Competitor parity vs RKLLM** (separate 0.05-nat NLL band) stays decisive for benchmark.md:
+   faithful + parity pass -> parity claim with documented degeneracy diagnostics; parity fail ->
+   do not claim quality parity; fallback/hybrid or precision-fix decision.

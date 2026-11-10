@@ -223,3 +223,16 @@ differs ~1% rms from the model's dumped operand). **A1's block-0 ~1e-3 band is u
 consistent with the prediction.** This confirms the A3 GREY drift is multi-step systematic
 fp16-cache/hidden accumulation (quality/precision), not an O(1) stage bug - the iid envelope
 under-bounds systematic rounding.
+
+### Precision-fork controls (2026-11-10 19:52)
+FLAGOFF TF bit-identical to the durable reference (16/16 rows); FP32+injected-noise free-run gives
+ids 64/64 identical to the reference (iid noise alone does not cause the attractor -> systematic
+fp16 rounding required; §10 policy now well-founded); CPU_EMU free-run also degenerates but with a
+different trajectory and first token = reference (precision-class; NPU-side effect not required).
+A3 reproduced three ways (d_max_max 13.2264, median 7.5765, mean dNLL +2.8367, mean KL 2.1109,
+12/16 flips). Open check: CPU_EMU teacher-forced vs FP16 teacher-forced on the same 16-token
+reference prefix (`ref/ref_ids16.json` sha 110cdb2d...); pre-registered diagnostic class
+FAITHFUL-CLASS iff aggregate d_max <= 0.5, |mean dNLL| <= 0.05 nats, top-1 agreement >= 12/16, else
+REVIEW. Faithful => precision-limited (speed-positive/quality-not-parity; optional double-fp16
+expansion fix only if parity fails); REVIEW => one more precision-oriented wiring fix attempt.
+Competitor parity remains decisive for quality wording. No classification/reference recorded.

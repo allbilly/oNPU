@@ -252,6 +252,61 @@ def _env_bands(env: dict) -> dict:
     return {"floor": floor, "band": band, "bug": bug}
 
 
+def run_compare_captures(args) -> int:
+    """Compare two same-prefix teacher-forced captures (implementation-vs-intended diagnostics)."""
+    a, a_ids = load_capture(Path(args.compare_captures[0]))
+    b, b_ids = load_capture(Path(args.compare_captures[1]))
+    n = min(a.shape[0], b.shape[0])
+    if n == 0:
+        print("ERROR: empty captures", file=sys.stderr); return 3
+    rows = []
+    flips = 0
+    for t in range(n):
+        m = step_metrics(a[t], b[t])
+        rows.append({"row": t, "d_max": m["d_max"], "d_mean": m["d_mean"], "dnll": m["dnll"],
+                     "kl": m["kl"], "top1_match": not m["flip"]})
+        flips += int(m["flip"])
+    agg = capture_metrics(a[:n], b[:n])
+    faithful = (agg["d_max"] <= 0.5 and abs(agg["mean_dnll"]) <= 0.05 and (n - flips) >= max(1, (n * 3) // 4))
+    out = {"mode": "same-prefix-capture-comparison", "a": str(args.compare_captures[0]),
+           "b": str(args.compare_captures[1]), "rows": n,
+           "aggregate": {k: v for k, v in agg.items() if k != "per_step"},
+           "top1_mismatches": flips, "per_row": rows,
+           "faithfulness_review_class": "FAITHFUL-CLASS" if faithful else "REVIEW",
+           "rule": "FAITHFUL-CLASS iff aggregate d_max <= 0.5 logits AND |mean dNLL| <= 0.05 nats AND "
+                   "top1 agreement >= 75% of rows (diagnostic review class, not acceptance)",
+           "delta_reference_ids": {"a_ids_equal_b": bool(a_ids is not None and b_ids is not None and np.array_equal(a_ids, b_ids))}}
+    print(json.dumps(out, indent=1))
+    if args.json_out: Path(args.json_out).write_text(json.dumps(out, indent=1))
+    return 0
+
+
+def run_control_mode(args) -> int:
+    """FP32 teacher-forced control: same protocol, no injection -> must be bit-identical to ref rows."""
+    ref, ref_ids = load_capture(Path(args.ref))
+    tf, tf_ids = load_capture(Path(args.teacher_fp16))
+    if tf.shape[0] > ref.shape[0]:
+        print(f"ERROR: control capture has {tf.shape[0]} rows, reference has {ref.shape[0]}", file=sys.stderr)
+        return 3
+    n = tf.shape[0]
+    rows = []
+    identical = True
+    for t in range(n):
+        same = np.array_equal(ref[t].view(np.uint32), tf[t].view(np.uint32))
+        d = float(np.max(np.abs(ref[t] - tf[t])))
+        rows.append({"row": t, "bit_identical": bool(same), "max_abs_delta": d})
+        identical = identical and same
+    out = {"mode": "fp32-teacher-forced-control", "rows": n,
+           "bit_identical_all_rows": bool(identical),
+           "ids_equal_reference": bool(np.array_equal(tf_ids, ref_ids[:n])) if tf_ids is not None else None,
+           "rows_detail": rows,
+           "expected": "bit-identical (d=0) if the teacher-forcing plumbing is correct",
+           "verdict": "PASS" if identical else "FAIL"}
+    print(json.dumps(out, indent=1))
+    if args.json_out: Path(args.json_out).write_text(json.dumps(out, indent=1))
+    return 0 if identical else 1
+
+
 def run_teacher_mode(args) -> int:
     ref, ref_ids = load_capture(Path(args.ref))
     tf1, tf1_ids = load_capture(Path(args.teacher_fp16))
@@ -295,7 +350,7 @@ def run_teacher_mode(args) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ref", required=True)
+    ap.add_argument("--ref", default=None, help="reference capture (required except --compare-captures)")
     ap.add_argument("--fp16", default=None, help="FP16 capture (free-running mode; not needed for --envelope-from/teacher modes)")
     ap.add_argument("--repeat", default=None)
     ap.add_argument("--json-out", default=None)
@@ -303,12 +358,20 @@ def main() -> int:
     ap.add_argument("--teacher-fp16", default=None, help="teacher-forced FP16 capture (v2.1 acceptance)")
     ap.add_argument("--teacher-repeat", default=None, help="second teacher-forced FP16 capture (determinism)")
     ap.add_argument("--envelope", default=None, help="tier-2a envelope JSON (v2.1 bands)")
+    ap.add_argument("--compare-captures", nargs=2, default=None, metavar=("A", "B"),
+                    help="compare two same-prefix teacher-forced captures (e.g. CPU_EMU-TF vs FP16-NPU-TF): "
+                         "per-row/aggregate d_max/d_mean/dNLL/KL + top1 agreement + implementation-faithfulness class")
     ap.add_argument("--control", action="store_true",
                     help="FP32 teacher-forced control mode: require the capture to be BIT-IDENTICAL to the "
                          "reference rows (validates the teacher-forcing plumbing; exit 0 identical, 1 not)")
     ap.add_argument("--envelope-from", default=None,
                     help="injected 1.9e-3 teacher-forced FP32 capture to compute the envelope inline")
     args = ap.parse_args()
+    if args.compare_captures:
+        return run_compare_captures(args)
+    if not args.ref:
+        print("ERROR: --ref is required for this mode", file=sys.stderr)
+        return 3
     if args.control:
         if not args.teacher_fp16:
             print("ERROR: --control needs --teacher-fp16 <FP32 teacher-forced capture>", file=sys.stderr)
