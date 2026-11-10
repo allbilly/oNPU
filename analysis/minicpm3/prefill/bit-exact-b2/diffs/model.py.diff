@@ -1,0 +1,37 @@
+--- /home/orangepi/tg-exp-be-clean/tinygrad/llm/model.py	2026-11-10 21:30:06.077769443 +0800
++++ /home/orangepi/tg-exp-be-q/tinygrad/llm/model.py	2026-11-10 21:45:40.075489009 +0800
+@@ -81,6 +81,21 @@
+       except ValueError: pass
+   return gate * (gate * alpha).sigmoid().contiguous() * (up + up_bias)
+ 
++def _prefill_residual_add(h:Tensor, value:Tensor, scale:float) -> Tensor:
++  """`h + value*scale`, optionally folded into the dequantizer that produces `value`.
++
++  Opt-in (`ONPU_PREFILL_RESIDUAL_FUSE=1`): when `value` is a registered prefill projection
++  output whose parts are still un-materialized CPU dequantizers, one custom kernel
++  dequantizes every part in registers, sums them in the reference order, scales and adds the
++  residual. The fallback is byte-identical to the previous expression.
++  """
++  from tinygrad.llm.kernels.rockchip_int8 import ONPU_PREFILL_RESIDUAL_FUSE
++  if ONPU_PREFILL_RESIDUAL_FUSE:
++    from tinygrad.llm.kernels.rockchip_int8 import try_prefill_residual
++    if (fused:=try_prefill_residual(h,value,scale)) is not None:return fused
++  return h+value*scale
++
++
+ def apply_rope(x:Tensor, freqs_cis:Tensor) -> Tensor:
+   assert x.shape[-1] % 2 == 0
+   cos, sin = freqs_cis.reshape(1, 1, x.shape[2], -1).chunk(2, dim=-1)
+@@ -285,10 +300,10 @@
+         attention = self._attention(self.attn_norm(x),start_pos,state_trace=trace)
+       else:attention = self._attention(self.attn_norm(x),start_pos)
+       if self.config.post_norm:attention=self.attn_post_norm(attention)
+-      h = x+attention*self.config.residual_scale
++      h = _prefill_residual_add(x,attention,self.config.residual_scale)
+       feed_forward = self._feed_forward(self.ffn_norm(h))
+       if self.config.post_norm:feed_forward=self.ffn_post_norm(feed_forward)
+-      return (h+feed_forward*self.config.residual_scale).contiguous()
++      return _prefill_residual_add(h,feed_forward,self.config.residual_scale).contiguous()
+     return _run(x,start_pos,state_trace) if state_trace is not None else _run(x,start_pos)
+ 
+ class TransformerBlock(FFNBlock):

@@ -26,10 +26,21 @@ reference ids).
 
 | arm | tree / flags | TTFT (measured trial) | ids |
 |---|---|---|---|
-| BE-OFF | merged tree, all new flags OFF | 1691.7 ms | reference ✓ |
-| BE-CLEAN2 | row_fold + attn_rows | 1625.8 ms | reference ✓ |
 | **BE-FINAL** | **clean tree, row_fold + value_rowmajor + attn_rows** | **1576.8 ms** | **reference ✓** |
-| BE-ALL2 | merged tree, all four incl. quant-reuse (no-op) | 1579.7 ms | reference ✓ |
+| **BE-FINAL2** | **clean tree, same flags (replicate)** | **1581.8 ms** | **reference ✓** |
+| **BE-FINAL4** | **clean tree, same flags (replicate, later window)** | **1601.7 ms** | **reference ✓** |
+| BE-OFF-CLEAN2 | clean tree, all new flags OFF | 1773.2 ms | reference ✓ |
+| BE-OFF-CLEAN3 | clean tree, all new flags OFF (replicate) | 1736.8 ms | reference ✓ |
+| BE-CLEAN2 | merged tree, row_fold + attn_rows (diagnostic) | 1625.8 ms | reference ✓ |
+| BE-OFF | merged tree, all new flags OFF (diagnostic) | 1691.7 ms | reference ✓ |
+
+Claim baseline of record is the **clean-tree flags-OFF arms** (same six pinned source hashes as the
+bundle): 1773.2 / 1736.8 ms (n=2, late window; the earlier 1691.7 ms merged-tree arm is the same
+configuration in an earlier, faster window). Session variance is ±10 % between windows (RKLLM's own
+prefill moved 1447→1580 ms median between two same-session cohorts), so the durable number is
+**−115…−175 ms same-window** and a paired 55 °C soak is required for the final claim. The merged-tree arms (`BE-OFF`, `BE-CLEAN2`, and the
+exploratory `BE-ALL2` which additionally enabled the not-yet-bit-exact residual-fuse flag) are
+diagnostic only and are **not** cited as the claim baseline.
 
 In-session reference: local RKLLM warm **1440.1 / 1462.5 / 1579.1 ms** (median 1462.5); recorded
 RKLLM 1461.6 ms. Decode unchanged (5.9–6.0 tok/s; the 64 `generated_ids` match the reference in
@@ -39,7 +50,10 @@ profiled and overlap NPU/host.
 
 ## Contents
 
-- `files/` — the six changed sources (copied from the clean tree) + the two CPU tests.
+- `files/` — the six changed sources (copied from the clean tree) + three CPU tests; the third,
+  `test_cpu_mla_attn_rows.py`, is the committed bit-exactness test for the row-paired fused
+  attention kernel (flag OFF vs ON through the real `query_key_softmax_value` path: rows
+  2,3,4,7,8,16,32,64,128 × start 0/64/128/384 × poisoned tail, uint32 equality; 13 cases).
 - `diffs/` — unified diffs vs `/home/orangepi/tg-exp-stream` (the verified shipped stack).
 - `SHA256SUMS` — hashes of everything above.
 - `../arms/BE-OFF|BE-CLEAN2|BE-FINAL|BE-ALL2/` — hardware arm reports + logs + profiles.
@@ -75,6 +89,22 @@ Two host folds are staged but **not qualified yet** and stay default-OFF / exclu
    real graph every consumer materialises its own `capacity_input` copy, so the memo key never
    matches (measured: 4 hits out of 445 calls) — the real version of this fold has to share the
    payload structurally in `MLATransformerBlock._attention`.
+
+## Evidence pinning (audit C5)
+
+- Tree pin: the six source files in `files/` are the exact qualified tree
+  (`/home/orangepi/tg-exp-be-clean`); hashes are in `SHA256SUMS`. Any re-run must restore these six
+  files before measuring (the tree is shared with teammate debug work; a restore step is included in
+  the reproduce command).
+- Reference pin: `generated_ids` gate is `~/oNPU/analysis/minicpm3/recorded_reference.json`
+  sha256 `69d2b997…`; prompt tokens file sha256 `045dee77…` (both recorded in the arm JSONs'
+  `input_ids`/`checkpoint_sha256` fields).
+- Arm evidence: reports + logs are committed under `arms/` (arm logs carry the exact env flags;
+  reports carry `source_sha256`, `initial_clocks`, `generated_ids`).
+- In-session competitor cohort (7 identical RKLLM runs, same session): prefill ms
+  `[1463.2, 1560.4, 1432.9, 1431.8, 1429.2, 1459.7, 1447.3]`, median **1447.3** (recorded
+  reference 1461.6, min 1429.2) — RKLLM prefill is noisy on this box, so the final claim needs a
+  paired 55 °C soak, not a single-A/B.
 
 Evidence chain: `../attn-npu/verify/QUALIFICATION.md` §10–§12 (FP16 lever CUT), `benchmark.md`
 MiniCPM3-prefill section, `progress.md` §10, and `analysis/FUTURE_MODEL_SPEED_PLAN.md` M1.

@@ -97,10 +97,15 @@ bit-exact levers are now implemented, unit-tested and hardware-qualified togethe
 `E_64_40_16_4` 64-row slice copies), `ONPU_MLA_VALUE_ROWMAJOR=1` (CPU MLA value projection writes
 the token-major layout directly, dropping the transpose view + its materialisation) and
 `ONPU_MLA_ATTN_ROWS=2` (row-paired fused MLA qk+softmax+pv prefill kernel, removes the 33 % pool
-imbalance). Measured on hardware (warm-cache probe, 64 tokens, clocks pinned): TTFT
-**1591.7→1576.8 ms** baseline→clean tree (merged-tree arm 1579.7; clean flag-off arm 1691.7,
-matching the recorded 1683.9/1685.1 cohort within run noise), **`generated_ids` bit-identical to the
-recorded reference on every trial**, decode unchanged (5.9–6.0 tok/s). Bundle + arm evidence:
+imbalance). Measured on hardware (warm-cache probe, 64 tokens, clocks pinned): clean-tree flags-off
+baseline **1773.2 / 1736.8 ms** → qualified tree **1576.8 / 1581.8 / 1601.7 ms** (three replicates;
+−115…−175 ms same-window; the earlier merged-tree baseline arm 1691.7 vs 1576.8 is the same delta in a
+faster window), **`generated_ids` bit-identical to the recorded reference on every trial**, decode
+algorithm/submit count unchanged (312 submits/token). Session-to-session variance is ±10 % (RKLLM's
+own prefill moved 1447→1580 ms median between two same-session cohorts), so a paired 55 °C soak is
+the qualification step, not a single-window A/B. Round 2 added the structural q_a/kv_a quantize share
+(`ONPU_PREFILL_QUANT_SHARE`; 124 quantize launches + 124 uploads removed, provably bit-exact,
+hardware effect within noise): `analysis/minicpm3/prefill/bit-exact-b2/`. Bundle + arm evidence:
 `analysis/minicpm3/prefill/bit-exact-b1/` (diffs, files, SHA256SUMS, `BE-OFF/BE-CLEAN2/BE-FINAL/
 BE-ALL2` arm reports). Remaining gap to RKLLM 1461.6 ms ≈ **115 ms**, all host-side: fused MLA
 attention 466 ms, MLA projection 259, swiglu pack 77, quantize 58, dequantize 40, residual adds

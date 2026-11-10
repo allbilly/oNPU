@@ -753,3 +753,16 @@ MLA projection 259, swiglu pack 77, quantize 58, dequantize 40, residual adds 36
 ~80. Two folds are staged but NOT bit-exact yet (block-output residual fuse; structural q_a/kv_a
 quantize share) and stay default-OFF. Bundle: `analysis/minicpm3/prefill/bit-exact-b1/`
 (README + diffs + files + SHA256SUMS + `BE-OFF/BE-CLEAN2/BE-FINAL/BE-ALL2` arm reports).
+
+Round 2 (same session): the real q_a/kv_a quantize share was implemented structurally (share the
+quantized payload between the two projections that consume the same normalized tile; the earlier
+memo could not hit because each consumer materialises its own padded copy). It is provably
+bit-exact (CPU byte/uint32 tests + 15-test suite) and removes 124 quantize launches + 124 CPU→NPU
+payload uploads per prefill, but its measured hardware effect is within this box's ±10 % window
+noise (b1+qshare medians 1579.4 ms vs b1 1581.8 ms). Clean-tree flags-off baseline arms measured
+1773.2/1736.8 ms in the same late window, so the durable b1 delta is −115…−175 ms same-window, with
+`generated_ids` 64/64 identical in every trial of every arm. A paired 55 °C soak is required before
+any "faster than RKLLM" claim: RKLLM's own prefill moved 1447→1580 ms median between two same-session
+cohorts. Bundle: `analysis/minicpm3/prefill/bit-exact-b2/`; remaining identified host levers:
+fused attention components qk 239 / pv 147 / softmax 126 ms, projection 259 ms, swiglu pack 77 ms,
+and the staged-but-not-qualified residual fold.

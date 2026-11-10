@@ -1,0 +1,13 @@
+--- /home/orangepi/tg-exp-be-clean/tinygrad/llm/kernels/rockchip.py	2026-11-10 05:42:02.436799409 +0800
++++ /home/orangepi/tg-exp-be-q/tinygrad/llm/kernels/rockchip.py	2026-11-10 21:45:40.072155719 +0800
+@@ -851,6 +851,10 @@
+           elif pool is not None and not pool.active and (phase=='decode' or cpu_prefill_pool or recurrent_pool or mla_pool or expert_pool):
+             scope.enter_context(pool if phase=='decode' else pool.prefill())
+           if helper is not None and getattr(getattr(selected,'captured',None),'warmed',False): scope.enter_context(helper)
++          # The prefill quantize-share cache is per forward: drop it here so a captured graph
++          # can never observe a payload from an earlier forward/token.
++          from tinygrad.llm.kernels.rockchip_int8 import ONPU_PREFILL_QUANT_SHARE, clear_quantize_share
++          if ONPU_PREFILL_QUANT_SHARE:clear_quantize_share()
+           result = selected(*args, **kwargs)
+         if native_replay and getattr(selected,'captured',None) is not None:
+           from tinygrad.llm.kernels.rockchip_replay import RockchipCapturedJit
