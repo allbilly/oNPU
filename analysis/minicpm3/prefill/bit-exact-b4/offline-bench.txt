@@ -1,0 +1,9 @@
+BITDIFF fused-serial ffn=0 attn=0 | fused-createpercall ffn=0 attn=0 | fused-pool ffn=0 attn=0 | shipped-pool ffn=0 attn=0
+
+mode           shipped (3 deq + 2 add) fused (1-part + 2-part) delta         
+serial           4.9518 ms/block          2.7673 ms/block         -2.1845  x62 = -135.4 ms
+pthread/create   2.9131 ms/block          0.9573 ms/block         -1.9557  x62 = -121.3 ms
+parked-pool      2.5760 ms/block          0.7411 ms/block         -1.8349  x62 = -113.8 ms
+  serial         dequant(1part)=1.0780  add_ffn(4in)=0.9819  fused(1part)=1.1432  fused(2part)=1.6186
+  pthread/create dequant(1part)=0.3830  add_ffn(4in)=0.9757  fused(1part)=0.3985  fused(2part)=0.5421
+  parked-pool    dequant(1part)=0.2930  add_ffn(4in)=0.9847  fused(1part)=0.3045  fused(2part)=0.4342
