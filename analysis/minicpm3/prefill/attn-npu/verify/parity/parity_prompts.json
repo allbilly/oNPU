@@ -1,0 +1,73 @@
+{
+ "schema": "onpu.parity-prompts.v1",
+ "purpose": "competitor-parity prompt set",
+ "tokenizer_json": "/home/orangepi/vlm-bench/rkllm-target-reproduction-20261106/hf-minicpm3-openbmb-d6b14dda/tokenizer.json",
+ "tokenizer_sha256": "b00802b71a613e3f7df3899fe9643a3ff949736d333a2b892448a974383fe372",
+ "wikitext": "/home/orangepi/vlm-bench/fix-context-wikitext2-test.txt",
+ "wikitext_sha256": "d790b833ef8cf03a90db7bf1271b7520b83c45ce07ba3c1a9699df81e239eca0",
+ "reference_prompt_source": "/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/staged/w8a8-missing-domains-v1/minicpm3-4b.tokens",
+ "reference_prompt_sha256": "045dee778d566ed85cf95ddce32744d9eb847a3167e8e4f7c9ae1a259c865d47",
+ "note": "all primary prompts are exactly 128 tokens (single prefill chunk = the FP16 lever geometry); generation length 128 tokens (long generation); l1/l2 are informational long-context prompts whose scoring needs the deferred chunk-aware teacher-forced scorer",
+ "primary": [
+  {
+   "name": "p0_reference",
+   "path": "/home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/verify/parity/prompts/p0_reference.tokens",
+   "sha256": "045dee778d566ed85cf95ddce32744d9eb847a3167e8e4f7c9ae1a259c865d47",
+   "tokens": 128,
+   "kind": "benchmark reference prompt"
+  },
+  {
+   "name": "h1_rotate64",
+   "path": "/home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/verify/parity/prompts/h1_rotate64.tokens",
+   "sha256": "4f0e0c77a82367aa2f2bb195bad64e20e743335345d498e361f4921a9f587ad9",
+   "tokens": 128,
+   "kind": "pre-registered held-out prompt (derived)"
+  },
+  {
+   "name": "h2_reverse",
+   "path": "/home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/verify/parity/prompts/h2_reverse.tokens",
+   "sha256": "52eda68d68bc4e20b6425e514a0d883f57f4ae3074c6bf7889af93852c108625",
+   "tokens": 128,
+   "kind": "pre-registered held-out prompt (derived)"
+  },
+  {
+   "name": "h3_shuffle_20261110",
+   "path": "/home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/verify/parity/prompts/h3_shuffle_20261110.tokens",
+   "sha256": "7603fe689ae61746ec0a014b30a86de77588817c748c0f0a8e480c99d2f991db",
+   "tokens": 128,
+   "kind": "pre-registered held-out prompt (derived)"
+  },
+  {
+   "name": "r1_wikitext",
+   "path": "/home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/verify/parity/prompts/r1_wikitext.tokens",
+   "sha256": "7b232a716eb6dc338c0c3d0957595bc99ca7a1fa6a006e61402460be7da65f82",
+   "tokens": 128,
+   "kind": "realistic natural text (wikitext span r1)"
+  },
+  {
+   "name": "r2_wikitext",
+   "path": "/home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/verify/parity/prompts/r2_wikitext.tokens",
+   "sha256": "09b17637f643a2e72adc1e25689f5826a423abfd22dee5e0575f1a90e86ef05d",
+   "tokens": 128,
+   "kind": "realistic natural text (wikitext span r2)"
+  }
+ ],
+ "informational": [
+  {
+   "name": "r1_wikitext_384",
+   "path": "/home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/verify/parity/prompts/r1_wikitext_384.tokens",
+   "sha256": "cb586546cb3d9995d4b7c65a5971feb6a860e48dac077cce926cfb237a161bf5",
+   "tokens": 384,
+   "kind": "long-context informational (NOT acceptance; needs multi-chunk scorer)",
+   "blocked_on": "chunk-aware teacher-forced scorer (deferred)"
+  },
+  {
+   "name": "r2_wikitext_384",
+   "path": "/home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/verify/parity/prompts/r2_wikitext_384.tokens",
+   "sha256": "c9bd650e09e187d0b5d67edd233d69b40a4fd804f1ddedcbad1ce42d0ec4c210",
+   "tokens": 384,
+   "kind": "long-context informational (NOT acceptance; needs multi-chunk scorer)",
+   "blocked_on": "chunk-aware teacher-forced scorer (deferred)"
+  }
+ ]
+}

@@ -86,6 +86,17 @@ code mismatch <= 2% (recorded 0.69% / 1.33%) - necessary, not sufficient.
 After A1-A7 PASS: mint the new reference from a normal non-capture run and run the soak
 (`QUALITY_STATUS_20261110.md` §soak; `--ids-ref` mandatory).
 
+**Semantics of the amended gate (pre-registered, 2026-11-10 19:22).** Exact equality of
+ids/logits to the FP32 reference is **superseded by construction** for this lever: the authorized
+path uses FP16 CTA attention (as does the vendor RKLLM baseline's prefill attention), so the gate
+does **not** test "equal logits". It tests **"a same-size perturbation produces same-size logit
+motion"**: A2/A3 compare the FP16 arm's same-prefix logit motion against the tier-2a injected-noise
+envelope E (2xE + slack, with an absolute O(1) BUG guard); A1 compares per-stage attention values
+to the exact FP32 reference on real operands; ids/structure are informational. E is measured on
+the **same prompt/prefix** as the FP16 arm (FP32 tree + `--inject-attn-rms 1.9e-3 --teacher-force
+<same prefix ids>`), so both sides of the comparison share the prompt, prefix, tokenizer and
+capture protocol.
+
 ## 3. Explicit supersession
 
 Original `FIX_GATE.md` S2 (non-degenerate greedy as pass/fail), S4 (free-running v2
@@ -228,3 +239,32 @@ Required dump fixes (minicpm-prefill; relayed): stash the **padded concrete** op
 (`capacity_input(...)`) instead of symbolic views; derive `ctx_npu` from the dumped `ctx`
 (`ctx.transpose(1,0,2).reshape(rows,-1)`); port the guarded/float64 `exp2v` in the comparator;
 optionally dump the reference expansions. Until then A1 remains INCOMPLETE and no A1 verdict exists.
+
+
+## 8. Competitor-parity acceptance for benchmark.md (pre-registered 2026-11-10 19:22)
+
+Full protocol: `verify/parity/PARITY_PROTOCOL.md` (prompt manifest `parity_prompts.json` sha256
+`1983970f...`). Summary:
+- **Prompt set (6 primary, all 128 tokens = the FP16 lever's single-chunk geometry):** reference
+  `p0_reference`, the three held-out prompts `h1/h2/h3`, and two **realistic wikitext** prompts
+  `r1_wikitext`/`r2_wikitext`; generation length **128 tokens** (long generation). Two 384-token
+  long-context prompts are pre-registered as informational only (not acceptance; only the first
+  chunk runs the FP16 lever and their scoring needs the deferred chunk-aware teacher-forced
+  scorer - design in the protocol).
+- **Engines:** oNPU-fp16 = normal non-capture run of the fixed tree (ids from the benchmark
+  report; text decoded via `decode_ids.py`); RKLLM W8A8 = new `verify/parity/rkllm_generate.cpp`
+  (collects `RKLLMResult.token_id` + text with the recorded greedy recipe, because the stock
+  runner prints no ids/text), built with `verify/parity/build_rkllm_generate.sh`.
+- **Scoring:** each engine's own 128-token continuation is used for degeneracy/text; the NLL
+  comparison uses the **first 32 continuation tokens** (pre-registered: JIT=0 teacher-forced decode
+  is ~5.9 s/token, so 32 keeps the window practical while giving 192 paired token positions).
+  Score under the exact FP32 reference model by teacher forcing (`capture_logits.py
+  --teacher-force <G32> --tokens 32`; `parity_eval.py score`).
+- **Pre-registered band:** per prompt PASS iff `|mean ΔNLL(oNPU - RKLLM)| <= 0.05 nats` and the
+  paired-bootstrap 95% CI (B=10000, seed=20261110) lies inside [-0.05,+0.05]; overall PASS iff all
+  6 prompts and the pooled 192 paired tokens pass. Ids equality is not required.
+- **Degeneracy check:** 128-token continuation metrics (distinct/freq/run/period) are reported as
+  diagnostics only; a period-p<=4 with <=2 mismatches is flagged for Lead review.
+- **Semantics:** this compares the oNPU engine against the actual baseline engine (which itself
+  uses fp16 prefill attention), not against an unreachable FP32 bit-basis; the FP32 reference is
+  the scorer only.
