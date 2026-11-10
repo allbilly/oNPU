@@ -102,3 +102,22 @@ Remaining host work (~1706 vs local RKLLM ~1461.6; need ~-245 ms):
    copies ~50, rmsnorm 16),
 3. padded-score/probability tail traffic in the remaining buffers,
 4. NPU phase 462 ms (needs SDK tiling; K-split empirically rejected).
+
+## Update (2026-11-10, round 11): fused query split (ONPU_MLA_FUSED_QUERY=1)
+
+One kernel reads the q_b projection output (rows x 40x96) and writes the padded
+head-major q_nope (40,capacity,64) and the RoPE-rotated q_rope (40,capacity,32),
+replacing the reshape/transpose copy, the q_nope pad (capacity_input) and the two
+rope elementwise ops. The rotation reproduces the reference expression order and
+the pad zeros match the pad_to contract.
+
+Measured (prefill probe): TTFT 1699.8/1712.4 -> **1683.9/1685.1 ms**; the E_ rope
+and q_nope pad labels disappear. Exactness: CPU uint32 equality of both outputs
+(maxdiff 0.0) and 64/64 generated ids identical to the recorded reference.
+
+Prefill trajectory: 2407 recorded -> 2300 -> 1911 -> 1850 -> 1799 -> 1706 -> **1684 ms**.
+
+Remaining measured host items after the fusions: f16->f32 residual cast (39 ms,
+source not yet localised), E_* layout reshapes (~55 ms), swiglu pack (76),
+quantize (57), dequantize (39), copies (~50), projection (255, near peak),
+NPU (462, needs SDK tiling).

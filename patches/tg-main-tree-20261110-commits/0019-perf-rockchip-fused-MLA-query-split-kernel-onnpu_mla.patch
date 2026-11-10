@@ -1,0 +1,164 @@
+From d08c39af1e76b11a5f308dd3f15a3ff207deed1b Mon Sep 17 00:00:00 2001
+From: lead <lead@local>
+Date: Tue, 10 Nov 2026 12:31:02 +0800
+Subject: [PATCH 19/20] perf(rockchip): fused MLA query split kernel
+ (onnpu_mla_fused_query)
+
+One kernel reads the q_b projection output (rows x 40x96) and writes the padded
+head-major q_nope (40,capacity,64) plus the RoPE-rotated q_rope
+(40,capacity,32), replacing three graph ops: the reshape/transpose layout copy,
+the q_nope pad copy (capacity_input) and the separate rope elementwise kernels.
+The rotation reproduces the reference expression order
+(x1*cos - x2*sin, x2*cos + x1*sin) and the pad zeros match the pad_to contract,
+so values are identical.
+
+Measured (prefill probe): TTFT 1699.8/1712.4 -> 1683.9/1685.1 ms; the E_ rope
+and q_nope pad labels disappear. Bit-exactness: CPU uint32 equality of both
+outputs vs the reference path (maxdiff 0.0) and the 64 generated ids match the
+recorded reference on hardware. Guarded by ONPU_MLA_FUSED_QUERY and only taken
+on the prefill trace (capacity>1); decode is untouched.
+---
+ .../llm/kernels/rockchip_mla_attention.py     | 42 +++++++++++++++++++
+ tinygrad/llm/kernels/rockchip_mla_rope.c      | 31 ++++++++++++++
+ tinygrad/llm/model.py                         | 13 ++++--
+ 3 files changed, 83 insertions(+), 3 deletions(-)
+ create mode 100644 tinygrad/llm/kernels/rockchip_mla_rope.c
+
+diff --git a/tinygrad/llm/kernels/rockchip_mla_attention.py b/tinygrad/llm/kernels/rockchip_mla_attention.py
+index 59eb2c1c6..d3943aa0e 100644
+--- a/tinygrad/llm/kernels/rockchip_mla_attention.py
++++ b/tinygrad/llm/kernels/rockchip_mla_attention.py
+@@ -29,6 +29,10 @@ ONPU_MLA_QK_SOFTMAX = ContextVar('ONPU_MLA_QK_SOFTMAX',0)
+ # kernel, so the probability matrix never reaches memory either (13 MB write +
+ # read per layer removed). Same exact pv accumulation/shortcut/tail guard.
+ ONPU_MLA_FUSED_ATTN = ContextVar('ONPU_MLA_FUSED_ATTN',0)
++# Opt-in (default 0): one fused kernel splits the q_b projection output into the
++# padded head-major q_nope and the rotated q_rope, replacing the transpose copy,
++# the q_nope pad and the separate rope kernels (pure layout + exact elementwise).
++ONPU_MLA_FUSED_QUERY = ContextVar('ONPU_MLA_FUSED_QUERY',0)
+ 
+ 
+ @functools.cache
+@@ -99,6 +103,25 @@ def _fused_program(out:UOp, inp:UOp, rope_inp:UOp, cache:UOp, start:UOp, rows:UO
+     UOp(Ops.BINARY,arg=renderer.compiler.compile_cached(source))))
+ 
+ 
++_QUERY_HEAD_ENTRY = '''
++void rockchip_mla_query_head_entry(float *nope,float *rope,const float *src,const float *table,
++                                   const int *start,const int *rows) {
++  rockchip_mla_query_head(nope,rope,src,table,start,rows);
++}
++'''
++
++
++@functools.cache
++def _query_head_program(nope:UOp, rope:UOp, src:UOp, table:UOp, start:UOp, rows:UOp) -> UOp:
++  source=Path(__file__).with_name('rockchip_mla_rope.c').read_text()+_QUERY_HEAD_ENTRY
++  inputs=(nope,rope,src,table,start,rows)
++  renderer=_renderer()
++  sink=UOp.sink(*inputs,arg=KernelInfo('rockchip_mla_query_head_entry'))
++  info=replace(ProgramInfo.from_sink(sink,renderer.target),outs=(0,1),ins=(2,3,4,5))
++  return UOp(Ops.PROGRAM,arg=info,src=(sink,UOp(Ops.LINEAR,src=inputs),UOp(Ops.SOURCE,arg=source),
++    UOp(Ops.BINARY,arg=renderer.compiler.compile_cached(source))))
++
++
+ def _bounds(start:int|UOp, rows:int|UOp, capacity:int, context:int):
+   if (isinstance(start,bool) or not isinstance(start,(int,UOp)) or isinstance(rows,bool) or not isinstance(rows,(int,UOp))
+       or isinstance(start,int) and not 0<=start<context or isinstance(start,UOp) and not 0<=start.vmin<=start.vmax<context
+@@ -117,6 +140,7 @@ class MLAAttention:
+     self.fused_softmax=bool(ONPU_MLA_FUSED_SOFTMAX)
+     self.qk_softmax=bool(ONPU_MLA_QK_SOFTMAX) and (heads,context,width,values)==(40,512,288,256)
+     self.fused_attn=bool(ONPU_MLA_FUSED_ATTN) and (heads,context,width,values)==(40,512,288,256)
++    self.fused_query=bool(ONPU_MLA_FUSED_QUERY) and (heads,context,width,values)==(40,512,288,256)
+     self._pool=lambda:pool  # Keep worker-library internals out of state-dict walks.
+ 
+   def _validate(self, x:Tensor, cache:Tensor, start:int|UOp, rope:Tensor|None=None):
+@@ -213,6 +237,24 @@ class MLAAttention:
+ 
+   def query_key(self, query:Tensor, cache:Tensor, start:int|UOp, *, rope:Tensor|None=None) -> Tensor:
+     return self._run(query,cache,start,True,rope)
++  def split_query(self, q_proj:Tensor, table:Tensor, start:int|UOp) -> tuple[Tensor,Tensor]:
++    """Fused q_b-output split: returns (q_nope, q_rope) in the kernel layout."""
++    if not self.fused_query:raise ValueError('Fused MLA query split is not enabled for this geometry')
++    rows=q_proj.shape[1]
++    capacity=128
++    _bounds(start,rows,capacity,self.context)
++    src=capacity_input(q_proj).reshape(capacity,self.heads*96).contiguous()
++    table_view=table.reshape(-1,32).contiguous()
++    position=Tensor(start,device='CPU',dtype=dtypes.int).reshape(1).clone()
++    count=Tensor(rows,device='CPU',dtype=dtypes.int).reshape(1).clone()
++    nope=Tensor.empty(1,self.heads,capacity,64,device='CPU',dtype=dtypes.float)
++    rope=Tensor.empty(1,self.heads,capacity,32,device='CPU',dtype=dtypes.float)
++    result=nope.custom_kernel(rope,src,table_view,position,count,
++      fxn=lambda n,r,s,t,p,c:_query_head_program(n,r,s,t,p,c))
++    nope_out,rope_out=result[0],result[1]
++    return (mark_zero_tail(nope_out[:,:,:rows,:],nope_out,'mla_q_nope'),
++            mark_zero_tail(rope_out[:,:,:rows,:],rope_out,'mla_q_rope'))
++
+   def query_key_softmax(self, query:Tensor, cache:Tensor, start:int|UOp, *, rope:Tensor|None=None) -> Tensor:
+     """Fused prefill qk + exact softmax: returns the same probability tensor the
+     qk + rockchip_mla_softmax pair would produce, without the padded score buffer."""
+diff --git a/tinygrad/llm/kernels/rockchip_mla_rope.c b/tinygrad/llm/kernels/rockchip_mla_rope.c
+new file mode 100644
+index 000000000..7a4bea739
+--- /dev/null
++++ b/tinygrad/llm/kernels/rockchip_mla_rope.c
+@@ -0,0 +1,31 @@
++#include <stddef.h>
++/* Fused MLA query-head kernel: split the q_b projection output into the padded
++   head-major q_nope and the RoPE-rotated q_rope in one pass, so neither the
++   transpose copy nor the q_nope pad nor the separate rope kernel is needed.
++   The rotation reproduces the reference (x1*cos - x2*sin, x2*cos + x1*sin)
++   element order exactly. */
++static void mla_query_head_part(float *nope,float *rope,const float *src,const float *table,
++                                int heads,int capacity,int rows,int start,int row_begin,int row_end) {
++  const int row_width=heads*96;
++  for(int r=row_begin;r<row_end;r++) {
++    const float *s=src+(size_t)r*row_width;
++    const float *cs=table+(size_t)(start+r)*32;
++    for(int h=0;h<heads;h++) {
++      const float *q=s+(size_t)h*96;
++      float *n=nope+((size_t)h*capacity+r)*64;
++      float *ro=rope+((size_t)h*capacity+r)*32;
++      for(int d=0;d<64;d++)n[d]=q[d];
++      for(int d=0;d<16;d++) {
++        float x1=q[64+d],x2=q[80+d];
++        ro[d]=(x1*cs[d])-(x2*cs[16+d]);
++        ro[16+d]=(x2*cs[d])+(x1*cs[16+d]);
++      }
++    }
++  }
++}
++void rockchip_mla_query_head(float *nope,float *rope,const float *src,const float *table,const int *start,const int *rows) {
++  if(*start<0||*rows<1||*rows>128||*start+*rows>1024)__builtin_trap();
++  for(int i=0;i<40*128*64;i++)nope[i]=0.0f;
++  for(int i=0;i<40*128*32;i++)rope[i]=0.0f;
++  mla_query_head_part(nope,rope,src,table,40,128,*rows,*start,0,*rows);
++}
+diff --git a/tinygrad/llm/model.py b/tinygrad/llm/model.py
+index f737b317b..cb569d1cd 100644
+--- a/tinygrad/llm/model.py
++++ b/tinygrad/llm/model.py
+@@ -451,9 +451,16 @@ class MLATransformerBlock(FFNBlock):
+     B, T, _ = x.shape
+     q_nope_head_dim = self.config.head_dim - self.config.rope_dim
+     q_proj = self.attn_q_b(self.attn_q_a_norm(self.attn_q_a(x))) if self.config.q_lora_rank > 0 else self.attn_q(x)
+-    q = q_proj.reshape(B, T, self.config.n_heads, self.config.head_dim).transpose(1, 2)
+-    q_nope, q_rope = q[..., :q_nope_head_dim], q[..., q_nope_head_dim:]
+-    if not self.config.ssm or not self.config.ssm.kda: q_rope = apply_rope(q_rope, self.freqs_cis[start_pos:start_pos+T])
++    mla_hint = getattr(self,'cpu_mla_attention',None)
++    fused_query = (mla_hint is not None and getattr(mla_hint,'fused_query',False)
++                   and int(q_proj.max_shape[1])>1 and not getenv('ONPU_MLA_LEGACY_Q',0)
++                   and (not self.config.ssm or not self.config.ssm.kda))
++    if fused_query:
++      q_nope, q_rope = mla_hint.split_query(q_proj, self.freqs_cis, start_pos)
++    else:
++      q = q_proj.reshape(B, T, self.config.n_heads, self.config.head_dim).transpose(1, 2)
++      q_nope, q_rope = q[..., :q_nope_head_dim], q[..., q_nope_head_dim:]
++      if not self.config.ssm or not self.config.ssm.kda: q_rope = apply_rope(q_rope, self.freqs_cis[start_pos:start_pos+T])
+     projections=getattr(self,'npu_mla_projections',None) or getattr(self,'cpu_mla_projections',None)
+     q_nope = projections.query(q_nope) if projections is not None else q_nope @ self.attn_k_b["weight"].transpose(-1, -2)
+ 
+-- 
+2.34.1
+
