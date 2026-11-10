@@ -508,6 +508,22 @@ changes the FP32-arm logits (guards the `mark_zero_tail`/`_zeroed` recovery inte
 exclude `tier2/files/__pycache__` and `.ruff_cache` from the staged delivery (hygiene; not in
 the hashed files).
 
+**Tier-2 re-audit after the T2a fix (17:45): PASS - ready for a GREY contingency.** The fixed
+staged files were re-verified on disk: `STAGED_TIER2.md 77d5ec9d...`, T2a
+`rockchip_mla_attention.py 960472ad...` (supersedes `c0a5b26c...`), T2b
+`rockchip_mla_npu_attn.py b4317477...` (unchanged), diffs regenerated with `a/`-`b/` labels -
+`tier2a-inject-rms.diff b05013b2...` (33 lines), `tier2b-skip-layers.diff 92e9ab1b...` (39
+lines); **both apply cleanly with `patch -p1 --dry-run` against copies of the frozen kernels**
+(rc=0); staged dirs are source-only (pycache/ruff caches removed); frozen runtime hashes on
+disk still `dd00c63...`/`dce81c87...`. The T2a generator is now deterministic
+`numpy.random.default_rng(20261110).standard_normal((1,heads,capacity,values)) * rms` cast to
+float32 at the same fused `query_key_softmax_value()` context - true Gaussian, independent of
+timing/order, no float32 integer-precision collapse, no-op when unset/0. The required
+smoke-first step (`ONPU_ATTN_DEBUG_INJECT_RMS=0.05` FP32 capture must visibly change
+logits/ids before the `1.9e-3` calibration) is in the staged doc. On a GREY classification the
+Lead unfreezes the tree, both exact hashes above are re-verified, and tier-2 captures run under
+the same gate protocol; no change to the FINAL 12-file runtime set unless a fix ships.
+
 **MANIFEST FINAL + confirmation arm (npu-fuse, 17:38).** `wiring/merged/{MANIFEST.md,manifest.json}`
 status FINAL; tree frozen, **12/12 unchanged** since the 17:24 audit (independently re-verified
 by npu-fuse and by me at 17:32: cleaned `dce81c87...` attn, `104c0161...` ops; runtime files
