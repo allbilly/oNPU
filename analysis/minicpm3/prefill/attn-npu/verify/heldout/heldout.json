@@ -1,0 +1,26 @@
+{
+ "source": "/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/staged/w8a8-missing-domains-v1/minicpm3-4b.tokens",
+ "source_sha256": "045dee778d566ed85cf95ddce32744d9eb847a3167e8e4f7c9ae1a259c865d47",
+ "tokens": 128,
+ "purpose": "pre-registered held-out prompts for v2 gate Q3 (3x128 tokens)",
+ "prompts": [
+  {
+   "name": "h1_rotate64",
+   "path": "/home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/verify/heldout/h1_rotate64.tokens",
+   "sha256": "4f0e0c77a82367aa2f2bb195bad64e20e743335345d498e361f4921a9f587ad9",
+   "token_ids_sha256": "9e60368d1ea0239a8d27f438716ecdd46dd1f77456f5e824de167899e32b00e4"
+  },
+  {
+   "name": "h2_reverse",
+   "path": "/home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/verify/heldout/h2_reverse.tokens",
+   "sha256": "52eda68d68bc4e20b6425e514a0d883f57f4ae3074c6bf7889af93852c108625",
+   "token_ids_sha256": "2deca68815b410ffa90768b60c63ea2c94835927e6943fd8d543768765adf7f1"
+  },
+  {
+   "name": "h3_shuffle_20261110",
+   "path": "/home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/verify/heldout/h3_shuffle_20261110.tokens",
+   "sha256": "7603fe689ae61746ec0a014b30a86de77588817c748c0f0a8e480c99d2f991db",
+   "token_ids_sha256": "53a56fb59eb71598e88ce83dda41df1df7ecfa9cc20d7967bfaf9d4138a0aca8"
+  }
+ ]
+}

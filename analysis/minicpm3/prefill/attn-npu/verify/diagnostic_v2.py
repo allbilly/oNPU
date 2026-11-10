@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Independent numpy re-derivation of the v2 quality classification (task-29 deliverable D).
+
+Purpose: recompute EVERY number in the classification table directly from the raw logits
+captures, with this file's own code (no import of the shipped quality_harness.py), so the
+verdict is independently reproducible. Optionally diffs its aggregates against a shipped-harness
+JSON and reports structure metrics used by FIX_GATE.md stage 1 (non-degenerate greedy).
+
+Inputs (all produced by verify/capture_logits.py, measured trial only):
+  --ref    FP32 reference capture npz (e.g. /tmp/minicpm/gate2/ref_fp32.norm.npz)
+  --fp16   fixed-build FP16 capture npz #1
+  --repeat fixed-build FP16 capture npz #2 (determinism; strongly recommended)
+Each npz: logits float32 (tokens, vocab), ids int64/int32 (tokens,) (ids optional but expected).
+Thresholds are the pre-registered ones from QUALIFICATION.md §3.2 (copied here deliberately).
+Exit codes: 0 = NOISE-CONSISTENT, 2 = GREY, 1 = BUG, 3 = usage/format error.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+# Pre-registered v2 thresholds (QUALIFICATION.md §3.2, written 2026-11-10 17:20).
+BUG_DMAX, BUG_MEDIAN_D, BUG_FLIP_MARGIN, BUG_BIAS, BUG_TOP1_AGREE = 1.0, 0.30, 1.0, 1.0, 48
+NOISE_DMAX, NOISE_MEDIAN_D, NOISE_MEAN_NLL, NOISE_MAX_NLL = 0.5, 0.15, 0.10, 0.5
+NOISE_FLIP_MARGIN, NOISE_SAFE_FRAC, NOISE_BIAS, NOISE_TOP1_AGREE, NOISE_MEAN_KL = 0.5, 0.90, 0.5, 60, 0.01
+PREFILL_LOCALIZE_FACTOR = 2.0
+
+
+def load_capture(path: Path) -> tuple[np.ndarray, np.ndarray | None]:
+    z = np.load(path)
+    logits = np.asarray(z["logits"], dtype=np.float64)
+    ids = np.asarray(z["ids"]).reshape(-1) if "ids" in z.files and np.asarray(z["ids"]).size else None
+    if logits.ndim != 2:
+        raise ValueError(f"{path}: logits must be 2-D, got {logits.shape}")
+    return logits, ids
+
+
+def log_softmax(x: np.ndarray) -> np.ndarray:
+    m = np.max(x)
+    z = m + np.log(np.exp(x - m).sum())
+    return x - z
+
+
+def step_metrics(ref: np.ndarray, sim: np.ndarray) -> dict:
+    lr, ls = log_softmax(ref), log_softmax(sim)
+    pr, ps = np.exp(lr), np.exp(ls)
+    order = np.argsort(-ref, kind="stable")  # first-maximum like the shipped argmax
+    top1, top2 = int(order[0]), int(order[1])
+    margin = float(ref[top1] - ref[top2])
+    delta = sim - ref
+    d = np.abs(delta)
+    ce_ref = float(-lr[top1])
+    ce_sim = float(-ls[top1])
+    kl = float(np.sum(pr * (np.log(np.maximum(pr, 1e-300)) - np.log(np.maximum(ps, 1e-300)))))
+    sim_top1 = int(np.argmax(sim))
+    return {"step": len(step_metrics.calls) if False else None,
+            "ref_top1": top1, "sim_top1": sim_top1, "margin": margin,
+            "d_max": float(d.max()), "d_mean": float(d.mean()),
+            "dnll": ce_sim - ce_ref, "kl": kl,
+            "flip": sim_top1 != top1, "safe": bool(d.max() < 0.5 * margin)}
+
+
+def structure_metrics(ids: np.ndarray | None, ref_ids: np.ndarray | None) -> dict:
+    if ids is None:
+        return {"available": False}
+    n = len(ids)
+    values, counts = np.unique(ids, return_counts=True)
+    max_run, run = 1, 1
+    for i in range(1, n):
+        run = run + 1 if ids[i] == ids[i - 1] else 1
+        max_run = max(max_run, run)
+    # quiet/attractor detector: smallest period p<=8 whose mismatch over the last 32 tokens <=2.
+    periodic_p, periodic_mismatch = None, None
+    tail = ids[-32:] if n >= 32 else ids
+    for p in range(1, 9):
+        if len(tail) <= p:
+            continue
+        mm = int(np.count_nonzero(tail[p:] != tail[:-p]))
+        if periodic_p is None or mm < periodic_mismatch:
+            periodic_p, periodic_mismatch = p, mm
+    last32_repeat = int(np.count_nonzero(ids[1:] == ids[:-1]))
+    ref_metrics = None
+    if ref_ids is not None and len(ref_ids):
+        rv, rc = np.unique(ref_ids, return_counts=True)
+        ref_metrics = {"distinct": int(len(rv)), "max_freq": int(rc.max()),
+                       "max_freq_frac": float(rc.max() / len(ref_ids))}
+    return {"available": True, "tokens": n, "distinct": int(len(values)),
+            "max_freq": int(counts.max()), "max_freq_frac": float(counts.max() / n),
+            "max_run": int(max_run), "adjacent_repeats": last32_repeat,
+            "best_period": periodic_p, "best_period_mismatch_in_last32": periodic_mismatch,
+            "ref": ref_metrics,
+            # FIX_GATE stage-1 absolute health bands (calibrated against the FP32 reference:
+            # distinct 22/64, max_freq_frac 0.156, max_run 2, no period tail).
+            "healthy": bool(len(values) >= 16 and counts.max() / n <= 0.30 and max_run <= 3
+                            and not (periodic_p is not None and periodic_mismatch is not None
+                                     and periodic_mismatch <= 2 and periodic_p <= 4))}
+
+
+def classify(agg: dict, determinism: bool | None) -> tuple[str, list[str], list[str]]:
+    bug: list[str] = []
+    noise: list[str] = []
+    if determinism is False:
+        bug.append("repeat capture not bit-identical (determinism)")
+    if agg["d_max"] > BUG_DMAX: bug.append(f"d_max {agg['d_max']:.4f} > {BUG_DMAX}")
+    if agg["median_d"] > BUG_MEDIAN_D: bug.append(f"median_d {agg['median_d']:.4f} > {BUG_MEDIAN_D}")
+    if any(m > BUG_FLIP_MARGIN for m in agg["flip_margins"]):
+        bug.append(f"flip at reference margin > {BUG_FLIP_MARGIN}: {agg['flip_margins']}")
+    if agg["bias_max"] > BUG_BIAS: bug.append(f"systematic bias {agg['bias_max']:.4f} > {BUG_BIAS}")
+    if agg["top1_agreement"] < BUG_TOP1_AGREE:
+        bug.append(f"top1 agreement {agg['top1_agreement']}/{agg['steps']} < {BUG_TOP1_AGREE}")
+    if agg["d_prefill_row0"] > PREFILL_LOCALIZE_FACTOR * max(agg["d_decode_median"], 1e-12) \
+            and agg["d_prefill_row0"] > 0.5:
+        bug.append(f"prefill row0 d {agg['d_prefill_row0']:.4f} > {PREFILL_LOCALIZE_FACTOR}x decode median")
+    if not bug:
+        if agg["d_max"] > NOISE_DMAX: noise.append(f"d_max > {NOISE_DMAX}")
+        if agg["median_d"] > NOISE_MEDIAN_D: noise.append(f"median_d > {NOISE_MEDIAN_D}")
+        if agg["mean_dnll"] > NOISE_MEAN_NLL: noise.append(f"mean_dnll > {NOISE_MEAN_NLL}")
+        if agg["max_dnll"] > NOISE_MAX_NLL: noise.append(f"max_dnll > {NOISE_MAX_NLL}")
+        if any(m > NOISE_FLIP_MARGIN for m in agg["flip_margins"]):
+            noise.append(f"flip margin > {NOISE_FLIP_MARGIN}")
+        if agg["safe_frac"] < NOISE_SAFE_FRAC: noise.append(f"safe_frac < {NOISE_SAFE_FRAC}")
+        if agg["bias_max"] > NOISE_BIAS: noise.append(f"bias > {NOISE_BIAS}")
+        if agg["top1_agreement"] < NOISE_TOP1_AGREE:
+            noise.append(f"top1 agreement {agg['top1_agreement']}/{agg['steps']} < {NOISE_TOP1_AGREE}")
+        if agg["mean_kl"] > NOISE_MEAN_KL: noise.append(f"mean_kl > {NOISE_MEAN_KL}")
+    if bug: return "BUG", bug, noise
+    if noise: return "GREY", bug, noise
+    return "NOISE-CONSISTENT", bug, noise
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ref", required=True)
+    ap.add_argument("--fp16", required=True)
+    ap.add_argument("--repeat", default=None)
+    ap.add_argument("--json-out", default=None)
+    ap.add_argument("--harness-json", default=None, help="optional shipped quality-gate.json to diff")
+    args = ap.parse_args()
+    try:
+        ref, ref_ids = load_capture(Path(args.ref))
+        sim, sim_ids = load_capture(Path(args.fp16))
+        rep, rep_ids = (load_capture(Path(args.repeat)) if args.repeat else (None, None))
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 3
+    if ref.shape != sim.shape:
+        print(f"ERROR: shape mismatch ref {ref.shape} vs fp16 {sim.shape}", file=sys.stderr)
+        return 3
+    steps = ref.shape[0]
+    per = []
+    for t in range(steps):
+        row = step_metrics(ref[t], sim[t]); row["step"] = t; per.append(row)
+    margins = [r["margin"] for r in per]
+    dmaxs = [r["d_max"] for r in per]
+    delta = sim - ref
+    determinism = None
+    if rep is not None:
+        determinism = bool(rep.shape == sim.shape
+                           and np.array_equal(sim.view(np.uint32), rep.view(np.uint32))
+                           and (rep_ids is None or sim_ids is None or np.array_equal(sim_ids, rep_ids)))
+    agg = {"steps": steps, "vocab": int(ref.shape[1]),
+           "top1_flips": sum(r["flip"] for r in per),
+           "flip_steps": [r["step"] for r in per if r["flip"]],
+           "flip_margins": [r["margin"] for r in per if r["flip"]],
+           "top1_agreement": steps - sum(r["flip"] for r in per),
+           "d_max": float(max(dmaxs)), "median_d": float(np.median(dmaxs)),
+           "mean_d": float(np.mean([r["d_mean"] for r in per])),
+           "mean_dnll": float(np.mean([r["dnll"] for r in per])),
+           "max_dnll": float(max(r["dnll"] for r in per)),
+           "mean_kl": float(np.mean([r["kl"] for r in per])), "max_kl": float(max(r["kl"] for r in per)),
+           "bias_max": float(np.abs(delta.mean(axis=0)).max()),
+           "safe_frac": float(np.mean([r["safe"] for r in per])),
+           "min_margin": float(min(margins)), "max_margin": float(max(margins)),
+           "d_prefill_row0": float(dmaxs[0]),
+           "d_decode_median": float(np.median(dmaxs[1:])) if steps > 1 else 0.0,
+           "ids_identical": (bool(np.array_equal(sim_ids, ref_ids))
+                             if sim_ids is not None and ref_ids is not None else None),
+           "determinism": determinism}
+    verdict, bug, noise = classify(agg, determinism)
+    structure = structure_metrics(sim_ids, ref_ids)
+    result = {"verdict": verdict, "bug_signals": bug, "noise_failures": noise,
+              "aggregate": agg, "structure": structure, "per_step": per,
+              "thresholds": {"BUG": dict(dmax=BUG_DMAX, median_d=BUG_MEDIAN_D, flip_margin=BUG_FLIP_MARGIN,
+                                         bias=BUG_BIAS, top1_agree=BUG_TOP1_AGREE),
+                             "NOISE": dict(dmax=NOISE_DMAX, median_d=NOISE_MEDIAN_D,
+                                           mean_dnll=NOISE_MEAN_NLL, max_dnll=NOISE_MAX_NLL,
+                                           flip_margin=NOISE_FLIP_MARGIN, safe_frac=NOISE_SAFE_FRAC,
+                                           bias=NOISE_BIAS, top1_agree=NOISE_TOP1_AGREE,
+                                           mean_kl=NOISE_MEAN_KL)}}
+    if args.harness_json and Path(args.harness_json).is_file():
+        try:
+            h = json.loads(Path(args.harness_json).read_text()).get("aggregate", {})
+        except Exception:
+            h = {}
+        key_map = {"d_max": ["max_abs_dlogit", "d_max"], "median_d": ["median_abs_dlogit", "median_d"],
+                   "mean_dnll": ["mean_dnll"], "max_dnll": ["max_dnll"], "mean_kl": ["mean_kl"],
+                   "bias_max": ["systematic_bias_max", "bias_max"],
+                   "safe_frac": ["safe_step_frac", "safe_frac"],
+                   "top1_agreement": ["top1_agreement"], "top1_flips": ["top1_flips"]}
+        diffs = {}
+        for ours, candidates in key_map.items():
+            hv = next((h[c] for c in candidates if c in h), None)
+            if hv is not None:
+                same = abs(float(hv) - float(agg[ours])) < 1e-9
+                diffs[ours] = {"ours": agg[ours], "harness": hv, "match": bool(same)}
+        result["harness_diff"] = diffs
+    print(json.dumps({k: v for k, v in result.items() if k not in ("per_step",)}, indent=1))
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps(result, indent=1))
+    if verdict == "NOISE-CONSISTENT" and structure.get("healthy", False):
+        return 0
+    return 2 if verdict == "GREY" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

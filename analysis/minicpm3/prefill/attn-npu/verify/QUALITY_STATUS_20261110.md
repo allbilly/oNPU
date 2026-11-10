@@ -73,3 +73,96 @@ pending a fix.** Do not claim MiniCPM3 prefill parity on this basis yet.
   a fixed build passes v2 NOISE-CONSISTENT on the reference prompt + 3 held-out
   prompts. v2 will first be run as a *diagnostic* on the fixed build's two valid
   FP16 captures (expected: BUG-class magnitude / D3 m[0]) before any acceptance.
+
+---
+
+# v2 runner, preconditions and soak prep (task-29, prepared 2026-11-10 18:31)
+
+All artifacts are in `analysis/minicpm3/prefill/attn-npu/verify/`. Nothing below runs assembly
+or hardware by itself; the Lead/verifier runs it only with the window closed and clocks pinned.
+
+## A. Preconditions (runner enforces; also list for manual runs)
+1. Lead posts "window closed"; `/home/orangepi/oNPU/.hw-lock` absent; box single-owner.
+2. Clocks pinned: CPU6 scaling_cur_freq == **2256000**, `/sys/class/devfreq/fdab0000.npu/min_freq`
+   == **1000000000** (else `sudo ~/oNPU/scripts/prepare_clocks_rk3588.sh`).
+3. **Reference capture (durable):** `verify/ref/ref_fp32.norm.npz`, sha256
+   **`afdc0ff83486af683cc1e06865b936d5382976d0edf31a1a58a17258e1896cb6`**, logits (64, 73448)
+   float32, ids = the recorded reference `[59320,0,1345,28191,...]`. Copy of
+   `/tmp/minicpm/gate2/ref_fp32.norm.npz` (the /tmp copy is fallback only).
+   **S0-regeneration if the durable file is lost:** re-capture the FP32 arm on hardware -
+   `capture_logits.py --tree /home/orangepi/tg-exp-stream --checkpoint <MiniCPM3 ckpt>
+   --input <minicpm3-4b.tokens> --tokens 64 --out /tmp/ref.npz --report /tmp/ref.report.json`
+   with the WIN_ENV pair list (no `ONPU_ATTN_FP16_NPU`), then `normalize_capture.py` if 128 rows.
+   Require ids exactly `[59320,0,1345,28191,1377,1358,2017,...]`; if sha differs, record the new
+   sha + provenance and update `REF_SHA` in the runner - never silently accept a different ref.
+4. **`FIX_MANIFEST`:** re-issued manifest.json carrying the fixed tree's 12 file hashes
+   (the fixed build's kernel hashes change; the runner verifies the tree against this manifest,
+   nothing is hardcoded). Record its sha256 in the capture log.
+5. Tool hashes: `capture_logits.py a87ef7d9...`, `normalize_capture.py fd01dfe9...`,
+   `quality_harness.py f9d6a3fe...`, `diagnostic_v2.py` hash logged per run.
+6. Capture settings: two FP16 arms, `JIT=0`, `taskset -c 4-7`, `--tokens 64`, measured trial only,
+   WIN_ENV (verbatim from the gate bundle) + `--extra-env ONPU_ATTN_FP16_NPU=1`, **NO
+   `ONPU_MLA_NPU_PACK_CHECK`** (eager-only: in-graph `.numpy()` trips tinygrad ALLOW_DEVICE_USAGE),
+   fresh `OUT` directory.
+
+## B. Commands (two-capture determinism + both diagnostics)
+```
+WINDOW_CLOSED=1 FIXED_TREE=/home/orangepi/<fixed-fp16-build-tree> \
+FIX_MANIFEST=/home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/wiring/merged/<reissued>.json \
+OUT=/tmp/minicpm/fixgate-$(date +%Y%m%d-%H%M%S) \
+/home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/verify/run_fix_gate_captures.sh
+# + HELDOUT=1 for the 3 pre-registered held-out prompts (6 extra captures, ~30-60 min)
+```
+What it does: guards (window/lock/OUT/clock/tool hashes/tree-vs-manifest) -> records provenance
+and tree-file sha256 -> two FP16 captures (`fp16_1.npz`, `fp16_2.npz`, shape 64, npz sha256) ->
+`diagnostic_v2.py` (independent, task-29 D) + `quality_harness.py --v2 --repeat` (shipped) ->
+prints both RCs (0=NOISE, 2=GREY, 1=BUG) and writes `diagnostic_v2.json` / `quality-gate.json`.
+Acceptance is FIX_GATE.md S1-S7, not the RC alone (RC includes structure health in the
+independent script; S1/S5/S6 are checked from their own artifacts).
+
+## C. Independent numpy cross-check (task-29 D)
+`verify/diagnostic_v2.py` recomputes every classification number from raw logits with its own
+code (no import of `quality_harness.py`): per step d_max/d_mean, ref top1/top2 margin,
+flip flags + flip margins, ΔNLL at ref top-1, KL(ref||fp16), systematic bias, safe-step fraction,
+prefill-row vs decode-median localisation, top-1 agreement/flips, ids equality (informational),
+and two-capture determinism. It also re-derives structure metrics for FIX_GATE S2 and, with
+`--harness-json quality-gate.json`, prints a field-by-field MATCH/DIFF table against the shipped
+harness. Exit: 0 NOISE-CONSISTENT (+structure healthy), 2 GREY, 1 BUG, 3 usage. **Any disagreement
+with the shipped harness must be reconciled before the Lead acts.** Recorded numbers to compare
+against (Lead's measured arms, provisional):
+- FP16 candidate prefill TTFT: 1289.2 / 1305.4 / 1319.7 ms, **median 1305.4** (CLEAN-C1 /
+  CLEANED-CONFIRM / PAIRED-C2; oNPU baseline 1697.3); decode 6.02 tok/s; prefill submits 1180.
+- local RKLLM same session: 1440.1 / 1462.5 / 1579.1 ms, **median 1462.5**.
+- capture npz shape/ids: logits (64, 73448) float32; FP32-reference ids as recorded above.
+These are timing/context references; the quality verdict comes only from FIX_GATE.
+
+## D. Soak prep (task-29 C) - run only after FIX_GATE S1-S6 PASS and the new reference is minted
+1. Mint `new-reference-fp16-attn.json` from a **normal (non-capture) run** of the fixed build:
+   `{"generated_ids":[...64 ids...], "tree_sha256": <manifest hash>, "manifest_sha256": ...,
+   "env": {...,"ONPU_ATTN_FP16_NPU":"1"}, "capture": {"diagnostic_v2_sha256":..., "quality_gate_sha256":...},
+   "prefill_ttft_ms": ...[observed], "source": "normal non-capture run"}`.
+2. Cold-start soak (55 C target; window closed, clocks pinned, prewarm):
+```
+python /home/orangepi/oNPU/scripts/run_soak_coldstart.py --recipe minicpm3 \
+  --target-c 55 --pairs 3 --runs 3 --tokens 64 --prewarm \
+  --tree /home/orangepi/<fixed-fp16-build-tree> \
+  --env ONPU_ATTN_FP16_NPU=1 \
+  --out /home/orangepi/vlm-bench/rkllm-target-reproduction-20261106/runs/soak-minicpm3-fp16attn-v1
+```
+3. Gate it (ids reference override is mandatory; ids change under the authorized basis):
+```
+python /home/orangepi/oNPU/scripts/verify_soak_gates.py \
+  <out>/soak.json --profile minicpm3 \
+  --ids-ref /home/orangepi/oNPU/analysis/minicpm3/prefill/attn-npu/verify/new-reference-fp16-attn.json
+```
+4. **Record checklist** (so the final manifest/README update is mechanical): soak.json sha256 +
+out path; per-pair temp_before/after + temp_gap (must be <=2 C) and trial_tps; onpu arm raw
+trials (first_token_ms/prefill_tps/decode_tps/prefill_submits/decode_submits/clocks_before/
+after/generated_ids); rkllm arm raw trials likewise; placement signature (fused_swiglu_ffn_blocks
+62, cpu_mla_attention_blocks 62, cpu_mla_projection_blocks 62, cpu_norms 125, tile_columns 24384,
+share_projection_weights true); checkpoint sha a7741eca..., prompt sha 045dee77..., tree/manifest
+hashes, capture script/harness hashes, new-reference json sha256, the FIX_GATE diagnostic JSONs,
+and the verifier gate verdict (PASS/FAIL lines). Sanity references: local RKLLM median TTFT
+1462.5 ms (1440.1/1462.5/1579.1), provisional candidate median 1305.4 ms (1289.2/1305.4/1319.7),
+decode 6.02 tok/s; the recorded pre-fix soak used the same 55 C / 3-pair protocol, so compare
+paired medians, not pooled means.
