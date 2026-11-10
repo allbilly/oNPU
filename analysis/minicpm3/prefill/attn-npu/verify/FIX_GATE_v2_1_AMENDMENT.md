@@ -302,9 +302,18 @@ measured fp16-noise floor - ordinary fp16-class noise alone moves step-0 logits 
   the FP16 row-0 value was known but did not set the factor. For the full 64-token gate the
   envelope must be recomputed at 64 rows so both sides use the same token count.
 **Status:** FP16 row 0 is **NOISE-CONSISTENT** under the calibrated bands; the earlier "A2 BUG"
-wording is withdrawn. A3 (rows 1..15) needs the corrected per-trial teacher-forced re-run (the
-16-token re-run is in flight; rows 1..15 of the first artifact remain invalid). A1 (dump) is still
-blocked; A4 determinism, A6 held-out, A7 Q4 unchanged. No classification/new reference recorded.
+wording is withdrawn. **A3 corrected 16-token re-run (19:29) is GREY, not pass:** teacher restart
+validated (forced ids == ref[:16] on both trials), but rows 1..15 show same-prefix drift far above
+the iid-noise envelope - aggregate d_max 13.23, median_d 7.58, mean dNLL **2.84 nats** (per-row
++1.4..+8.35), mean KL 2.11, bias 3.40; row 0 remains 2.50/0.467/+0.416/0.115. All metrics exceed
+the 2x-envelope bands, while staying below the envelope-relative BUG guard (d_max < max(5x env,
+10)=15.1; |dNLL| < 10) -> **GREY (review)**. Interpretation: this is systematic same-prefix
+distribution drift, larger than the per-call iid envelope proxy; it may be legitimate cumulative
+fp16 rounding (envelope is iid, rounding is systematic) or a quality problem - the competitor-
+parity band vs RKLLM (which also uses fp16 prefill attention) and the CPU-emulated-fp16 control
+decide. Do not call A3 passed; do not classify BUG. A1 (dump) still blocked; A4 determinism (two
+captures) not yet run at 16 tokens; A6/A7 unchanged. For the full gate, recompute the envelope at
+64 rows and run two 64-token FP16 captures. No classification/new reference recorded.
 
 ## 10. Free-run attractor, new-reference and soak policy (verifier decision, 2026-11-10 19:30)
 

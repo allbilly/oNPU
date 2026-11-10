@@ -204,3 +204,13 @@ still blocked. Free-run ids are diagnostics only; per verifier decision (`FIX_GA
 §10) a degenerate free-run is **not** minted as a new quality reference and the soak's `--ids-ref`
 is not built from teacher-forced rows. The lever's quality remains provisional; competitor parity
 (oNPU-fp16 vs RKLLM W8A8) is now decisive for benchmark.md.
+
+### A3 corrected 16-token result (2026-11-10 19:29) - GREY, not pass
+Teacher-forcing restart fix validated: the corrected `fp16_tf16.npz` forced ids equal ref[:16]
+on both trials. Row 0 is NOISE-CONSISTENT (d_max 2.4994 / d_mean 0.4668 / dNLL +0.416 / KL 0.115
+vs 2x-envelope bands 6.07 / 1.18 / 0.932 / 0.454). Rows 1..15 show much larger same-prefix drift:
+aggregate d_max 13.23, median_d 7.58, mean dNLL 2.84 nats (per-row +1.4..+8.35), mean KL 2.11,
+bias 3.40 -> all above the 2x-envelope bands but below the envelope-relative BUG guard =>
+**GREY (review)**. Likely systematic cumulative fp16 rounding rather than the iid envelope proxy,
+but not proven; competitor parity vs RKLLM + CPU-emulated-fp16 control decide. No pass, no
+classification, no new reference; lever remains provisional.

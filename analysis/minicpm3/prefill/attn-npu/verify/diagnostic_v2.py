@@ -187,28 +187,18 @@ def tf_classify(agg: dict, env: dict, determinism: bool | None) -> tuple[str, li
             bug.append(f"{label} {metric:.4f} > BUG floor {b['bug'][key]:.4f} "
                        f"(5x envelope floor {floor[key]:.4f}, abs floor {ENVELOPE_ABS_BUG_FLOOR})")
     if not bug:
-        checks = (("d_max", agg["d_max"]), ("d_step0", agg["d_step0"]),
-                  ("median_d", agg["median_d"]), ("mean_d", agg["mean_d"]),
-                  ("mean_dnll", agg["mean_dnll"]), ("mean_kl", agg["mean_kl"]),
-                  ("bias_max", agg["bias_max"]))
-        for key, metric in checks:
-            ref_key = {"median_d": "d_mean", "mean_d": "d_mean"}.get(key, key)
-            slack = ENVELOPE_SLACK_NLL if key in ("mean_dnll",) else ENVELOPE_SLACK_D
-            if key == "median_d":
-                limit = band["d_mean"] + slack
-            elif key == "mean_d":
-                limit = band["d_mean"] + slack
-            elif key == "mean_dnll":
-                limit = band["dnll"] + slack
-            elif key == "mean_kl":
-                limit = band["kl"] + slack
-            elif key == "bias_max":
-                limit = band["bias"] + slack
-            else:
-                limit = band["d_max"] + slack
+        checks = (("d_max", agg["d_max"], "d_max", ENVELOPE_SLACK_D),
+                  ("d_step0", agg["d_step0"], "d_max", ENVELOPE_SLACK_D),
+                  ("median_d", agg["median_d"], "d_mean", ENVELOPE_SLACK_D),
+                  ("mean_d", agg["mean_d"], "d_mean", ENVELOPE_SLACK_D),
+                  ("mean_dnll", agg["mean_dnll"], "dnll", ENVELOPE_SLACK_NLL),
+                  ("mean_kl", agg["mean_kl"], "kl", ENVELOPE_SLACK_D),
+                  ("bias_max", agg["bias_max"], "bias", ENVELOPE_SLACK_D))
+        for key, metric, floor_key, slack in checks:
+            limit = band[floor_key] + slack
             if metric > limit:
                 noise.append(f"{key} {metric:.4f} > envelope band {limit:.4f} "
-                             f"(2x floor {floor[ref_key]:.4f} + {slack})")
+                             f"(2x floor {floor[floor_key]:.4f} + {slack})")
     if bug: return "BUG", bug, noise
     if noise: return "GREY", bug, noise
     return "NOISE-CONSISTENT", bug, noise
