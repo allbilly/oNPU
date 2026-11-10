@@ -101,6 +101,28 @@ report's -491 is conservative. Verdict: cost GO holds under either measurement; 
 primitive table should be regenerated on an idle box before the number is quoted.
 Red flag #3: ask npu-fuse for the exact bench command/pinning/conditions.
 
+### 1.6b Plan table cross-check (from `plan_dump.json`) + integration constraints
+
+All four plans are **version 8, row-major, dynamic weights**, 40 groups, cores=3,
+tile=128: `expand_k_nope` m128/n64/k256, `expand_v` m128/n64/k256, `qk` m128/**n128**/k96,
+`pv` m128/n64/k128. `submits_by_plan` = expansions 124 + qk 62 + pv 62 = 248;
+`tasks_by_plan` = 4,960 + 2,480 + 2,480 = 9,920; `cmd_bytes_per_plan` 35,840; all
+consistent with the runtime `RockchipGroupedMatmul.prepare` split (core chains
+core, core+3, ... -> 14/13/13) and with `_matmul_body` limits (v8 non-int limit:
+tile <= min(128, 65536//k); k=96/128/256 all allow tile 128; k,n multiples of 32).
+Integration constraints that must be enforced by the wiring (add to the review list):
+* the QK plan's `n=128` and the packs assume **one 128-token prefill chunk with
+  start=0**; chunked prefill (start>0, rows<128, or prompt !=128 tokens) is not
+  covered by these plans and must fall back to the exact FP32 path (or a per-chunk
+  plan set must be built). Held-out prompts for Q3 must therefore be 128-token
+  prompts (the criterion says so).
+* expansions/`exp_payload` need `lhs.size >= 40*128*256*2 = 2.62 MB` and the expansion
+  weights `40*256*64*2 = 1.31 MB`; QK rhs `40*64*96*2 = 0.49 MB`, PV rhs
+  `40*64*128*2 = 0.65 MB` - the report's ~8 MB program buffer budget is consistent.
+* version-8 dynamic plans re-scan the rhs for finite values on every call; the report
+  counts 16 ms/prefill for this (0.26 ms/layer). Confirm in the wiring that the scan
+  covers exactly the four rhs buffers and no more.
+
 ### 1.6 Assumptions that could break the cost model (ranked)
 
 1. **QK/PV NPU rate is not measured for these geometries** - it is scaled from the
@@ -149,6 +171,12 @@ TinyLlama precedent (`int8_transition_exact: true`). Consequence: **the old 64-i
 would likely have failed**, and the new-reference protocol is mandatory. This also
 means the plan's "quality plausible" argument is directionally right but optimistic -
 only the hardware logits gate can decide.
+
+**Gate self-test (harness correctness):** constructed synthetic reference/fp16 logit
+captures (64 steps x 128 vocab): a 0.2-std perturbation with stable top-1 returns
+PASS (max|dlogit| 0.73 < 0.5*min margin 3.004, factor 0.243); a 6.0 logit push at one
+step returns FAIL (1 flip, factor 1.946, exit code 1). So Q1/Q2 are implemented and
+behave in both directions.
 
 Caveat: the simulation uses synthetic N(0,1)-ish latents/weights (real MiniCPM3
 activations may be smaller/larger but the metrics are relative to RMS and the INT8
