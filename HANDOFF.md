@@ -21,7 +21,21 @@ projection ~197 ms, pack ~72 ms, quantize ~47 ms, elementwise/layout 103 ms.
 New this round: `ONPU_SWIGLU_CHANNEL_SCRATCH=1` + `ONPU_SWIGLU_BATCHED_PACK=1` turns
 on a never-executed batched-exp2 pack path (**−5.91 ms** ABBA, byte-identical payload
 proven) — see `analysis/minicpm3/prefill/batched-pack-ab/`.
-Closing the remaining ~45 ms has **no known bit-exact mechanism**: the `E_*`/`r_toks`
+**Soak v6 (2026-11-12) confirmed the batched-pack lever and simultaneously exposed a comparator limit.**
+oNPU median fell **1477.5 → 1466.1 ms (−11.4)**, larger than the −5.91 ABBA predicted, byte-equality
+proven — the lever is real and stays in the tree. But the *phase* verdict came back formally
+**INCONCLUSIVE** (median +55.8, sign 2/7, p=0.453, CI [−61.6, +67.6]) **only because RKLLM flipped
+between two modes in that window** (five arms ~1398–1406, two arms ~1548/1571; rival sd 77.5 ms vs
+oNPU 18.1). On the five normal-mode pairs oNPU loses **+59.7 ms, sign 0/5**.
+**Read `analysis/minicpm3/prefill/COMPETITOR_STABILITY_AUDIT.md` before trusting any prefill number:** a
+5.5 % comparator spread cannot resolve a 3.5 % effect, so MiniCPM3 prefill cohorts can only ever return
+"inconclusive" unless the rival is stable in the same window. The audit also **clears the delivered
+ChatGLM3-6B decode win** (soak-v18 rival sd 0.0057 tok/s = 0.11 %, 4.1× more stable than oNPU, ratios
+1.01289/1.01154/1.01086 sign 3/3) — no revision needed there.
+Also recorded: soak-v6's pre-registered lever rule was **confounded** (its delta leg moves when the rival
+drifts). A lever test and a phase test must be two separate rules on two separate statistics.
+
+Closing the remaining ~60 ms has **no known bit-exact mechanism**: the `E_*`/`r_toks`
 set (103 ms) already runs at 24–28 GB/s = the measured copy ceiling, the projection is
 at 73 % of the FMA roof with loads using only 38 % of the issue budget, and attention
 has 10 measured structural negatives. The only route to a decisive win is the FP16 NPU
