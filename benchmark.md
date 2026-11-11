@@ -212,7 +212,7 @@ Updated target table:
 |---|---:|---:|---|
 | LFM2.5-VL 450M | 103.70 ms / 54.58 tok/s | 70.13 ms / 67.59 tok/s | oNPU wins both |
 | ChatGLM3-6B | 1372.5 ms prefill / 5.0630 decode | **1261.5 ms prefill / 5.1212 decode** | prefill 1.09x, **decode 1.0115x (soak-v18)** |
-| MiniCPM3-4B | **1427.3 ms** (soak-v5 fresh) / 5.8260 tok/s | **1477.5 ms** / 6.1271 tok/s | **decode wins (1.0433x)**; **prefill +50.2 ms behind (ratio 0.9661, 0/7 pairs)** — not stale-recorded 1684 vs 1461.6 |
+| MiniCPM3-4B | **1427.3 ms** (soak-v5) / 5.8260 tok/s | **1466.1 ms** (soak-v6, batched-pack) / 6.1271 tok/s | **decode wins (1.0433x)**; **prefill still behind — soak-v6 was formally INCONCLUSIVE only because RKLLM went bimodal (5 arms ~1400, 2 arms ~1560 ms); on its 5 normal-mode pairs oNPU loses +59.7 ms, sign 0/5** |
 
 What remains: **MiniCPM3-4B prefill**, now **+50.2 ms (3.5 %) behind on a fresh paired cohort**, not
 the ~−13 % implied by the older recorded figures. Soak-v5 (2026-11-11, pre-registered before data,
@@ -222,7 +222,24 @@ ratio 1.0352/1.039)**, **sign 0/7 (exact binomial p=0.0156)**, paired-bootstrap 
 **[+36.1, +61.0] ⇒ decisive LOSE**. The two cohorts (soak-v4 0/9 pairs, soak-v5 0/7) agree:
 **16 of 16 pairs favour RKLLM on prefill**, so this is a real gap, not drift. The historical 1683.9/1685.1
 oNPU figures are **superseded** (a genuine −206 ms of progress), but the recorded 1461.6 ms RKLLM
-number was from a different cohort and must not be mixed with it. The earlier "NPU-floor" claim was **corrected**: the recorded
+number was from a different cohort and must not be mixed with it.
+
+**Soak v6 (2026-11-12, pre-registered `7bc4941` before data) tested the batched-pack lever and produced
+two separate results, which must not be conflated:**
+- **The lever is POSITIVE.** oNPU's own median fell **1477.5 → 1466.1 ms = −11.4 ms** — a one-engine,
+  same-tree, same-window statistic, larger than the −5.91 the 4-arm ABBA predicted, with byte-equality
+  independently proven (623,616-byte payload identical, scales identical). It stays in the tree.
+- **The phase is still a LOSS.** The formal pre-registered rule returned **INCONCLUSIVE** (median Δ
+  +55.8, sign 2/7, p=0.453, CI **[−61.6, +67.6]**) — but *only because the competitor flipped modes
+  inside this window*: RKLLM's seven arms were `1548.6, 1403.0, 1398.5, 1399.5, 1570.9, 1406.4, 1400.0`,
+  i.e. five in a ~1400 cluster and two **~150 ms slower**, sd **77.5** against oNPU's **18.1**. On the
+  five pairs where RKLLM behaved normally, oNPU loses by **+59.7 ms** with **sign 0/5**. The CI spans
+  zero because the rival was unstable, not because oNPU caught up.
+- **Apparatus defect recorded:** my pre-registered lever rule required the *median pair delta* to fall
+  ≥ 4.0 ms, but that statistic moves when the **rival** drifts (−26 ms between v5 and v6). A lever test
+  and a phase test must be pre-registered as **two separate rules on two separate statistics**.
+- **Honest remaining deficit: ≈ +60 ms** against a normal-mode competitor — *worse* than soak-v5's
+  +54.7 because the competitor got faster, not because oNPU regressed. The earlier "NPU-floor" claim was **corrected**: the recorded
 budget came from a non-native 32-second profile, and on the current stack the
 native prefill NPU phase is only ~462 ms and is host-bound (CPU MLA
 qk+softmax 346 + pv 292 + projection 256 + other host ~430 + copies; NPU tiling
