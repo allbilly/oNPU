@@ -154,7 +154,31 @@ that would not clear the −20 ms rule by itself. **Next action:** arm rows 1+2a
 host-side, projected −68 ms ⇒ ≈1430 ms) and measure; that fixes whether the optimistic branch is
 real before committing to attention research.
 
-## 6. The seven bit-exact levers (all default-OFF, all ids 64/64)
+## 5b. Where attention's 178.6 ms actually is (attn9 depth scan)
+
+Attention's headroom is now **attributed**, not just quantified
+(`analysis/minicpm3/prefill/attn9/README.md`). Method: INSTR variant with
+`-DSKIP_SOFTMAX -DSKIP_PV`, scanning depth 64/128/256 at production geometry.
+
+| nope | full fused | qk-only | implied sm+pv |
+|---:|---:|---:|---:|
+| 64 | 5.930 | 1.357 | 4.573 |
+| 128 | 6.402 | 2.257 | 4.145 |
+| 256 | 7.520 | 3.362 | 4.156 |
+
+`qk = 0.689 + 0.01044 × nope` ⇒ **20 % fixed overhead** (loops/guards/score writes) +
+**marginal at 44 % of the FMA roof**; whole qk = **39 % of its 1.317 ms roof**.
+**sm+pv is flat at ≈4.16 ms** (≈2.2 ms softmax transcendentals + PV) and cannot be tiled away.
+
+⇒ of the 178.6 ms headroom: **~2.0 ms/call qk, ~0.9 pv, ~0 softmax**, and **43 ms/prefill is pure
+fixed qk overhead** — the cheapest attention slice and the only one that needs no new register
+economics. Its first candidate (`mla_fast_causal`, skipping the redundant per-row causal safety scan
+when `start==0 && rows==capacity`) is **bit-exact (identical 5 MB output)** but **could not be
+measured**: the harness noise floor in that window was **2.235 ms/call with the same binary**
+(kswapd0 active, 13 GB concurrent cache scan), 18× the expected effect. Recorded as default-OFF,
+unquoted, to be bundled with a larger arm.
+
+## 6. The eight bit-exact levers (all default-OFF, all ids 64/64)
 
 | # | lever | env | measured |
 |---|---|---|---|
