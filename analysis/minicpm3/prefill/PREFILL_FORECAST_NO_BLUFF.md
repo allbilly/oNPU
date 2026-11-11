@@ -9,7 +9,7 @@ Every row is tagged. A tag decides whether the row **counts** in the total, not 
 |---|---:|---:|---:|
 | soak v5 (Nov-11 16:47, 7 pairs) | 1477.5 | 1427.3 | +50.2 (median pair Δ +54.7) |
 | **soak v6 (Nov-12 00:07, 7 pairs, + batched-pack)** | **1466.1** | 1403.0 | **+55.8** |
-| soak v6, **clean-5** (RKLLM in its normal mode) | **1466.1** | **1400.0** | **+59.7** |
+| soak v6, **clean-5** (RKLLM in its normal mode) | **1466.1** | **1400.0** | **+59.7** (median of pair Δ; difference of medians +66.1) |
 
 Sign **2/7** (formal INCONCLUSIVE, CI [−61.6, +67.6]) **only because RKLLM was bimodal** (five arms
 ~1398–1406, two arms ~1548/1571; rival sd **77.5 ms** vs oNPU **18.1**). On the clean-5:
@@ -55,7 +55,7 @@ Sign **2/7** (formal INCONCLUSIVE, CI [−61.6, +67.6]) **only because RKLLM was
 ## THE ARITHMETIC — stated plainly
 
 ```
-deficit (clean-5, measured)        +59.7 ms
+deficit (clean-5, median pair Δ)   +59.7 ms  (+66.1 as difference of medians)
 banked lever (already in tree)     −11.4     (already reflected in 1466.1)
 open HYPOTHESIS rows 11-13          0 … −40
                                    ----------
