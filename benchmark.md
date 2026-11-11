@@ -226,6 +226,9 @@ number was from a different cohort and must not be mixed with it. The earlier "N
 budget came from a non-native 32-second profile, and on the current stack the
 native prefill NPU phase is only ~462 ms and is host-bound (CPU MLA
 qk+softmax 346 + pv 292 + projection 256 + other host ~430 + copies; NPU tiling
+empirically at a local optimum — a bit-exact 128-row K-split variant measured
+150 ms *slower*).
+
 **New bit-exact levers landed after the historical record (2026-11-11 session):** the FFN-style
 `ONPU_SWIGLU_BATCHED_PACK` + `ONPU_SWIGLU_CHANNEL_SCRATCH` pair activates a fully implemented but
 **never-executed** batched-exp2 pack path (it was gated on a flag combination the shipped env never
