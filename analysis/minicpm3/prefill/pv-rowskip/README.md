@@ -23,10 +23,17 @@ a *property of the producer in the same translation unit*, not a data property, 
 binding (`w->pv_trust_mask`) would make both the scan and the `mla_tail_needed` fix-up unnecessary
 while keeping the arithmetic bit-identical for the kept terms.
 
-Measured cost of the scan alone (harness, 4 A76 workers, `p1-p3` kernel copy with the scan
-instrumented): **≈0.6–0.9 ms/call** out of 7.87 (8–11 %), which is the same order as the softmax
-tail skip measured in `../attn-causal-smskip` (0.4 ms/call). Combined they would be ~1.0–1.3 ms/call
-⇒ **−60…−80 ms prefill** — the largest remaining host lever inside attention.
+Measured cost of the scan alone in isolation (`scan_cost.c`, the shipped scan loop over all 128
+rows × 512 keys, single A76 core, min-of-7): **0.0003 ms per whole call = 0.02 ms per prefill** —
+i.e. the scan is *not* where the PV time goes (it exits on the first non-zero element for full rows,
+and early rows scan a short range). **Correction to my first estimate**: the PV skip and the scan are
+already cheap; the attention kernel's remaining cost is in the FMA/load loops themselves, not in
+mask bookkeeping.
+
+So the honest position: the causal-mask machinery in both halves of the fused kernel is already
+tuned (the PV tail skip exists, the scan is 0.02 ms/prefill), and the only measured remaining win
+inside attention is the softmax tail skip in `../attn-causal-smskip` (~0.4 ms/call, −2 %, inside the
+harness noise band). There is no hidden 60-80 ms in this area.
 
 Status: **not implemented** (needs the producer-binding proof + a bit-exactness test on both the
 causal and non-causal call paths, plus the `ONPU_MLA_CAUSAL_WORK` fallback). Recorded as the
