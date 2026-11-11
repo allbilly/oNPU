@@ -176,6 +176,48 @@ cohort changes, update the row **and** record why the old number is void:
 - Keep the verdict table anchored to the **pre-registered cohort** (pairs, sign test, bootstrap CI),
   not to the best single arm ever seen. A win needs the pre-declared rule, not the best trial.
 
+## A single-shape, single-thread micro-bench is NOT a proxy for a pooled memory-bound kernel
+
+This produced the single worst forecast error of the campaign: a **−22.5 ms** claim that survived two
+rounds before two cheap measurements killed it.
+
+The failure chain, step by step, because each step looked reasonable:
+
+1. From the emitted C: `rockchip_quantize` reads its fp32 input twice (pass A for the per-row max, pass B
+   to quantize). Two passes are inherent *to that structure*.
+2. A micro-bench of the shipped vector ops gave pass A = **62.8 %** of the kernel, at 128×2560 and at
+   every depth from 288 to 12288. That is real — **for a single thread**.
+3. The trace gave 538.2 MB of activation input traffic, and `2 × 538.2 MB / 24 GB/s = 45.0 ms` matched
+   the measured **45.2 ms** to 0.4 %. That "exact" match felt conclusive.
+4. Conclusion published: dropping pass A saves one DRAM read ⇒ **−22.5 ms**.
+
+What was wrong: **the two numbers agreeing did not mean the traffic was read twice from DRAM.** The
+agreement came from a coincidence of a pooled memory-bound kernel and a single-thread issue-bound
+kernel landing on similar totals.
+
+The two measurements that refute it — both cheap, both should have been done first:
+
+- **Chunk the rows.** If pass B were re-reading from DRAM, processing 2 rows at a time (20 KB, fits L1)
+  would beat processing 64 (640 KB, does not). Result: **0.1697 vs 0.1703 ms — flat to 0.7 %.** Pass B
+  was already an L2 hit: a 640 KB row block fits the A76 cluster's ~2 MB L2.
+- **Compare the production per-call cost against the floor.** 45.2 ms / 1132 calls = **0.0399 ms**, and
+  one read of a 64×2560 block at 24.2 GB/s = **0.0271 ms** ⇒ the kernel is only **1.46×** above the
+  one-read floor, i.e. already near memory-bound. Pass A is issue work the pool hides behind memory
+  latency, not redundant traffic.
+
+**Rules that follow, and they are mandatory before any future "drop a pass" claim:**
+
+1. **Never infer DRAM traffic from a time match.** Measure the working set: if a single call's data fits
+   L2, an intra-call second pass is **not** DRAM traffic regardless of what the byte total says.
+2. **Run the chunk-size sweep before claiming a cache effect.** It costs one compile and settles
+   L1/L2/DRAM residency directly. Flat results mean the reuse already happens.
+3. **State whether the micro-bench is single-threaded and whether production is pooled.** A kernel can
+   be issue-bound at 6× its floor on one thread and 1.46× on a 4-worker pool sharing one DRAM ceiling.
+   These are different kernels for forecasting purposes.
+4. **Bound a pass-removal by the measured gap to the floor, not by the pass's share of the kernel.**
+   Here the honest bound was `(0.0399 − 0.0271)/0.0399 = 32 %` of 45.2 ms ≈ −14 ms *at most*, and
+   really **0 to −14 ms, unmeasured**.
+
 ## Anti-patterns that produced real corrections
 
 Each of these was a published claim that had to be retracted. Check for them before writing a row.
