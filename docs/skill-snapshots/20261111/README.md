@@ -13,6 +13,9 @@ Updated in this snapshot:
   new technique lessons (dead fast paths found by diffing the emitted source, achieved
   copy rate vs the measured ceiling, and the L1-sized-scratch trap); and a new
   reference row pointing at the forecast procedure.
+- `references/local-evidence.md`: new "November 11 (session 5)" section — the measured soak-v5 cohort
+  (+50.2 ms, 0/7, 16/16 pairs), why the old −13 % cross-cohort ratio is invalid, the measured host
+  budget behind TABLE 1, the batched-pack lever, and the four closures with the numbers that close them.
 - `references/phase-tables-and-forecasts.md` (new): the full method behind the tables
   the user asked for — TABLE 1 host/CPU with both engines, TABLE 2 device/NPU with both
   engines, measured-or-`UNKNOWN` fills, label-sum reconciliation against the clean wall,
