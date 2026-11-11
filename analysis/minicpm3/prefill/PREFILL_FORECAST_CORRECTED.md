@@ -22,8 +22,13 @@ OFF 1521.1/1549.3, ON 1488.0/1508.8 ⇒ −36.8 ms). Competitor: RKLLM median **
 | NPU device | 466.3 | — | — (already beats vendor 780) |
 | copies | 42.1 | — | ~10 |
 
-Attention detail (harness, causal): **qk 3.65–3.71 ms/call (35.8 % of its 1.317 ms roofline)**,
-**softmax 2.13–2.21** (transcendental, no MAC roofline), **pv ≈2.46 (≈34 % of its 1.171 roofline)**.
+Attention detail (depth scan, `../attn9/`): **qk = 0.689 + 0.01044·nope** ⇒ at nope=256
+**3.362 ms/call (39 % of its 1.317 ms causal roofline)**, of which **0.69 ms (20 %) is fixed
+overhead** (loops/guards/score writes; **43 ms/prefill**) and the marginal runs at **44 %** of the
+FMA roof. **sm+pv is flat at ≈4.16 ms** across a 4× depth change (≈2.2 ms softmax transcendentals
++ PV over 128 keys) and is irreducible by any tiling. So of the 178.6 ms headroom: ~2.0 ms/call
+qk, ~0.9 pv, ~0 softmax — and the fixed-overhead slice (43 ms) is the only part that needs no new
+register economics.
 
 ## 2. Path table (corrected)
 
