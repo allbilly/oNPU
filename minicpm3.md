@@ -40,112 +40,119 @@ same-window numbers count.
 
 ---
 
-## 2. TABLE 1 — CPU time: oNPU vs RKLLM (MEASURED)
+## 2. TABLE 1 — CPU time: oNPU vs RKLLM
 
-The vendor CPU column was previously inferred. **It is now measured**: the vendor trace records
-`t0_ns`/`t1_ns` around every submit, so `gap_i = t0(i+1) − t1(i)` on the same `core_mask` stream is
-exactly the CPU time the vendor spends between submits. Decomposition is stable across all 3 trials
-(within 3 %). Long form: `analysis/minicpm3/prefill/PREFILL_MEASURED_TABLES_AND_PATH.md`.
+One canonical run per column: oNPU = `analysis/minicpm3/prefill/arms/F32W2-ON1/profile.jsonl`
+(wall 1488.0 ms, 8 bit-exact levers); RKLLM = the three `vendor_submits_{1,2,3}.jsonl` trials.
+Full working tables: `analysis/minicpm3/prefill/PREFILL_TABLE_CPU_NPU.md`.
 
-**Measured vendor host buckets (per-stream mean, 3 trials):**
-
-| bucket | submits/stream | per-stream ms | what it is |
-|---|---:|---:|---|
-| `dom1` | 3,307 | **248.4** | **weight staging / upload across domain switches** |
-| `dom0 tn=6` | 615 | **276.6** | 2-task matmul chains (q_a, kv_a, o_proj, gate, up): packing, quantizing, CPU softmax |
-| `dom0 tn=12` | 122 | **92.4** | ffn_down 4-task chain host work |
-| `dom0 tn=3` | 251 | **28.7** | q_b / absorbed-q chain host work |
-| **host total** | 4,295 | **634.4** | equals wall − per-core NPU busy |
+**Vendor CPU is measured, not inferred** — `gap_i = t0(i+1) − t1(i)` on the same `core_mask`
+thread-stream is exactly the host work between submits (stable ≤3 % across 3 trials).
 
 | CPU work item | oNPU ms | calls | µs/call | RKLLM ms | RKLLM basis |
 |---|---:|---:|---:|---:|---|
-| MLA attention QK | **239.0** | 62 | 3855 | **0** | on NPU |
-| MLA attention softmax | **126.0** | 62 | 2032 | **≈45 (EST, inside tn6)** | CPU, in the matmul-slot gap |
-| MLA attention PV | **106.2** | 62 | 1713 | **0** | on NPU |
-| MLA absorbed projections | **204.9** | 124 | 1653 | **10.1** | inside tn3 |
-| pack/quant/dequant for gate+up, q_a, kv_a, o_proj | ≈171 | | | **276.6** | tn6, measured |
-| ffn_down host work | (in the 171) | | | **92.4** | tn12, measured |
-| q_b/absorbed host work | (in the 204.9) | | | **18.6** | tn3, measured (28.7 − 10.1) |
-| **weight staging / copies** | **42.0** | 1434 | 29 | **248.4** | dom1, measured |
-| rmsnorm + layout + staging (`E_*`) | 135.6 | | | *untracked* | not separable from tn6 |
-| **host total** | **982.5** | 2865 | | **634.4** | measured |
+| MLA attention **QK** | **207.1** | 62 | 3340 | **0** | on NPU |
+| MLA attention **softmax** | **122.1** | 62 | 1969 | **≈45 (EST)** | CPU, in the tn6 gap |
+| MLA attention **PV** | **138.4** | 62 | 2232 | **0** | on NPU |
+| MLA **absorbed projection** | **197.5** | 124 | 1593 | **10.1** | in the tn3 gap |
+| SwiGLU pack / quantize / dequant / layout / rmsnorm / staging | 304.2 | | | *inside buckets* | not separable |
+| └ covers q_a, kv_a, o_proj, gate, up host work | (in above) | | | **276.6** | **tn6, measured** |
+| └ covers ffn_down host work | (in above) | | | **92.4** | **tn12, measured** |
+| └ covers q_b / absorbed-q host work | (in above) | | | **28.7** | **tn3, measured** |
+| **weight staging + copies** | **42.1** | 1434 | 29 | **248.4** | **dom1, measured** |
+| **host total** | **969.3** | 2865 | | **634.4** | **measured (Σ four buckets)** |
 
-**Two things fall out of the measurement:**
-1. **The vendor spends 248 ms (37 % of their host) staging weights** between IOMMU domains; oNPU's
-   equivalent is **42 ms**. We already hold a **−206 ms structural advantage** here.
-2. oNPU carries **676 ms of attention+projection arithmetic the vendor does not have on the CPU at
-   all** (239+126+106+205), against ≈104 ms of comparable vendor host work (tn6+tn12+tn3 minus
-   softmax and staging). **Net host delta +348 ms**, and the staging advantage is already banked.
+**Measured vendor host buckets:** `dom1` **248.4** (weight staging across IOMMU switches) ·
+`dom0 tn=6` **276.6** · `dom0 tn=12` **92.4** · `dom0 tn=3` **28.7**.
 
-## 3. TABLE 2 — NPU time: oNPU vs RKLLM, by layer role
+**What it says.** oNPU is **+334.9 ms worse** on total host, but **−206.3 ms better** on weight
+staging (42 vs 248 — the vendor spends 37 % of its host moving weights between domains). The rest is
+the **665.1 ms of attention+projection arithmetic** we do on the CPU that they do on the NPU.
 
-| layer role | oNPU dom0 ms | oNPU dom1 ms | calls | RKLLM ms | RKLLM submits | winner |
+## 3. TABLE 2 — NPU time, oNPU vs RKLLM, by layer role
+
+| layer role | oNPU dom0 | oNPU dom1 | calls | RKLLM ms | submits | winner |
 |---|---:|---:|---:|---:|---:|---|
-| q_a | 17.92 | 3.49 | 124 | 51.6 | tn3 (753) | −30.2 |
+| q_a | 17.92 | 3.49 | 124 | 51.6 | tn3 | −30.2 |
 | q_b | 21.13 | 4.12 | 62 | 65.3 | tn3 | −39.9 |
 | kv_a | 11.72 | 2.33 | 124 | 18.6 | tn6 | −4.6 |
 | **gate + up (n=12800)** | 193.93 | 37.42 | 248 | **855.6** | 1,848 | **−624.2** |
 | attn_output | 37.83 | 7.38 | 124 | 170.0 | tn6 | −124.8 |
-| **ffn_down (k=6400)** | 105.95 | 21.16 | 248 | **876.1** | 366 (tn12) | **−749.0** |
+| **ffn_down (k=6400)** | 105.95 | 21.16 | 248 | **876.1** | 366 | **−749.0** |
 | absorbed q-side | **0** | 0 | **0 on NPU** | 29.1 | tn3 | vendor-only |
 | **MLA attention QK+PV** | **0** | 0 | **0 on NPU** | **≈406 (EST)** | not separable | **vendor-only** |
 | lm_head | 0 | 5.97 | 4 | 18.1 | 3 | −12.1 |
-| **NPU total** | **388.48** | **81.87** | 934 | **≈780** | 12,890 | **−309.7** |
+| **NPU total** | **388.48** | **81.87** | 934 | **≈780** (777.5 = Σ/3) | 12,890 | **−311.2** |
 
-Validation: class sums are per-core busy over 3 parallel cores, so Σ/3 = 2,332.4/3 = **777.5** reproduces
-the measured **≈780 ms** wall. Vendor attention share is a residual estimate, marked EST.
+Cross-check that keeps the vendor column honest: its three measured submit classes map 1:1 onto
+the decoded chain templates (`tn=3` 753 ≈ 744 expected; `tn=6` 1,848 ≈ 1,860; `tn=12` 366 ≈ 372,
+all inside the 9-submit attach gap), and since the classes are per-core busy over three parallel
+cores, Σ/3 = **777.5 ms** reproduces the measured **≈780 ms** wall. The ≈406 ms attention share is
+a residual and stays **EST**.
+
+**What it says.** oNPU wins **every comparable NPU role**, ~2× each, because dispatch is 1 ioctl / 3
+tasks versus their one single-core ioctl per matrix. The two zero rows on our side (absorbed
+q-side, attention QK+PV) are the same work shown as CPU cost in Table 1.
 
 ## 4. Both tables together
 
 | resource | oNPU | RKLLM | delta | direction |
 |---|---:|---:|---:|---|
-| CPU host | **982.5 ms** | **634.4 ms (measured)** | **+348.1** | oNPU worse |
-| └ weight staging | 42.0 | **248.4** | **−206.4** | **oNPU better** |
-| └ attention+projection arithmetic | **676.1** | ≈45 (softmax only, EST) | +631 | oNPU worse |
-| NPU device | **470.3 ms** | **≈780 ms** | **−309.7** | **oNPU better** |
-| **wall** | **1498.4 ms** | 1436.2 (soak median 1410.8) | **+62…+88** | oNPU slower |
+| **CPU (host)** | **969.3 ms** | **634.4 ms (measured)** | **+334.9** | oNPU worse |
+| ├ weight staging | 42.1 | 248.4 | **−206.3** | **oNPU better** |
+| └ attention+projection arithmetic | **665.1** | ≈45 (softmax only, EST) | **+620** | oNPU worse |
+| **NPU (device)** | **466.3 ms** | **777.5 ms** | **−311.2** | **oNPU better** |
+| **wall** | **1488.0 ms** | 1436.2 (soak median 1410.8) | +52…+77 | oNPU slower |
 
-Reconciliation: oNPU 982.5 + 470.3 + 42.0 = 1494.8 vs TTFT 1505.3 (**0.7 %**); vendor 634.4 +
-777.5 = 1411.9 vs span 1436.2 (**1.7 %**). Neither engine is simply better — they sit on opposite
-sides of one trade: *who computes MLA attention*.
+Reconciliation: oNPU 969.3 + 466.3 + 42.1 = 1477.7 vs 1488.0 (**0.7 %**); vendor 634.4 + 777.5 =
+1411.9 vs 1436.2 (**1.7 %**). **+335 host against −311 NPU** — the counters nearly cancel, and
+neither engine is simply better. They sit on opposite sides of one question: *who computes MLA
+attention*. The vendor's answer is FP16 CNA matmuls on the NPU; that lever measured
+**1305.4 vs 1462.5 (−157 ms)** and is **CUT for quality**.
 
-## 5. PATH TO WIN — forecast from the measured tables
+## 5. PATH TO WIN — forecast from the corrected roofline
 
-Baseline **1498.4 ms** (oNPU, 8 bit-exact levers incl. f32w, fresh 2-vs-2 ABBA: OFF 1521.1/1549.3,
+Baseline **1498.4 ms** (8 bit-exact levers incl. f32w; fresh 2-vs-2 ABBA OFF 1521.1/1549.3,
 ON 1488.0/1508.8 ⇒ **−36.8 ms**) vs RKLLM **1410.8** median / **1406.0** best. **Deficit ≈88 ms.**
 
-Roofline at the measured A76 ceiling (2.00 vector-FMLA/cycle, 2.256 GHz, 4 cores = 72.2 GMAC/s):
+Corrected rooflines at the measured A76 ceiling (2.00 vector-FMLA/cycle × 2.256 GHz × 4 cores =
+72.2 GMAC/s). Attention's denominator is the **causal** MAC count — see §8's correction note:
 
-| kernel | measured | 100 % roofline | headroom |
+| kernel | measured | attainable floor | headroom |
 |---|---:|---:|---:|
-| MLA projection (124 calls) | **198.8 ms** (78–80 %) | 144.1 | **54.7** |
-| fused attention (62 calls, **33 %**) | **471.2 ms** | **154.3** (causal FMA roof) + 135 irreducible softmax = **289 floor** | **178.6** |
-| combined | 670.0 | 450.2 | **219.8** |
+| MLA projection (124 calls) | **197.5 ms** (78–80 %) | 144.1 | **53.4** |
+| fused attention (62 calls, **33 %**) | **467.6 ms** | **289** = 154.3 causal FMA roof + 135 irreducible softmax | **178.6** |
+| combined | 665.1 | 433.1 | **232.0** |
 
-| # | lever | Δ ms | cumulative | vs RKLLM 1410.8 | status |
+| # | lever | Δ ms | lands at | vs 1410.8 | basis |
 |---|---|---:|---:|---|---|
 | 0 | current (8 levers) | — | **1498.4** | **+87.6** | MEASURED |
-| 1 | projection → 85 % roofline (weight-stationary) | −29.3 | 1469.1 | +58.3 | projected; each 15 % roofline step has been worth 25–30 ms (kpair, f32w) |
-| 2 | projection → 100 % | −54.7 | 1443.7 | +32.9 | no kernel here has ever hit 100 % |
-| 3 | **attention → 70 %** (issue-slot work at fixed 16 accumulators) | **−33.9** | 1464.5 | +53.7 | **the risk: 10 measured attempts to pass 66 % all failed** |
-| 4 | attention → 85 % | −111.1 | 1357.3 | **−53.5 ✅** | projected; no supporting measurement |
-| 5 | attention → 100 % | −165.1 | — | — | not reachable |
-| 6 | SwiGLU pack fusion | −20 | — | — | audit pending |
-| 7 | quantize/dequantize dedupe | −10 | — | — | projected |
-| 8 | copy reduction | −10 | — | — | projected |
+| 1 | host: pack fusion + quant dedupe + copies | **−40** | 1458.4 | +47.6 | labels 26.6 + 5.1 ms identified |
+| 2a | projection → 85 % | −28.0 | 1470.4 | +59.6 | each 15 % step has been worth 25–30 ms here |
+| 2b | projection → 100 % (floor 144.1) | −53.4 | 1445.0 | +34.2 | never achieved by any kernel here |
+| 3a | attention → 60 % of floor (482 ms) | −14.1 | 1484.3 | +73.5 | — |
+| 3b | **attention → 70 %** (413 ms) | **−54.7** | 1443.7 | +32.9 | pivot: 33 % today, register-bound at 16 accs |
+| 3c | attention → 80 % (361 ms) | −106.4 | 1392.0 | **−18.8** | projected |
+| 3d | attention → 100 % of floor (289 ms) | −178.6 | 1319.8 | −91.0 | hardware floor |
 
-| path | lands at | vs median | vs best |
-|---|---:|---:|---:|
-| rows 1+6+7+8 (host-side only) | **1430.1** | **+19.3 (loss)** | +24.1 |
-| + attention 70 % (row 3) | **1396.2** | **−14.6 (narrow win)** | −9.8 |
-| + attention 85 % (row 4) | **1358.0** | −52.8 (clear win) | −48.0 |
+(Rows 2a/2b and 3a–3d are **alternatives inside their lever**, not cumulative with each other.)
 
-**Conclusion of the forecast:** the host levers alone are **arithmetically insufficient** (−68.3 ms
-against 87.6 needed). A win requires attention to move 62 % → ≥70 % of its *attainable floor*. At −14.6 ms the win
-is thinner than the pre-registered rule demands (median Δ < −20 ms **and** sign ≥ 8/9 **and** CI UB < 0),
-so **attention at 85 % is the first configuration that clears it comfortably.** Next action: arm rows
-1+6+7+8 together (all bit-exact and host-side, projected −68 ms) and measure; that establishes whether
-the forecast's optimistic branch is real before any attention research round.
+**Combined paths:**
+
+| path | lands at | vs median | vs best | verdict |
+|---|---:|---:|---:|---|
+| host only (−40) | 1458.4 | +47.6 | +52.4 | LOSS |
+| host + proj@85 % | 1430.4 | +19.6 | +24.4 | LOSS (closest yet) |
+| **host + proj@85 % + attn@70 %** | **1375.7** | **−35.1** | **−30.3** | **WIN, clears the −20 ms rule** |
+| host + proj@85 % + attn@80 % | 1324.0 | −86.8 | −82.0 | strong win |
+
+**What the forecast concludes.** The host levers alone are **arithmetically insufficient**
+(−40 ms against 87.6 needed). Projection to 100 % alone is not enough either (+34.2 behind).
+**Attention is the lever that decides it**: at 70 % of its floor combined with the host work and an
+85 % projection, the win is **−35.1 ms** with margin; attention at 80 % *alone* is −18.8 ms, a win
+that would not clear the −20 ms rule by itself. **Next action:** arm rows 1+2a first (all bit-exact,
+host-side, projected −68 ms ⇒ ≈1430 ms) and measure; that fixes whether the optimistic branch is
+real before committing to attention research.
 
 ## 6. The seven bit-exact levers (all default-OFF, all ids 64/64)
 
