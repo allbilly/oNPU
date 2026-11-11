@@ -63,3 +63,34 @@ count that reconciles to the measured kernel time within 0.4 %, so it is no long
 
 Files: `quant_trace.txt` (1570 trace lines, full per-call rows/depth/padded),
 `minicpm3-backend.log` (the arm log; profile.jsonl and the arm JSON remain under `../arms/QPROD-TRACE/`).
+
+---
+
+# Bandwidth-ceiling verification (the reconciliation's assumption, now measured properly)
+
+The −22.5 ms bound rests on "one read of 538.2 MB at 23.9 GB/s". That rate must be the box's real
+ceiling **with four threads**, so I re-measured it with **disjoint** chunks per thread — the earlier
+multi-thread test was invalid because all threads copied the *same* buffers, which measures contention.
+
+`bandwidth_probe.c`, 4 × 8 MB disjoint chunks, min of 5 reps, pinned to CPU4-7:
+
+| threads | GB/s | ms for the payload |
+|---:|---:|---:|
+| 1 | **23.56** | 0.712 |
+| 2 | **25.99** | 1.291 |
+| 3 | **25.17** | 2.000 |
+| 4 | **24.21** | 2.772 |
+
+The rate is **flat at ~24–26 GB/s from one to four threads** — this box's DRAM is saturated by a single
+A76 thread, so adding threads does not scale it. **The 23.9 GB/s figure used in the reconciliation is
+therefore correct for the 4-worker case (24.2 GB/s measured), and the −22.5 ms bound is sound.**
+
+It also explains why the single-threaded micro-bench showed the kernel as *issue-bound* (60 % pass A)
+while production shows it *memory-bound*: in production the pool's four workers together reach the same
+~24 GB/s ceiling, so per-worker the kernel is waiting on memory rather than on issue slots.
+
+## Consequence for the implementation
+
+A fold that removes one read of pass A's input is worth **one full 538.2 MB read** regardless of how
+many workers share it: **538.2 MB / 24.2 GB/s = 22.2–22.5 ms**. That is the number to expect, and it is
+now grounded in a measured ceiling rather than an assumed one.
