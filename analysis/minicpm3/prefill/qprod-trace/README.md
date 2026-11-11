@@ -94,3 +94,53 @@ while production shows it *memory-bound*: in production the pool's four workers 
 A fold that removes one read of pass A's input is worth **one full 538.2 MB read** regardless of how
 many workers share it: **538.2 MB / 24.2 GB/s = 22.2–22.5 ms**. That is the number to expect, and it is
 now grounded in a measured ceiling rather than an assumed one.
+
+---
+
+# CORRECTION: the "two reads ⇒ −22.5 ms" reasoning is **WRONG** — pass A is not a redundant DRAM read
+
+I claimed the 45.2 ms was exactly two DRAM reads of 538.2 MB (2 × 22.5 = 45.0), and therefore dropping
+pass A would save one read. **Two measurements refute that.**
+
+## Refutation 1: row-chunking changes nothing
+
+`chunk_l1_probe.c` processes the rows in chunks so that pass A and pass B touch the same hot rows
+(2 rows = 20 KB fits L1; 64 rows = 640 KB does not). If pass B were re-reading from DRAM, small chunks
+should be markedly faster. Results (64 × 2560, 7 reps, min):
+
+| chunk rows | chunk size | ms/call |
+|---:|---:|---:|
+| **2** | 20 KB | **0.1697** |
+| 4 | 40 KB | 0.1697 |
+| 8 | 80 KB | 0.1709 |
+| 16 | 160 KB | 0.1709 |
+| 32 | 320 KB | 0.1706 |
+| **64** | 640 KB | **0.1703** |
+
+**Flat to within 0.7 %.** So pass B's re-read was *already* an L2 hit: a 640 KB row block fits in the
+A76 cluster's ~2 MB L2. **There is no second DRAM read to eliminate.**
+
+## Refutation 2: the production per-call cost is already near the one-read DRAM floor
+
+| quantity | value |
+|---|---|
+| 64×2560 one read (0.655 MB) at 24.2 GB/s | **0.0271 ms** |
+| single-thread full kernel (measured) | **0.174 ms** = 6.4× the floor ⇒ **issue-bound** |
+| production per-call budget (45.2 ms / 1132) | **0.0399 ms** |
+| implied pool speedup | **4.4×** |
+| production vs one-read floor | **1.46×** |
+
+**With the 4-worker pool the kernel sits 1.46× above the one-read DRAM floor** — it is close to
+memory-bound *already*. Pass A is not wasted DRAM traffic; it is issue work that the pool largely hides
+behind memory latency. Removing it would save some of the remaining 0.46×, not a whole read.
+
+## Consequence
+
+**Row 11's −22.5 ms is withdrawn.** A defensible replacement bound is at most
+`(0.0399 − 0.0271) / 0.0399` = **32 % of 45.2 ms ≈ −14 ms**, and that assumes the pool is purely
+DRAM-bound with no other stall — which the 1.46× gap does not support. In truth it is somewhere in
+**0 … −14 ms** and **unmeasured**.
+
+This is the fourth forecast row I have had to withdraw after measuring it, and the pattern is
+consistent: **a single-shape single-thread micro-bench is a bad proxy for a pooled memory-bound
+production kernel.** The apparatus note is going into the skill.
