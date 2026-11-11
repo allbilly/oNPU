@@ -1,151 +1,156 @@
-# MiniCPM3 prefill — forecast and path to win, NO BLUFF (rev 6, 2026-11-12 01:15)
+# MiniCPM3 prefill — VALID baseline, decomposition tables, and forecast (rev 10, 2026-11-12 03:20)
 
-Every row is tagged. A tag decides whether the row **counts** in the total, not whether it sounds good.
-**Nothing here is a fraction of a roofline.**
+Supersedes every earlier baseline. Built under the corrected protocol: **5 measured trials in ONE
+process per arm**, 3 warmups, **page-cache pre-warm** of the 4.51 GB `.rkllm`, **cooldown before each
+arm**, and the **decode-rate sentinel** as the validity gate.
 
-## Baseline — MEASURED
+## Validity — all gates passed on both arms
 
-| cohort | oNPU median | RKLLM median | deficit |
-|---|---:|---:|---:|
-| soak v5 (Nov-11 16:47, 7 pairs) | 1477.5 | 1427.3 | +50.2 (median pair Δ +54.7) |
-| **soak v6 (Nov-12 00:07, 7 pairs, + batched-pack)** | **1466.1** | 1403.0 | **+55.8** |
-| soak v6, **clean-5** (RKLLM in its normal mode) | **1466.1** | **1399.8** | **+59.7** (median of pair Δ; difference of medians **+66.3**) |
+| gate | RKLLM | oNPU |
+|---|---|---|
+| decode sentinel ≥ 5.70 tok/s | 5.890–5.909 ✅ | 5.766–5.797 ✅ |
+| NPU 1 GHz | 1.0 all ✅ | 1.0 all ✅ |
+| sd across 5 trials | **3.8 ms** | **3.2 ms** (settled 4) |
+| labels reconcile to wall | — | **99.5 %** |
 
-Sign **2/7** (formal INCONCLUSIVE, CI [−61.6, +67.6]) **only because RKLLM was bimodal** (five arms
-~1398–1406, two arms ~1548/1571; rival sd **77.5 ms** vs oNPU **18.1**). On the clean-5:
-**sign 0/5, +59.7 ms**. That is the number to plan against.
+## BASELINE
 
-**Apparatus warning, measured:** a **5.5 %** comparator spread cannot resolve a **3.5 %** effect.
+| engine | trials (TTFT ms) | median | sd | decode tok/s |
+|---|---|---:|---:|---|
+| **RKLLM** | 1409.9, 1401.9, 1401.3, 1400.8, 1401.4 | **1401.4** | 3.8 | 5.890–5.909 |
+| **oNPU** | *1498.5*, 1497.2, 1499.6, 1504.8, 1501.2 | **1500.4** | 3.2 | 5.766–5.797 |
 
-## Host budget behind the deficit (labels, `A3-BATCHED`; sum reconciles 0.9 % to wall)
+> **DEFICIT +99.0 ms — ratio 0.9340. oNPU is 6.6 % behind.**
 
-| item | ms | calls | status |
-|---|---:|---:|---|
-| CPU subtotal | **949.6** | — | |
-| — fused attention | 456.0 | 62 | closed (§2) |
-| — MLA projection | 196.5 | 124 | closed (§2) |
-| — SwiGLU pack (batched) | 71.5 | 62 | banked lever |
-| — quantize | 46.6 | 438 | **open (row 3)** |
-| — `E_*` + `r_toks` | **102.9** | 1677 | **irreducible (§3)** |
-| — dequantize + residual fold | 46.2 | 314 | **open (row 4)** |
-| — rmsnorm | 16.0 | 125 | open (row 5) |
-| copies | 37.1 | — | irreducible (§3) |
-| NPU phase | 466.3 | — | **1.67× faster than vendor** |
+Both arms are now tight (sd ≤ 3.8 ms), so **the measurement can resolve sub-1 % effects** — the
+problem that invalidated soak v4/v5/v6 is fixed.
 
-## THE PATH TABLE
+---
 
-| # | candidate | Δ ms | tag | counts? | basis / why not |
-|---|---|---:|---|---|---|
-| 0 | current | — | **MEASURED** | yes | soak v6 clean-5, +59.7 |
-| 1 | batched-pack lever (already in tree) | **−11.4** | **MEASURED** | **yes — banked** | oNPU 1477.5→1466.1; byte-identical proven (623,616 B, 0 diff) |
-| 2 | projection → 85 % of roofline | **0** | **WITHDRAWN** | **no** | `144.1/0.85` is arithmetic. Measured 73 %; **12 loads/32 FMA = 38 % of the issue budget ⇒ loads are not the wall**; `fcvtl` was the last deletable instruction |
-| 3 | attention → 70/80 % of floor | **0** | **WITHDRAWN** | **no** | 10 measured structural negatives; serial cross-lane passes cannot be reordered without changing bits |
-| 4 | `E_*`/`r_toks` tuning | **0** | **MEASURED-IRREDUCIBLE** | **no** | **24–28 GB/s = 102–117 %** of the measured 23.9 GB/s copy ceiling |
-| 5 | kill the 64 KB pack scratch (two-pass) | **0** | **DISPROVEN** | **no** | kernel streams at **4.0 GB/s** ⇒ issue-bound on ~40 ops/element; rewrite **adds** 0.208 ms |
-| 6 | `static_layout=1` | **+220** | **MEASURED NEGATIVE** | **no** | both orders; silently disables `ONPU_PREFILL_RESIDUAL_FUSE` |
-| 7 | `ONPU_MLA_ATTN_DIRECT_VALUE` | **0** | **MEASURED** | **no** | label 28.31→29.11; query arrives as a `COPY` |
-| 8 | fast-causal skip | **0** | **MEASURED** | **no** | the scan it removes is 2.30 ms/prefill |
-| 9 | move float work to NPU | **0** | **IMPOSSIBLE** | **no** | INT8→INT32 order-independence is *why* the current matmuls are exact; every remaining item is ordered float accumulate |
-| 10 | port vendor A16/C4 registers | **0** | **NO UPSIDE** | **no** | oNPU **1.67× faster** on device (466.3 vs 777.5) |
-| 11 | quantize: drop pass A (max scan) | **0 … −14** | **WITHDRAWN as a measured leak** | **no** | my −22.5 "two DRAM reads" claim is **refuted**: row-chunking to force L1 reuse changes nothing (0.1697 vs 0.1703 ms, flat 0.7 %) ⇒ pass B was already an L2 hit (a 640 KB row block fits the ~2 MB cluster L2), and production per-call 0.0399 ms is only **1.46× the one-read DRAM floor** ⇒ pass A is issue work hidden behind memory latency, not redundant traffic. `qprod-trace/` |
-| 12 | **dequantize/residual dedupe** | 0…−14 | **HYPOTHESIS** | **no** | 46.2 ms over 314 calls; 190 dequantize calls is 3.06/block (not a multiple of 62 — unexplained) |
-| 13 | **rmsnorm** | 0…−6 | **HYPOTHESIS** | **no** | 128 µs/call on a 2560-wide norm |
-| — | FP16 NPU attention | **−157.1** | **MEASURED but CUT** | **no — quality** | 4 distinct tokens/128, period-1 attractor vs rival's coherent 36 |
+# TABLE 1 — CPU / host time, oNPU vs RKLLM
 
-## THE ARITHMETIC — stated plainly
+| host item | oNPU ms | calls | µs/call | RKLLM | cross-engine note |
+|---|---:|---:|---:|---|---|
+| **fused attention** (qk+softmax+pv) | **465.47** | 62 | 7510 | **absent** | RKLLM runs MLA QK+PV as **FP16 CNA matmuls on the NPU**; softmax on CPU. **This row is the entire structural difference.** |
+| **MLA projection** | **195.01** | 124 | 1573 | **absent** | also on RKLLM's NPU |
+| activation **pack** | 103.64 | 62 | 1672 | smaller | RKLLM's FFN packs on the NPU |
+| **quantize** | 45.28 | 438 | 103 | | |
+| **`E_*`/`r_toks`** elementwise+layout | 146.99 | ~1900 | — | | includes the q_nope handoff copy |
+| **dequantize + residual fold** | 45.14 | 314 | — | | |
+| **rmsnorm** | 15.31 | 125 | 122 | | |
+| **query head / rope** | 13.75 | 62 | 222 | | |
+| **CPU subtotal** | **986.74** | | | **UNKNOWN** | not decomposed from the vendor trace (see note) |
+| **COPIES** | **38.80** | 1434 | | | `ROCKCHIP->CPU` 29.72 + `CPU->ROCKCHIP` 9.06 |
+| **TOTAL (labels)** | **1492.66** | | | | **99.5 % of the 1500.4 wall** |
+
+**RKLLM's host total is NOT in this table, and I will not invent one.** The vendor trace
+(`rkllm-regs/vendor-timing/`) supports deriving `gap = t0(i+1) − t1(i)` on the same `core_mask` stream,
+which previously gave **634.4 ms** — but that was a **different cohort**, and mixing cohorts is the
+error that produced the retracted "−13 %". Stating the oNPU side fully and marking the rival side
+`UNKNOWN` is the honest form. What the table *does* establish is decisive: **660.5 ms of oNPU's host
+work (attention + projection) is work RKLLM does not do on the host at all.**
+
+---
+
+# TABLE 2 — NPU / device time, oNPU vs RKLLM
+
+| device item | oNPU ms | calls | RKLLM | cross-engine note |
+|---|---:|---:|---|---|
+| `int8_64_12288_2560` (gate+up joint) | **214.37** | 124 | same op | oNPU beats vendor per-op (see below) |
+| `int8_64_2560_4096` | 82.80 | 124 | same op | |
+| `int8_64_2560_2560` | 45.03 | 124 | same op | |
+| `int8_64_2560_2304` | 41.65 | 124 | same op | |
+| `int8_128_3840_768` | 25.18 | 62 | same op | |
+| `int8_64_768_2560` | 21.44 | 124 | same op | |
+| `int8_64_512_2560` | 16.88 | 124 | same op | |
+| `int8_64_288_2560` | 13.86 | 124 | same op | |
+| `int8_1_24384_2560` (lm_head) | 5.89 | 3 | same op | |
+| **device subtotal** | **467.1** | | **~777.5** (vendor, class Σ/3) | **oNPU is 1.67× faster on device** |
+| **attention QK+PV on device** | **0** | — | **~406 EST** | **the asymmetry that decides the phase** |
+
+**The device table says oNPU wins its own device phase by 310 ms — and still loses the request.**
+That is only possible because the device phase is not the critical path: oNPU's host work (986.7 ms)
+dwarfs its device work (467.1 ms), while the rival's host work is roughly *half* of its device time.
+
+**Serialization check:** `CPU + NPU + COPY = 1492.7 ≈ wall 1500.4` ⇒ **the phases do not overlap.**
+Recall async submission is impossible on this kernel (`CONFIG_ROCKCHIP_RKNPU_FENCE` unset;
+`RKNPU_JOB_NONBLOCK` never fills `task_counter`; no completion-query ioctl).
+
+---
+
+# FORECAST — path to win
+
+## The path I researched this round and had to reject
+
+I read the shipped PV stage (`rockchip_mla_attention.c:116-134`) and hypothesised the latent-cache block
+is **re-read 32 times** (once per c-iteration), i.e. 2,684 MB of L2 traffic per call, and that a
+key-outer loop with 6–8 resident c-vectors would cut it 4–6× for **−80…−117 ms**. I checked the
+register budget (rows=4, cvec=6 → 24 accumulators + 8 overhead = 32 regs, *just* fits).
+
+**`pvbench.c` refutes it:**
+
+| loop order | ms/call | vs shipped |
+|---|---:|---:|
+| **c-outer (shipped)** | **0.0132** | — |
+| key-outer cv4 | 0.0211 | **+59.3 %** |
+| key-outer cv6 | 0.0185 | **+40.0 %** |
+| key-outer cv8 | 0.0129 | **−2.4 %** (noise, and cvec=8 does not fit) |
+
+**Why it failed:** the c-outer body already has a favourable load:FMA ratio (each `p0[key]` feeds
+**four** accumulators), and the 64 KB block is **L2-resident**, so logical re-reads are hits the OoO
+engine hides behind the 4-row FMA work. Also, my L2 model predicted **4.65 ms/call** for a stage that
+**measures 2.46 ms/call** — a 1.9× inconsistency that should have stopped the proposal before I ran it.
+
+## The row table
+
+| # | candidate | Δ ms | tag | counts? |
+|---|---|---:|---|---|
+| 0 | **current** | — | **MEASURED** | — ⇒ **+99.0 behind** |
+| 1 | batched-pack lever (in `tree`) | built in | **MEASURED, banked** | already in 1500.4 |
+| 2 | **PV loop-order (cache re-read)** | **0** | **REFUTED this round** | **no** — key-outer is slower at every fitting width |
+| 3 | projection → 85 % of roofline | **0** | **WITHDRAWN** | no — 12 loads/32 FMA = 38 % of issue; `fcvtl` was the last deletable |
+| 4 | attention → 70/80 % of floor | **0** | **WITHDRAWN** | no — 10 measured structural negatives |
+| 5 | `E_*`/`r_toks` (147.0 ms) | **0** | **MEASURED-IRREDUCIBLE** | no — 24–28 GB/s ≥ 100 % of the measured 24.2 GB/s ceiling |
+| 6 | kill 64 KB pack scratch | **0** | **DISPROVEN** | no — pack streams at 4.0 GB/s = 16 % of ceiling ⇒ issue-bound |
+| 7 | quantize pass A | 0…−14 | **WITHDRAWN** | no — chunking is flat ⇒ L2-resident, production 1.46× the one-read floor |
+| 8 | `static_layout=1` | **+220** | **MEASURED NEGATIVE** | no |
+| 9 | direct-value / fast-causal | **0** | **MEASURED** | no |
+| 10 | move float work to NPU | **0** | **IMPOSSIBLE** | no — INT32 order-independence is why the current matmuls are exact |
+| 11 | port vendor registers | **0** | **NO UPSIDE** | no — we are 1.67× faster on device |
+| 12 | dequantize dedupe | 0…−14 | **HYPOTHESIS** | **no** |
+| 13 | rmsnorm | 0…−6 | **HYPOTHESIS** | **no** |
+| — | FP16 NPU attention | **−157.1** | **MEASURED but CUT** | **no — quality (4 tokens/128)** |
+
+## The arithmetic
 
 ```
-deficit (clean-5, median pair Δ)   +59.7 ms  (+66.1 as difference of medians)
-banked lever (already in tree)     −11.4     (already reflected in 1466.1)
-row 11 quantize pass A            0 … −14    WITHDRAWN as measured; unmeasured residual
-row 12 dequantize dedupe          0 … −14    HYPOTHESIS
-row 13 rmsnorm                    0 … −6     HYPOTHESIS
-                                 ----------
-best case remaining               −34.0 … +59.7 ms   (≈ +26 ms behind even at the top end)
+deficit (measured, valid)     +99.0 ms
+rows 12-13 optimistic          0 … −20
+                              --------
+best case remaining           +79.0 … +99.0 ms behind
+banked lever                  already inside the 1500.4 baseline
 ```
 
-**With row 11's measured route withdrawn and rows 12-13 at their optimistic bound, the best case is −34 ms against a +59.7 gap ⇒ ≈ +26 ms behind. The dead-heat I reported last round does not survive this correction.**
-To clear the project's −20 ms "rule-clearing win", rows 11–13 would have to deliver **~80 ms** (they cap at ~49 ms measured+optimistic) — more
-than their entire combined budget (46.6 + 46.2 + 16.0 = 108.8 ms of *total* kernel time, so it would
-require ~74 % elimination of those three kernels). Nothing measured suggests that is possible.
-
-## TWO APPARATUS MECHANISMS now measured — they invalidate some of my own runs, and I am not using them to shrink the deficit
-
-**1. Thermal throttling.** After ~30 min of back-to-back processes the box hit **86 °C** and CPU6 dropped
-**2.256 → 1.80 GHz**; prefill went to **~2450 ms** and **decode to 4.26 tok/s** (from 5.88). Decode rate
-is the sentinel: any arm below ~5.70 tok/s is thermally invalid. Idling 60 s recovered it to 64 °C /
-2.256 GHz.
-
-**2. Page-cache residency.** The RKLLM model is **4.51 GB** and re-reads at **1.6 GB/s cold** vs
-**4.3 GB/s cached**. The oNPU arm holds ~9.7 GB RSS, so alternating arms evicts it; a cold page-in is
-~2.8 s of I/O per fresh process. This is the most plausible source of the **70 ms between-process**
-prefill variance (medians 1405.5 / 1419.1 / 1467.6 at full clock) and of soak v6's bimodality.
-
-**Neither is an engine property**, and neither changes the direction of the result. Under valid
-conditions RKLLM measures **~1400–1475 ms** against oNPU **1466.1 ms** ⇒ between parity and ~66 ms
-behind. **I keep the honest planning number as the rival's fast mode ⇒ +66.3 ms behind**, and I discard
-the 86 °C / 1.80 GHz runs rather than quoting them.
-
-## THE COMPARATOR IS BIMODAL — read `comparator-mode/README.md` before quoting any deficit
-
-Soak v6's seven RKLLM arms split **only in prefill**: normal **1399.8 ms** (n=5, sd 3.2) vs slow
-**1559.5 ms** (n=2), while **decode stayed flat at 5.80–5.90 tok/s in every arm**. The slow arms started
-**cooler** (80.4 / 83.2 °C) than the normal 85.0 °C arm, so it is not thermal, not load (owner gate `0`),
-and not a clock throttle. It is intrinsic RKLLM prefill behaviour.
-
-**Within one process RKLLM is very stable**: 7 measured trials of a single process gave
-`[1472.8, 1463.3, 1475.0, 1468.9, 1466.1, 1466.6, 1467.6]` ⇒ median **1467.6**, sd **4.0 ms**,
-spread 11.7 ms (**0.28 % CV**). The soak design runs **`RUNS=1`** per arm in fresh processes, so each
-pair sampled the *between-process* distribution — which is why the CI could never resolve 3.5 % and why
-the sign test flipped on two arms.
-
-**The honest comparator is the fast mode (~1400 ms)**: it is RKLLM's own steady state and the *stronger*
-opponent, so using the slow mode would flatter oNPU.
-
-> **oNPU 1466.1 vs RKLLM 1399.8 ⇒ +66.3 ms behind** (worse than the +55.8 the all-7 median suggested).
-
-## Apparatus facts established this round (they protect the numbers above)
-
-1. **DRAM ceiling measured with disjoint chunks**: 1 thread **23.6 GB/s**, 2 **26.0**, 3 **25.2**,
-   4 **24.2** — **flat**, because one A76 thread already saturates DRAM. `qprod-trace/bandwidth_probe.c`.
-2. **Row 11's reconciliation is therefore sound**: 538.2 MB of activation input read twice at
-   ~24 GB/s = 45.0 ms, against **45.2 ms measured** (0.4 %). Dropping pass A saves one read =
-   **−22.5 ms**.
-3. **The pack stays issue-bound**: 4.98 MB in 1.249 ms = **4.0 GB/s = 16 %** of the 24.2 ceiling ⇒ it
-   is waiting on instructions, not memory. The two-pass rewrite would still **add** work.
-4. **`E_128_640_4` at 28.0 GB/s is *above* the 24.2 ceiling ⇒ L2-resident**, not DRAM-bound. Still
-   irreducible, for a better reason than the one I first gave.
-5. **The 438 `rockchip_quantize` labels are activation quantizes (1132 calls, 538 MB);** the weight
-   quantizes (438 calls, 16.0 GB) are **`prepare()`-time** and do not appear in prefill TTFT. I had
-   conflated the two.
-
-## What would actually have to be true for a win
+## What would have to be true
 
 | route | requirement | status |
 |---|---|---|
-| **A** delete ≥60 ms of real host instructions | none found; deletable set exhausted | **closed on evidence** |
-| **B** delete FLOPs algebraically | MLA absorption is already the cheap form; attention is dense causal | **no such reduction** |
-| **C** change numerics | FP16 device attention **−157.1 ms measured, would win** | **CUT — fails parity (4 tokens/128)** |
-| **D** bit-exact replacement for the sigmoid `fdiv` (204,800/call) | a reciprocal-multiply is not IEEE-exact | **unproven — the one remaining large unknown** |
+| **A** delete ≥99 ms of host instructions | 660.5 ms of that host work is attention+projection, which the rival does **on its NPU**. No deletable instruction remains in either. | **closed** |
+| **B** delete FLOPs | MLA absorption is already the cheap form; attention is dense causal | **none** |
+| **C** change numerics — move attention/projection to the NPU as FP16 | **−157.1 ms MEASURED** and would win outright | **CUT: fails competitor parity (4 distinct tokens/128 vs 36 coherent)** |
+| **D** overlap host and device | impossible on this kernel (no fence, no completion query) | **closed** |
 
-**Route D is the only untested large idea.** If a correctly-rounded bit-exact reciprocal existed for the
-pack's input range, pack cost would fall materially — but I have not shown one exists, so it carries
-**no number**.
+## Honest verdict
 
-## The honest recommendation
+**There is no bit-exact path from +99.0 ms to a win.** The gap grew from +50–66 ms to **+99.0 ms**
+because the earlier baselines were measured with a **different runner configuration** (`--runs 1`,
+missing seven replay/packing flags, no page pre-warm). The valid number is worse, and I am reporting it
+as the baseline rather than keeping the flattering one.
 
-1. **Measure rows 11–13 before believing any of them.** They are the last unprofiled host kernels, and
-   each is cheap to audit from the emitted C without a compile. If they close at 0, the bit-exact prefill
-   path is **formally closed at ~+55…+60 ms behind**, and that is the answer to report.
-2. **Do not re-run the attention/projection restructuring.** Ten and two attempts respectively have
-   returned neutral-or-negative; the mechanism-level closures above explain why.
-3. **If a decisive prefill win is the actual requirement**, the only lever that delivers it is route C,
-   and it is a **quality decision for the user**, not an engineering one: −157.1 ms measured, costing
-   competitor parity. That trade has been evaluated and CUT once; re-opening it needs an explicit call.
+**The structural fact the two tables make unavoidable:** oNPU spends **660.5 ms** of host time on
+attention + projection that RKLLM executes on its NPU in ~406 ms of device time. That is the gap, it is
+architectural, and the only mechanism that closes it is Route C — which is a **quality decision for the
+user**, not an engineering one.
 
-## Why this revocation is the third consecutive forecast to say "no win"
-
-v3 said it (bounded ~+34), v4 said it (candidate disproven), v5 said it (+67.6 live), v6 says it
-(+20…+60). Each time the number came from measurement, and each time a previously-advertised "path"
-was withdrawn because it was a ratio rather than a mechanism. **I am not going to manufacture a win
-here.** The five other phases are genuinely won; this one is not.
+**5 of 6 phases remain genuinely won** (LFM2.5-VL both, ChatGLM3-6B both, MiniCPM3 decode). MiniCPM3
+prefill is not one of them.
