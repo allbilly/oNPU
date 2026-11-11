@@ -19,7 +19,7 @@ onpu = "onpu.__main__:main"
 packages = ["onpu", "onpu.static"]
 
 [tool.setuptools.package-data]
-onpu = ["static/*"]
+onpu = ["static/*", "calibration/*.json.gz"]
 
 [tool.setuptools.data-files]
 "share/onpu" = ["THIRD_PARTY_NOTICES", "packaging/onpu.service"]

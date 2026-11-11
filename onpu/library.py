@@ -16,6 +16,19 @@ from urllib.parse import quote
 import httpx
 
 from .execution import qualified_cpu_text_profile, qualified_mali_profile
+from .rockchip_options import (
+    CHATGLM3_CHECKPOINT,
+    GEMMA2_CHECKPOINT,
+    GEMMA3N_CHECKPOINT,
+    GEMMA4_CHECKPOINT,
+    MINICPM3_CHECKPOINT,
+    PHI3_CHECKPOINT,
+    PHI3_SCALES_SHA256,
+    QWEN35_4B_CHECKPOINT,
+    RWKV7_CHECKPOINT,
+    TELECHAT2_CHECKPOINT,
+    TELECHAT2_SCALES_SHA256,
+)
 from .speculation import draft_memory, measured_pair_memory
 from .store import Store
 
@@ -217,9 +230,158 @@ _UNPACKED_MALI_MEMORY = {
     "10cc391b403021dd11c614679d2fd92f611c3681d29e29651b717316965d61e1":
         (4482403488, 4205751296, 9831 * 1024**2 + 1536 * 1024**2),
 }
+_PREPARED_CPU_MEMORY = {
+    # Exact context-512 recipe: 3.75 GiB backend / 3.29 GiB API startup increment.
+    # Include at least 1 GiB workspace margin plus the separate 2 GiB reserve.
+    GEMMA3N_CHECKPOINT: (4788112480, 4455632480, 4864 * 1024**2),
+    # Gemma4 context512: backend co-resident increment 3.53–3.55 GiB; keep workspace margin.
+    GEMMA4_CHECKPOINT: (4967497184, 4647450147, 4864 * 1024**2),
+    # Exact F16 Hadamard recipe: measured co-resident increment ~3 GiB.
+    # Budget 5 GiB for startup/API workspace, with a separate 2 GiB reserve.
+    TELECHAT2_CHECKPOINT: (6144189088, 3070528512, 5 * 1024**3),
+    # The packed-once MLA cohort uses 4.71 GiB incremental MemAvailable. Its
+    # profile additionally enforces a 2 GiB admission reserve in the runtime.
+    MINICPM3_CHECKPOINT: (4331350208, 4073876000, 4864 * 1024**2),
+    QWEN35_4B_CHECKPOINT: (4482403488, 4205751296, 6656 * 1024**2),
+    # The calibrated co-resident Phi3 cohort used roughly 4 GiB of MemAvailable.
+    # Reserve 6 GiB including startup/workspace; mapped RSS is partly reclaimable.
+    PHI3_CHECKPOINT: (4061221376, 3821079552, 6144 * 1024**2),
+    # Safe-head Gemma2 left at least 4.12 GiB available beside the original GPU.
+    # Include startup and additional API capture buffers in the 4.5 GiB budget.
+    GEMMA2_CHECKPOINT: (2784495456, 2614341888, 4608 * 1024**2),
+    # The prepared RWKV7 runs retain the large GPU and use fixed-size recurrent
+    # state. Include workspace and multiple API capture buckets in this budget.
+    RWKV7_CHECKPOINT: (1693647168, 1527799808, 4096 * 1024**2),
+}
 
 
 def estimated_memory(model: dict, context: int, realize: bool, options: dict | None = None, *, refresh: bool = True) -> int:
+    # Exact wide-FFN cohort used 7.23 GiB of MemAvailable; reserve 10 GiB
+    # for API warmup/cached graphs. The separate 2 GiB admission reserve remains.
+    if (options and options.get("profile") == "ROCKCHIP" and context == 512 and options.get("realize", realize)
+            and options.get("npu_prefill") in ("auto", "on") and options.get("npu_decode") in ("auto", "on")
+            and (model.get("architecture"), model.get("size"), model.get("parameters"), model.get("layers"),
+                 model.get("kv_heads"), model.get("head_dim")) == ("chatglm", 6636363616, 6243584000, 28, 2, 128)
+            and isinstance(model.get("path"), (str, Path)) and model.get("path")):
+        try:
+            checksum, layout = qualified_cpu_text_profile(Path(model["path"]), context, "ROCKCHIP",
+                                                         options["npu_prefill"], refresh=refresh)
+            if (checksum == CHATGLM3_CHECKPOINT and layout.get("wide_swiglu") and layout.get("mapped_cpu")
+                    and layout.get("share_projection_weights") and layout.get("tile_columns") == 24576
+                    and layout.get("environment", {}).get("ONPU_WIDE_RAW_SWIGLU") == "1"
+                    and layout.get("environment", {}).get("ONPU_NPU_DOMAINS") == "3"):
+                return 10 * 1024**3 + draft_memory(context, options)
+        except OSError:
+            pass
+    # These exact context-512 recipes release unused preparation buffers.
+    # Whole-board co-resident peaks, plus startup/workspace reserves, determine
+    # the budgets below; file-mapped RSS is partly reclaimable. Other hashes,
+    # recipes, contexts and missing files retain the conservative estimate.
+    if (options and options.get("profile") == "ROCKCHIP" and options.get("npu_prefill") == "auto"
+            and options.get("realize", realize) and context == 512
+            and isinstance(model.get("path"), (str, Path)) and model.get("path")
+            and any((model.get("size"), model.get("parameters")) == record[:2] for record in _PREPARED_CPU_MEMORY.values())):
+        try:
+            checksum, layout = qualified_cpu_text_profile(Path(model["path"]), context, "ROCKCHIP", "auto", refresh=refresh)
+            record = _PREPARED_CPU_MEMORY.get(checksum)
+            calibrated = (checksum != PHI3_CHECKPOINT or (
+                options.get("npu_decode") in ("auto", "on") and layout.get("share_projection_weights")
+                and layout.get("cpu_q8_embedding") and layout.get("input_scales_layers") == 193
+                and layout.get("input_scales_asset_sha256") == PHI3_SCALES_SHA256))
+            gemma_prepared = (checksum != GEMMA2_CHECKPOINT or (
+                model.get("architecture") == "gemma2" and options.get("npu_decode") in ("auto", "on")
+                and layout.get("share_projection_weights") and layout.get("cpu_q8_embedding") and layout.get("gelu_fast")
+                and layout.get("tile_columns") == 24384
+                and layout.get("environment", {}).get("ONPU_DECODE_HOST_WFE") == "1"
+                and layout.get("environment", {}).get("ONPU_HOST_POOL_WFE") == "0"))
+            rwkv_prepared = (checksum == RWKV7_CHECKPOINT and model.get("architecture") == "rwkv7"
+                             and options.get("npu_decode") in ("auto", "on") and layout.get("cpu_rwkv_weights")
+                             and layout.get("rwkv_weight_tensors") == 339 and layout.get("cpu_recurrent_scan")
+                             and layout.get("share_projection_weights") and layout.get("prefill_chunk") == 128
+                             and all(layout.get("environment", {}).get(key) == "1" for key in (
+                                 "ONPU_SHARED_HOST_POOL", "ONPU_CPU_TOKEN_INPUTS", "ONPU_REPLAY_NATIVE_FROM",
+                                 "ONPU_REPLAY_NATIVE_FROM_LARGE", "ONPU_INT8_SMALL_DEPTH", "ONPU_RWKV_DECODE_SPIN")))
+            mla_prepared = (checksum == MINICPM3_CHECKPOINT and model.get("architecture") == "minicpm3"
+                            and (model.get("layers"), model.get("kv_heads"), model.get("head_dim")) == (62, 40, 96)
+                            and model.get("quantization") == "Q8_0" and options.get("npu_decode") in ("auto", "on")
+                            and layout.get("mla_swiglu") and layout.get("mla_pack_once")
+                            and layout.get("mapped_cpu") and layout.get("share_projection_weights")
+                            and layout.get("trim_preparation_cache") and layout.get("fixed_prefill_chunk") == 128
+                            and layout.get("tile_columns") == 24384 and layout.get("memory_reserve") == 2 * 1024**3
+                            and all(layout.get("environment", {}).get(key) == "1" for key in (
+                                "ONPU_MLA_FUSED_SOFTMAX", "ONPU_CPU_MLA_PROJECTION_POOL", "ONPU_MLA_CAUSAL_WORK",
+                                "ONPU_ZERO_PAD_VIEWS", "ONPU_REPLAY_NATIVE_FROM_LARGE"))
+                            and layout.get("environment", {}).get("ONPU_SHARED_HOST_POOL") == "0"
+                            and layout.get("environment", {}).get("ONPU_NPU_DOMAINS") == "3")
+            telechat_prepared = (checksum != TELECHAT2_CHECKPOINT or (
+                model.get("architecture") == "telechat2" and model.get("quantization") == "F16"
+                and (model.get("layers"), model.get("kv_heads"), model.get("head_dim")) == (24, 24, 128)
+                and options.get("npu_decode") in ("auto", "on") and layout.get("mapped_cpu")
+                and layout.get("share_projection_weights") and layout.get("dense_swiglu")
+                and layout.get("tile_columns") == 24384 and layout.get("prefill_chunk") == 128
+                and layout.get("hadamard_block") == 128 and layout.get("down_bias_blocks") == 24
+                and layout.get("input_scales_layers") == 169
+                and layout.get("input_scales_asset_sha256") == TELECHAT2_SCALES_SHA256
+                and layout.get("environment", {}).get("ONPU_INT8_HADAMARD") == "128"
+                and layout.get("environment", {}).get("ONPU_NPU_DOMAINS") == "3"
+                and layout.get("memory_reserve") == 2 * 1024**3))
+            gemma3n_prepared = (checksum != GEMMA3N_CHECKPOINT or (
+                model.get("architecture") == "gemma3n" and model.get("quantization") == "Q8_0"
+                and (model.get("layers"), model.get("kv_heads"), model.get("head_dim")) == (30, 2, 256)
+                and options.get("npu_decode") in ("auto", "on") and layout.get("mapped_cpu")
+                and layout.get("share_projection_weights") and layout.get("cpu_exact_preparation")
+                and layout.get("tanh_gelu_decode") and layout.get("cached_prefix_warmup")
+                and not layout.get("cpu_q8_embedding")
+                and layout.get("tile_columns") == 24576 and layout.get("fixed_prefill_chunk") == 128
+                and layout.get("memory_reserve") == 2 * 1024**3
+                and all(layout.get("environment", {}).get(key) == "1" for key in (
+                    "ONPU_DECODE_HOST_WFE", "ONPU_FFN_PACKED_UPLOAD", "ONPU_REPLAY_TANH_PACK_ALIAS",
+                    "ONPU_TANH_SINGLE_UPLOAD", "ONPU_STATIC_PREFILL"))
+                and layout.get("environment", {}).get("ONPU_STATIC_GEMM_ROWS") == "8"
+                and layout.get("environment", {}).get("ONPU_SHARED_HOST_POOL") == "0"))
+            gemma4_prepared = (checksum != GEMMA4_CHECKPOINT or (
+                model.get("architecture") == "gemma4" and model.get("quantization") == "Q8_0"
+                and (model.get("layers"), model.get("kv_heads"), model.get("head_dim")) == (35, 1, 512)
+                and options.get("npu_decode") in ("auto", "on") and layout.get("mapped_cpu")
+                and layout.get("share_projection_weights") and layout.get("cpu_exact_preparation")
+                and layout.get("exact_rows_only") and layout.get("cached_prefix_warmup")
+                and layout.get("sdk_gelu_prefill") and layout.get("wide_tile_pack") and layout.get("side_querynorm")
+                and layout.get("cpu_q8_embedding") and layout.get("cpu_q8_side_embedding")
+                and layout.get("prefill_profile") == "gemma4-e2b-shared-prefill-context512"
+                and layout.get("tile_columns") == 24576 and layout.get("fixed_prefill_chunk") == 128
+                and layout.get("memory_reserve") == 2 * 1024**3
+                and all(layout.get("environment", {}).get(key) == "1" for key in (
+                    "ONPU_INT8_SDK_PREFILL", "ONPU_DECODE_HOST_WFE", "ONPU_STATIC_PREFILL",
+                    "ONPU_CPU_TOKEN_INPUTS", "ONPU_REPLAY_BORROW_OUTPUTS", "ONPU_REPLAY_NATIVE_FROM_LARGE",
+                    "ONPU_FFN_PACKED_UPLOAD", "ONPU_REPLAY_TANH_PACK_ALIAS", "ONPU_SWIGLU_CHANNEL_SCRATCH",
+                    "ONPU_SWIGLU_BATCHED_PACK", "ONPU_CPU_PREFILL_WIDE_TILE",
+                    "ONPU_CPU_SMALL_GELU_PREFILL", "ONPU_CPU_QUERY_NORM_ROWS", "ONPU_HOST_POOL_WFE"))
+                and layout.get("environment", {}).get("ONPU_SWIGLU_C4_PREFETCH") == "16"
+                and layout.get("environment", {}).get("ONPU_SHARED_HOST_POOL") == "1"
+                and layout.get("environment", {}).get("ONPU_SWIGLU_PREFILL_ROWS") == "4"))
+            lifecycle = (mla_prepared if checksum == MINICPM3_CHECKPOINT else
+                         rwkv_prepared if checksum == RWKV7_CHECKPOINT else
+                         layout.get("trim_preparation_cache") and layout.get("scalar_decode_loop"))
+            if (record and (model.get("size"), model.get("parameters")) == record[:2]
+                    and calibrated and gemma_prepared and gemma3n_prepared and gemma4_prepared and telechat_prepared and lifecycle):
+                # The safe-head, allocator-trimmed 4B backend left 2.42 GiB
+                # available beside the original GPU. Its ~4.5 GiB incremental
+                # working set differs from mapped process RSS. Reserve 4.75 GiB
+                # for this exact recipe; keep the global 2 GiB reserve intact.
+                safe_qwen4b = (checksum == QWEN35_4B_CHECKPOINT and model.get("architecture") == "qwen35"
+                              and (model.get("layers"), model.get("kv_heads"), model.get("head_dim")) == (32, 4, 256)
+                              and options.get("npu_decode") in ("auto", "on") and layout.get("tile_columns") == 24384
+                              and layout.get("gdn_fast") and layout.get("cpu_q8_embedding")
+                              and layout.get("share_projection_weights") and layout.get("cpu_recurrent_scan")
+                              and layout.get("preparation_programs") == 4 and layout.get("decode_preparation_programs") == 5
+                              and all(layout.get("environment", {}).get(key) == "1" for key in (
+                                  "ONPU_SHARED_HOST_POOL", "ONPU_GDN_DIRECT_DECODE", "ONPU_GDN_PREP_POOL",
+                                  "ONPU_GDN_DECODE_PREP_POOL")) and layout.get("environment", {}).get("ONPU_NPU_DOMAINS") == "3")
+                if safe_qwen4b:
+                    return 4864 * 1024**2 + draft_memory(context, options)
+                return record[2] + draft_memory(context, options)
+        except OSError:
+            pass
     if (pair := measured_pair_memory(model, context, realize, options, refresh=refresh)) is not None:
         # This whole-worker peak already includes the draft; do not reserve it twice.
         return pair

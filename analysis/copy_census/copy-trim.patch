@@ -254,36 +254,44 @@
    def scalar(self, param:UOp, call:UOp) -> tuple[str,str]:
      if not (dtypes.is_int(param.dtype) or param.dtype is dtypes.bool): raise UnsupportedReplay('noninteger scalar')
 --- /dev/null	2026-11-07 21:05:55.053333790 +0800
-+++ tg-exp-copy/scripts/probe_copy_census.py	2026-11-10 03:41:33.633941134 +0800
-@@ -0,0 +1,326 @@
++++ tg-exp-copy/scripts/probe_copy_census.py	2026-11-10 05:25:40.989960442 +0800
+@@ -0,0 +1,427 @@
 +#!/usr/bin/env python3
-+"""COPY census + borrow A/B for the ChatGLM3-6B INT8 decode native replay.
++"""COPY census + trim A/B for the native decode replay (ChatGLM3-6B or MiniCPM3-4B).
 +
-+WHAT THIS ANSWERS (task-7, the ~0.88-0.94 ms/token of COPY traffic)
-+-------------------------------------------------------------------
-+1. CENSUS: every COPY call in the *actual* shipped decode replay with its byte
-+   size, device pair, emitted statements (driver RKNPU_MEM_SYNC ioctl vs native
-+   EL0 clean/invalidate vs alised-away memcpy) and whether the download could be
-+   borrowed (reader reads the NPU mapping directly instead of memcpy).
++WHAT THIS ANSWERS
++-----------------
++1. CENSUS: every COPY call in the *actual* decode replay with its byte size, device
++   pair, emitted statements (driver RKNPU_MEM_SYNC ioctl vs native EL0 clean /
++   invalidate vs aliased-away memcpy) and, for downloads, whether the copy could be
++   trimmed (reader reads the NPU mapping; first failing reason when it cannot).
 +2. COST DECOMPOSITION: the replay profiler timestamps every call, so correlating
-+   per-call ns with per-call bytes separates the fixed sync cost from the
-+   per-byte memcpy cost (linear fit per direction).
-+3. BORROW A/B: the same benchmark with ONPU_REPLAY_BORROW_OUTPUTS(+BATCH) on, so
-+   the COPY labels, the consumer labels and the wall can be compared.
++   per-call ns with per-call bytes separates the fixed sync cost from the per-byte
++   memcpy cost (linear fit, separately for downloads and uploads).
++3. A/B: the same benchmark with extra trimming flags, so COPY labels, consumer
++   labels and the wall can be compared inside one run.
 +
-+Pass 1 ("off") is the shipped config; pass 2 ("on") adds
-+ONPU_REPLAY_BORROW_OUTPUTS=1 ONPU_REPLAY_BORROW_BATCH=1. Passes are separate
-+processes (model load dominates: ~50 s each); the pass-2 wall is NOT a thermal-
-+matched A/B, it is a first look -- the label costs are the decision data.
++RECIPES (--recipe)
++------------------
++* chatglm  (default): the shipped ChatGLM3-6B stack, passes off/borrow/touch/native_touch.
++* minicpm3: the recorded MiniCPM3-4B baseline recipe from
++  vlm-bench/rkllm-target-reproduction-20261106/run_onpu_minicpm_only.sh (native
++  replay, borrow+native_from already ON, FFN packed upload ON, CPU MLA), passes
++  off/touch. Add --session3 to also apply the model-agnostic
++  ChatGLM levers (merge submits, block-domain order, fast valid, decode pool, ...)
++  when the measured MiniCPM3 stack carries them; --env K=V overrides anything.
++  The effective flag set is written to <out>/pass-<name>/env.json and printed.
 +
-+HARDWARE: runs the NPU. The Lead runs this (single-owner). ~2.5 min total.
++HARDWARE: runs the NPU. The Lead runs this (single-owner). One pass ~1 min
++(ChatGLM) / ~1 min (MiniCPM3: 42 s prepare + prefill + tokens); 3-4 passes total.
 +
 +    cd /home/orangepi/tg-exp-copy && \
 +    /home/orangepi/tinygrad/.venv/bin/python scripts/probe_copy_census.py \
-+      --out /home/orangepi/oNPU/analysis/copy_census/run-$(date +%Y%m%d-%H%M%S)
++      --recipe minicpm3 --session3 \
++      --out /home/orangepi/oNPU/analysis/minicpm3/copy-census-$(date +%Y%m%d-%H%M%S)
 +
 +Outputs <out>/pass-<name>/{backend.json,backend.log,census.jsonl,calls.jsonl,
-+profile.jsonl,source.jsonl}, <out>/summary.json and a human table on stdout.
++profile.jsonl,source.jsonl,env.json}, <out>/summary.json and a human table.
 +"""
 +from __future__ import annotations
 +
@@ -297,13 +305,10 @@
 +
 +TREE = "/home/orangepi/tg-exp-copy"
 +PYTHON = "/home/orangepi/tinygrad/.venv/bin/python"
-+CKPT = "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/ChatGLM3-6B/chatglm3-6b.Q8_0.gguf"
-+TOKENS = ("/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/"
-+          "staged/chatglm-mapped-weights-v1/chatglm3-6b.tokens")
++VLM = "/home/orangepi/vlm-bench/baseline-20261021"
 +
-+# Exactly the shipped soak configuration (run_soak_coldstart.run_onpu env), so the
-+# census describes the code path the benchmark actually measures.
-+SHIPPED_ENV = {
++# The shipped ChatGLM3-6B stack (same env as oNPU/scripts/run_soak_coldstart.run_onpu).
++CHATGLM_ENV = {
 +    "ONPU_WIDE_RAW_SWIGLU": "1", "ONPU_NPU_DOMAINS": "3", "ONPU_NPU_DOMAIN_BYTES": "3221225472",
 +    "ONPU_VECTOR_SIGMOID": "1", "DEV": "CPU", "HALF": "1", "JIT": "1",
 +    "ONPU_CPU_DECODE_POOL": "1", "ONPU_HOST_POOL_WFE": "1", "ONPU_EXP2_FAST_PATH": "1",
@@ -311,60 +316,122 @@
 +    "ONPU_INT8_DECODE_NARROW_CBUF": "1", "ONPU_MERGE_SUBMITS": "2",
 +    "ONPU_WIDE_RAW_SWIGLU_DECODE": "1", "ONPU_DECODE_FUSED_QKV_ROPE": "1",
 +    "ONPU_REPLAY_FAST_VALID": "1", "ONPU_INT8_REUSE_ACTIVATION": "1",
++    "ONPU_BLOCK_DOMAIN_ORDER": "1",
 +    "CAPTURING": "1", "PARALLEL": "0", "DEBUG": "0", "PROFILE": "0", "VIZ": "0",
 +    "PYTHONDONTWRITEBYTECODE": "1",
 +}
++CHATGLM_ARGV = [
++    "--precision", "int8", "--tile-columns", "24576", "--chunk-size", "128", "--fuse-projections",
++    "--cpu-attention", "--native-replay", "--fused-qkv", "--cpu-norm", "--split-down",
++    "--cpu-fast-softmax", "--cache-cleaning", "--wake-helper", "--share-projection-weights",
++    "--cpu-pool", "--cpu-prefill-pool", "--fused-ffn", "--defer-weight-realization",
++    "--file-backed-cpu-weights", "--fused-swiglu-ffn", "--cpu-q8-embedding",
++]
 +
++# Exactly run_onpu_minicpm_only.sh (2026-11-06 saved baseline: 5.31-5.38 tok/s cohort).
++MINICPM3_ENV = {
++    "ONPU_MLA_CAUSAL_WORK": "1", "ONPU_MLA_FUSED_SOFTMAX": "1", "ONPU_CPU_MLA_PROJECTION_POOL": "1",
++    "ONPU_SWIGLU_PREFILL_ROWS": "4", "ONPU_FFN_PACKED_UPLOAD": "1", "ONPU_INT8_NATURAL2304": "1",
++    "ONPU_INT8_SDK_PREFILL": "0", "ONPU_NPU_DOMAINS": "3", "ONPU_NPU_DOMAIN_BYTES": "3221225472",
++    "ONPU_CPU_TOKEN_INPUTS": "1", "ONPU_ZERO_PAD_VIEWS": "1",
++    "ONPU_REPLAY_BORROW_OUTPUTS": "1", "ONPU_REPLAY_BORROW_BATCH": "1",
++    "ONPU_REPLAY_NATIVE_FROM": "1", "ONPU_REPLAY_NATIVE_FROM_LARGE": "1",
++    "ONPU_INT8_DECODE_NARROW_CBUF": "0", "ONPU_SWIGLU_K_SPLIT": "0", "ONPU_SHARED_HOST_POOL": "0",
++    "DEV": "CPU", "HALF": "1", "JIT": "1", "CAPTURING": "1", "PARALLEL": "8", "CC": "clang",
++    "PYTHONDONTWRITEBYTECODE": "1",
++}
++MINICPM3_ARGV = [
++    "--precision", "int8", "--chunk-size", "128", "--tile-columns", "24384",
++    "--defer-weight-realization", "--file-backed-cpu-weights", "--share-projection-weights",
++    "--fuse-projections", "--cpu-attention", "--native-replay", "--fused-ffn", "--fused-qkv",
++    "--cpu-norm", "--split-down", "--cpu-pool", "--cpu-prefill-pool", "--cpu-fast-softmax",
++    "--cache-cleaning", "--wake-helper", "--cpu-mla-weights", "--cpu-mla-attention",
++    "--cpu-mla-projections", "--cpu-mla-pack-once", "--cpu-mla-decode-pool",
++    "--trim-preparation-cache", "--fused-swiglu-ffn", "--fused-swiglu-decode",
++]
++
++# The model-agnostic session-2/3 levers (ChatGLM-measured). Opt in with --session3 for
++# a MiniCPM3 capture whose stack carries them; nothing here is MiniCPM3-verified yet.
++SESSION3_ENV = {
++    "ONPU_MERGE_SUBMITS": "2", "ONPU_BLOCK_DOMAIN_ORDER": "1", "ONPU_REPLAY_FAST_VALID": "1",
++    "ONPU_CPU_DECODE_POOL": "1", "ONPU_HOST_POOL_WFE": "1", "ONPU_INT8_REUSE_ACTIVATION": "1",
++    "ONPU_WIDE_RAW_SWIGLU_DECODE": "1",
++}
++
++RECIPES = {
++    "chatglm": {"env": CHATGLM_ENV, "argv": CHATGLM_ARGV, "context": 512,
++                "checkpoint": f"{VLM}/checkpoints/ChatGLM3-6B/chatglm3-6b.Q8_0.gguf",
++                "tokens": f"{VLM}/main-task-20261023/staged/chatglm-mapped-weights-v1/chatglm3-6b.tokens",
++                "passes": "off,borrow,touch,native_touch"},
++    "minicpm3": {"env": MINICPM3_ENV, "argv": MINICPM3_ARGV, "context": 512,
++                 "checkpoint": f"{VLM}/checkpoints/MiniCPM3-4B/MiniCPM3-4B.Q8_0.gguf",
++                 "tokens": f"{VLM}/main-task-20261023/staged/w8a8-missing-domains-v1/minicpm3-4b.tokens",
++                 "passes": "off,touch"},
++}
++
++# One named A/B pass = a set of environment deltas on top of the recipe.
 +PASSES = {
-+    # shipped config, census only
 +    "off": {},
 +    # skip the download memcpys entirely; the CPU reader reads the NPU mapping
 +    "borrow": {"ONPU_REPLAY_BORROW_OUTPUTS": "1", "ONPU_REPLAY_BORROW_BATCH": "1"},
 +    # read-only warm-up of the NPU range (no store half) + reader aliased onto it
 +    "touch": {"ONPU_REPLAY_TOUCH_OUTPUTS": "1"},
-+    # option: native EL0 cache maintenance instead of the driver sync ioctl
++    # native EL0 cache maintenance instead of the driver sync ioctl
 +    "native_sync": {"ONPU_REPLAY_NATIVE_FROM": "1", "ONPU_REPLAY_BORROW_BATCH": "1"},
-+    # touch + native EL0 invalidate instead of the driver sync ioctl (the combo under test)
++    # touch + native EL0 invalidate (the combo under test for ChatGLM)
 +    "native_touch": {"ONPU_REPLAY_TOUCH_OUTPUTS": "1", "ONPU_REPLAY_NATIVE_FROM": "1"},
++    # MiniCPM3: dropping the FFN packed-upload alias unblocks its two FFN downloads for
++    # the trim predicate (the reader is no longer a redirected writer); costs one small
++    # upload memcpy per block instead.
++    "no_ffn_alias_touch": {"ONPU_REPLAY_TOUCH_OUTPUTS": "1", "ONPU_FFN_PACKED_UPLOAD": "0"},
 +}
 +
-+
-+def bench_argv(tokens: int, warmups: int, runs: int, report: Path) -> list[str]:
-+  return [PYTHON, "-m", "extra.rockchip.benchmark_inference",
-+          "--checkpoint", CKPT, "--input", TOKENS, "--device", "CPU",
-+          "--prefill", "on", "--decode", "on", "--context", "512", "--tokens", str(tokens),
-+          "--warmups", str(warmups), "--runs", str(runs), "--precision", "int8",
-+          "--tile-columns", "24576", "--chunk-size", "128", "--fuse-projections",
-+          "--cpu-attention", "--native-replay", "--fused-qkv", "--cpu-norm",
-+          "--split-down", "--cpu-fast-softmax", "--cache-cleaning", "--wake-helper",
-+          "--share-projection-weights", "--cpu-pool", "--cpu-prefill-pool",
-+          "--fused-ffn", "--defer-weight-realization", "--file-backed-cpu-weights",
-+          "--fused-swiglu-ffn", "--cpu-q8-embedding", "--report", str(report)]
++DEVICE_KEYS = ("DEV", "HALF", "JIT", "CAPTURING", "PARALLEL", "DEBUG", "PROFILE", "VIZ", "PYTHONPATH")
 +
 +
-+def run_pass(name: str, out: Path, tree: Path, tokens: int, warmups: int, runs: int) -> dict | None:
++def build_env(recipe: dict, tree: Path, pdir: Path, pass_env: dict[str, str],
++              extra_env: dict[str, str], session3: bool) -> dict[str, str]:
++  # Never inherit an ONPU_ flag from the caller's shell: every pass states exactly
++  # which flags it enables, so a stale export cannot silently change a pass.
++  env = {key: value for key, value in os.environ.items()
++         if not key.startswith("ONPU_") and key not in DEVICE_KEYS}
++  env.update(recipe["env"])
++  if session3: env.update(SESSION3_ENV)
++  env.update(pass_env)
++  env.update(extra_env)
++  env.update({"PYTHONPATH": str(tree),
++              "ONPU_REPLAY_PROFILE": "1",
++              "ONPU_REPLAY_PROFILE_OUT": str(pdir / "profile.jsonl"),
++              "ONPU_REPLAY_CALLS_OUT": str(pdir / "calls.jsonl"),
++              "ONPU_REPLAY_COPY_CENSUS": str(pdir / "census.jsonl"),
++              "ONPU_REPLAY_DUMP_SOURCE": str(pdir / "source.jsonl")})
++  return env
++
++
++def bench_argv(recipe: dict, tokens: int, warmups: int, runs: int, report: Path,
++               bench_args: list[str]) -> list[str]:
++  return ["taskset", "-c", "4-7", PYTHON, "-m", "extra.rockchip.benchmark_inference",
++          "--checkpoint", recipe["checkpoint"], "--input", recipe["tokens"], "--device", "CPU",
++          "--prefill", "on", "--decode", "on", "--context", str(recipe["context"]),
++          "--tokens", str(tokens), "--warmups", str(warmups), "--runs", str(runs),
++          *recipe["argv"], *bench_args, "--report", str(report)]
++
++
++def run_pass(name: str, recipe: dict, out: Path, tree: Path, tokens: int, warmups: int, runs: int,
++             extra_env: dict[str, str], bench_args: list[str], session3: bool) -> dict | None:
 +  pdir = out / f"pass-{name}"
 +  pdir.mkdir(parents=True, exist_ok=True)
-+  # Never inherit a trimming/census flag from the caller's shell: each pass states
-+  # exactly which flags it enables, so a stale export cannot silently change a pass.
-+  inherited = {key: value for key, value in os.environ.items()
-+               if not (key.startswith("ONPU_REPLAY_") or key in ("DEV", "HALF", "JIT", "CAPTURING", "PARALLEL", "DEBUG",
-+                                                                "PROFILE", "VIZ", "PYTHONPATH"))}
-+  env = {**inherited, **SHIPPED_ENV, "PYTHONPATH": str(tree),
-+         "ONPU_REPLAY_PROFILE": "1",
-+         "ONPU_REPLAY_PROFILE_OUT": str(pdir / "profile.jsonl"),
-+         "ONPU_REPLAY_CALLS_OUT": str(pdir / "calls.jsonl"),
-+         "ONPU_REPLAY_COPY_CENSUS": str(pdir / "census.jsonl"),
-+         "ONPU_REPLAY_DUMP_SOURCE": str(pdir / "source.jsonl"),
-+         **PASSES[name]}
-+  cmd = ["taskset", "-c", "4-7", *bench_argv(tokens, warmups, runs, pdir / "backend.json")]
-+  print(f"[probe] pass {name}: {' '.join(cmd[:3])} ...", flush=True)
++  env = build_env(recipe, tree, pdir, PASSES[name], extra_env, session3)
++  (pdir / "env.json").write_text(json.dumps(env, indent=1, sort_keys=True) + "\n")
++  cmd = bench_argv(recipe, tokens, warmups, runs, pdir / "backend.json", bench_args)
++  print(f"[probe] pass {name}: {len(env)} env vars, {' '.join(cmd[:6])} ...", flush=True)
 +  with (pdir / "backend.log").open("w") as log:
 +    rc = subprocess.run(cmd, cwd=tree, env=env, stdout=log, stderr=subprocess.STDOUT).returncode
 +  if rc != 0:
 +    print(f"[probe] pass {name}: rc={rc} (see {pdir}/backend.log)", flush=True)
 +    return None
-+  return {"dir": str(pdir), "report": json.loads((pdir / "backend.json").read_text())}
++  return {"dir": str(pdir), "report": json.loads((pdir / "backend.json").read_text()),
++          "env": {key: env[key] for key in env if key.startswith("ONPU_")}}
 +
 +
 +def sync_kinds(statements: list[str]) -> tuple[Counter, bool]:
@@ -379,10 +446,15 @@
 +
 +
 +def load_decode_census(path: Path) -> dict | None:
++  """Pick the decode build: it is the call-count that recurs (the prefill build is a single
++  line with a different call count), so the mode of `calls` across appended builds wins."""
 +  if not path.exists(): return None
 +  builds = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-+  decode = [b for b in builds if b.get("calls") == 1167]
-+  return (decode or builds)[-1] if builds else None
++  if not builds: return None
++  counts = Counter(build.get("calls", 0) for build in builds)
++  decode_calls = counts.most_common(1)[0][0]
++  decode = [build for build in builds if build.get("calls") == decode_calls]
++  return decode[-1]
 +
 +
 +def load_last_calls(path: Path, count: int = 8) -> list[list] | None:
@@ -510,23 +582,53 @@
 +  ap = argparse.ArgumentParser()
 +  ap.add_argument("--out", required=True)
 +  ap.add_argument("--tree", default=TREE)
++  ap.add_argument("--recipe", default="chatglm", choices=sorted(RECIPES))
 +  ap.add_argument("--tokens", type=int, default=16)
 +  ap.add_argument("--warmups", type=int, default=1)
 +  ap.add_argument("--runs", type=int, default=1)
-+  ap.add_argument("--passes", default="off,borrow,touch,native_touch")
++  ap.add_argument("--passes", default=None, help="comma list; default is the recipe's")
++  ap.add_argument("--env", action="append", default=[], metavar="K=V", help="override/add one env var (repeatable)")
++  ap.add_argument("--bench-arg", action="append", default=[], help="extra benchmark CLI argument (repeatable)")
++  ap.add_argument("--session3", action="store_true", help="apply the model-agnostic session-2/3 levers on top")
++  ap.add_argument("--dry-run", action="store_true", help="print each pass's env delta and command, run nothing")
 +  args = ap.parse_args()
 +  tree = Path(args.tree)
 +  if not (tree / "extra" / "rockchip" / "benchmark_inference.py").exists():
 +    print(f"not a benchmark tree: {tree}")
 +    return 2
++  extra_env: dict[str, str] = {}
++  for pair in args.env:
++    key, _, value = pair.partition("=")
++    extra_env[key.strip()] = value
++  recipe = RECIPES[args.recipe]
++  passes = (args.passes or recipe["passes"]).split(",")
++  unknown = [name for name in passes if name not in PASSES]
++  if unknown:
++    print(f"unknown pass(es) {unknown} (known: {sorted(PASSES)})")
++    return 2
 +  out = Path(args.out)
 +  out.mkdir(parents=True, exist_ok=True)
++  config = {"recipe": args.recipe, "tree": str(tree), "passes": passes, "session3": args.session3,
++            "extra_env": extra_env, "bench_args": args.bench_arg, "tokens": args.tokens,
++            "warmups": args.warmups, "runs": args.runs,
++            "checkpoint": recipe["checkpoint"], "tokens_file": recipe["tokens"]}
++  (out / "probe.json").write_text(json.dumps(config, indent=1) + "\n")
++  print(f"[probe] recipe={args.recipe} tree={tree} passes={passes} session3={args.session3} "
++        f"extra_env={extra_env} bench_args={args.bench_arg}")
++  if args.dry_run:
++    for name in passes:
++      env = build_env(recipe, tree, out / f"pass-{name}", PASSES[name], extra_env, args.session3)
++      delta = dict(PASSES[name], **extra_env)
++      print(f"\n[dry-run] pass {name}: flags on top of the recipe: {json.dumps(delta)}")
++      changes = {key: env[key] for key in env if key.startswith("ONPU_") and recipe["env"].get(key) != env[key]}
++      print(f"[dry-run] env differences vs recipe: {json.dumps(changes, sort_keys=True)}")
++      print("[dry-run]", " ".join(bench_argv(recipe, args.tokens, args.warmups, args.runs,
++                                             out / f"pass-{name}" / "backend.json", args.bench_arg)))
++    return 0
 +  results = {}
-+  for name in args.passes.split(","):
-+    if name not in PASSES:
-+      print(f"unknown pass {name!r} (known: {sorted(PASSES)})")
-+      return 2
-+    info = run_pass(name, out, tree, args.tokens, args.warmups, args.runs)
++  for name in passes:
++    info = run_pass(name, recipe, out, tree, args.tokens, args.warmups, args.runs,
++                    extra_env, args.bench_arg, args.session3)
 +    if info is None: continue
 +    results[name] = analyse_pass(name, info)
 +  summary_path = out / "summary.json"
@@ -544,7 +646,8 @@
 +    env = res["census_env"]
 +    print(f"census env: merge={env['merge_submits']} borrow_out={env['borrow_outputs']} "
 +          f"borrow_batch={env['borrow_batch']} touch={env['touch_outputs']} touch_calls={env['touch_indexes']} "
-+          f"native_from={env['native_from']} cleaner={env['cleaner_present']}")
++          f"native_from={env['native_from']} cleaner={env['cleaner_present']} "
++          f"ffn_packed_upload={env['ffn_packed_upload']}")
 +    print(f"borrow eligibility (downloads, batch on): {res['borrow_reasons_batch_on']}")
 +    print(f"cost fit: {json.dumps(res['cost_fit'])}")
 +    print(f"{'label':34s} {'dir':8s} {'bytes':>8s} {'n':>4s} {'med us':>8s} {'sum ms/tok':>10s} "
@@ -571,11 +674,9 @@
 +      if base["wall_ms_per_token"] and res["wall_ms_per_token"]:
 +        print(f"  wall {base['wall_ms_per_token']} -> {res['wall_ms_per_token']} ms/token "
 +              f"({res['wall_ms_per_token'] - base['wall_ms_per_token']:+.3f}; NOT thermal-matched)")
-+  print("\n[probe] how to read this: pass `off` shows the shipped replay (COPY calls, sizes,")
-+  print("        and per-download borrow eligibility + the first blocking reason). `touch` should")
-+  print("        drop the COPY labels by ~0.15-0.20 ms/token with the reader labels flat;")
-+  print("        `native_touch` adds the EL0 invalidate (another ~0.05-0.10). `borrow` tells us")
-+  print("        whether the pre-existing flag actually fires on THIS graph (it was 0 on Qwen3).")
++  print("\n[probe] how to read this: pass `off` is the recipe itself; its COPY table shows every")
++  print("        copy's bytes, emitted sync kind, and (for downloads) the first reason the trim")
++  print("        predicate refused it. The following passes show the COPY and reader label deltas.")
 +  print(f"\n[probe] summary -> {summary_path}")
 +  return 0
 +

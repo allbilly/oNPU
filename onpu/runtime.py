@@ -129,10 +129,11 @@ class Runtime:
             if available["total"] and need > available["total"] * options["memory_fraction"]:
                 raise EngineError("Estimated model memory exceeds the configured RAM budget", 400)
             reclaimable = hardware.reclaimable_rss(self.process.pid if self.process else None)
-            if available["available"] and need > available["available"] + reclaimable - 512 * 1024**2:
+            reserve = max(512 * 1024**2, cpu_layout.get("memory_reserve", 512 * 1024**2))
+            if available["available"] and need > available["available"] + reclaimable - reserve:
                 raise EngineError("Not enough available RAM to load this model safely", 400)
             await self._stop()
-            if available["available"] and need > hardware.memory()["available"] - 512 * 1024**2:
+            if available["available"] and need > hardware.memory()["available"] - reserve:
                 raise EngineError("Not enough available RAM to load this model safely", 400)
             self.model, self.profile, self.options = model, options["profile"], dict(options)
             self.info = {}

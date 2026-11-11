@@ -36,7 +36,7 @@ same hour read **1400.2–1401.7**; a recheck reproduced 1400.2, so `base55c` wa
 | **MLA projection** | **195.71** | 124 | 1578 | **0 (on NPU)** | also on the vendor's NPU |
 | activation pack | 81.11 | 62 | 1308 | smaller | |
 | quantize | 45.27 | 438 | 103 | | |
-| **`E_*`/`r_toks`** elementwise+layout | 111.31 | ~1000 | — | | incl. q_nope handoff copy |
+| **`E_*`/`r_toks`** elementwise+layout | 102.55 | 1022 | — | | incl. q_nope handoff copy |
 | dequantize + residual fold | 45.94 | 314 | — | | |
 | rmsnorm | 15.84 | 125 | 127 | | |
 | query head / rope | 13.77 | 62 | 222 | | |

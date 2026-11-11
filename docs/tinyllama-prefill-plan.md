@@ -148,3 +148,7 @@ single best request, or decode gain.
 - `plan.md`: project-level goal and qualification procedure.
 - `/home/orangepi/.codex/skills/onpu-rkllm-performance/references/measurement.md`
   and `local-evidence.md`: measurement contract and local experiment lessons.
+
+## October31 generic runtime API qualification
+
+TinyLLAMA now measures544.27 prefill-proxy /27.04 decode tok/s across20 actual128+64 requests at context512, from two fresh workers. Both worker medians lead both published targets;13of20prefill and all20decode requests exceed reference. Each cohort passes18functional checks. All32full-vocabulary vectors and64-token backend sequences match the current control. The selected profile reuses static first chunks, packed Q8 embedding, native scalar decoding, exact exp2 scaling, a shared packed FFN upload, CPU decode workers and event waits. No model-specific arithmetic was added. Both original sessions are restored with fresh replies.368app tests pass, three skip; mypy288files and Ruff pass. Independent RKLLM quality/model-maximum context and the all-model goal remain open. [All trials and source cohorts](benchmark-tinyllama-generic-runtime-20261031.json).
