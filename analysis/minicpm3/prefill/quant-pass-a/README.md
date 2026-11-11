@@ -117,3 +117,40 @@ So the honest expectation is **some fraction of −29.3 ms**, not the full bound
 decides it is a profile diff showing how many of the 438 quantize calls receive a dequantize-produced
 tensor versus a `scaled_input` tensor. **That has not been done yet**, so row 11 stays an
 **upper bound** and the forecast should not be built on the full 29.3.
+
+---
+
+# Per-shape sweep: pass A is a **shape-invariant 57–63 %** of the kernel
+
+Same harness compiled at each padded depth the profile shows (128 rows, single A76 thread, 20 reps × 3):
+
+| depth | pass A ms | pass B ms | full ms | **pass A share** |
+|---:|---:|---:|---:|---:|
+| 288 | 0.0238 | 0.0138 | 0.0413 | **57.6 %** |
+| 512 | 0.0433 | 0.0260 | 0.0726 | **59.6 %** |
+| 768 | 0.0649 | 0.0369 | 0.1057 | **61.4 %** |
+| 2304 | 0.1959 | 0.1097 | 0.3123 | **62.7 %** |
+| 2560 | 0.2181 | 0.1230 | 0.3486 | **62.6 %** |
+| 4096 | 0.3495 | 0.2068 | 0.5673 | **61.6 %** |
+| 12288 | 1.0514 | 0.5911 | 1.6858 | **62.4 %** |
+
+**The share is essentially constant**, so the fraction of `rockchip_quantize` attributable to pass A can
+be stated with confidence even without knowing the exact call histogram: **≈ 60 %**.
+
+Sanity check on the pooling: the arithmetic mean of the seven single-thread costs is 0.4477 ms, against
+the production average of 0.1063 ms ⇒ **4.2× pool speedup**, consistent with the kernel's
+`rows*depth>=32768` 4-worker path.
+
+## What this does and does not pin down
+
+- **Pinned:** the *fraction* (≈60 %). If the fold applies to every call, the saving is
+  ≈ 0.60 × 46.58 = **−28 ms**; my earlier −29.3 used the 2560-shape's 62.8 % and is 1.3 ms optimistic.
+- **Not pinned:** the *applicability*. Only calls whose input comes from a vectorised `float4` producer
+  (dequantize / residual-add / elementwise) can fold the max in. For MiniCPM3 `input_scale` is
+  **None** (`input_scales_sha256: None`), so `scaled_input(x)` is a **passthrough** and the producer is
+  whatever materialised `part` — that is the dequantize/elementwise route, which *is* foldable.
+- **Still not measured:** the actual per-route histogram of the 438 calls. That needs a profile diff
+  tagging each quantize call with its producer, which is the next concrete step.
+
+**Revised honest bound: −28 ms if all calls fold, and the fraction attributable to pass A is 57–63 %
+at every shape tested.**
