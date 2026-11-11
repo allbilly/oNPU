@@ -75,6 +75,33 @@ activation payload: 128 rows × 1280, emitted twice because `input_rows=64` spli
   reproduce that division in the same order — then it is not a pure read and the fold must be
   proven, not assumed.
 
+## The copy trigger — CONFIRMED in-graph, and the layouts are provably identical
+
+Isolated-graph confirmation (this tree, `DEV=CPU`):
+- `q_nope` reaching the projection is a **`SHRINK` view** (`model.py:477` splits the 3840-wide
+  `q_proj` into nope 256 + rope 32);
+- the query projection returns `RESHAPE -> AFTER` (a reshape over a bounded quantize-tile buffer);
+- `capacity_input()` on it returns the same `RESHAPE` (pad is a no-op at `max_shape`),
+- **`.contiguous()` returns `STAGE`** — i.e. it materialises. That materialisation is
+  `E_40_128_64_4` (5 MB read + 5 MB write per block, then re-read by the attention).
+
+**The layouts match exactly**, which is why the copy is pure overhead:
+- projection writes `(head*capacity + row)*columns + column` when `transposed=0`
+  (`rockchip_mla_cpu.c::mla_out_offset`);
+- fused attention reads `input[(head*capacity + row)*nope + c]`
+  (`rockchip_mla_attention.c:541`).
+Same stride structure, same head-major order, same dtype. So `ONPU_MLA_ATTN_DIRECT_VALUE` can drop
+`capacity_input(...).contiguous()` on the **query** (and on `rope`, same argument) and pass the
+`RESHAPE`/`AFTER` buffer straight to the kernel, with the `AFTER` dependency already guaranteeing
+the producer ran.
+
+**One caveat that must be handled in the patch, not assumed away:** `capacity_input` exists to
+handle `rows < capacity` (partial tiles) and to recover a padded view. The direct path is therefore
+valid only when `query.max_shape == (1, heads, capacity, nope)` **and** `rows == capacity`
+(the 128-token prefill shape). For any other shape it must fall back to the existing
+`capacity_input(...).contiguous()` path. The decode path never reaches here (`capacity<2` is
+rejected), so the risk surface is only the prefill partial-tile case.
+
 ## Status
 
 Diagnosis is complete and independently re-verified against the profile's own execution order (I
