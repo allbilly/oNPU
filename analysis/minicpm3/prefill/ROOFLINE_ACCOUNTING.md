@@ -35,6 +35,28 @@ So the roofline gap is real but *not reachable by the tiling/addressing family o
 what has been tried. The remaining route to parity is a **different algorithm for the projection
 kernel** — the only ≥90 ms single item — with the special structure of the absorbed MLA projection:
 
+## UPDATE (2026-11-11 ~14:00): two more measured results change the picture
+
+**(a) FP32-prepacked projection weights: bit-exact and −16.9 %/call** (`../proj-f32w/`).
+The kernel's only non-FMA overhead is 4 `fcvtl` + 4 `ldr d` per 2-k step (fp16→fp32 conversion of
+the weight vectors) against 32 `fmla`. Pre-converting the weight table once at prepare time removes
+both: the harness measures **1.833–1.839 → 1.511–1.541 ms/call (63 % → 76 % of roofline)** and the
+output is **uint32-identical** (0 mismatched elements of 1,310,720 / 327,680 across both shapes),
+because fp16→fp32 conversion is exact. Projected **−36…−40 ms** prefill, at a cost of +163 MB
+resident weights (162.5 MB fp16 → 325.1 MB fp32) and a 32.5 ms one-time conversion. This is the
+first *measured* lever since kpair that is both bit-exact and worth >20 ms.
+
+**(b) The causal-mask machinery is already tuned; the A55 cluster is unusable** (`../cluster9/`,
+`../pv-rowskip/`, `../attn-causal-smskip/`). The PV tail skip already exists in `mla_pv_row2x2`; the
+zero-tail scan costs 0.0003 ms/call (0.02 ms/prefill); the softmax tail skip is bit-exact but only
+~0.4 ms/call (inside noise); and a 4-A76+4-A55 hybrid worker pool is **1.7–2.3× slower** (A55 is
+5.3–6× slower per core, and DDR saturates at 2–4 threads: memcpy 23.9 → 13.2 → 7.6 → 3.5 GB/s for
+1/2/4/8 threads). There is no cheap 60–90 ms hiding in attention bookkeeping.
+
+**Revised arithmetic with (a):** oNPU 1500.7 − 38 ≈ **1463 ms**, still **+52 ms behind** RKLLM's
+1410.8. To close it, both dominant kernels still need ~85 %+ of roofline; the projection lever alone
+gets us from 6.5 % behind to ~3.5 % behind.
+
 ## The one concrete idea left (projection-only, bit-exact)
 
 Current kpair kernel: for each (head h, 8-row tile, 8-column tile) it re-reads the fp16 weight
