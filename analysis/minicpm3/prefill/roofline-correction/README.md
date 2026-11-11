@@ -18,9 +18,12 @@ removing ~50 % of the MAC *work* plus fixed softmax cost that does not shrink.
 
 ## Corrected roofline
 
-Causal MACs per prefill call (heads 40, rows 128, width 288, values 256):
-`QK = 40 × Σ_{r=0..127}(r+1)×288 = 95.11 MMAC`, `PV = 40 × Σ(r+1)×256 = 84.54 MMAC`,
-**total 179.65 MMAC** (vs the 356.52 MMAC previously used, which is the non-causal count).
+Causal MACs per prefill call (heads 40, rows 128, width 288, values 256), where row r attends to
+`r+1` keys and `Σ_{r=0..127}(r+1) = 8256`:
+`QK = 40 × 8256 × 288 = 95.11 MMAC`, `PV = 40 × 8256 × 256 = 84.54 MMAC`,
+**total 179.65 MMAC**.
+The old figure was `40 × 128 rows × 128 keys × (288+256) = 356.52 MMAC` — every row charged the
+full 128 keys. Causal/non-causal = **0.5039**.
 
 At the measured A76 ceiling (2.00 vector-FMLA/cycle × 2.256 GHz × 4 cores = 72.192 GMAC/s):
 
