@@ -54,3 +54,32 @@ for a quiet single-owner window with the 13 GB cache scan stopped.
 Files: `bench_fast.c`, `fastcausal_kernel.c`, `base_kernel.c`, binaries `attn_a9`/`attn_fc`,
 `out_slow.bin`/`out_fast.bin` (the `cmp` proof). Depth-scan binaries were built in `/tmp/ds`
 (`x_<nope>_<full|qk>`), invoked `taskset -c 4-7 ./x_... bench 0 128`, min-of-7.
+
+## CORRECTION: the fast-causal flag targets 2.3 ms, not 43 ms
+
+I claimed the qk kernel's **0.69 ms/call fixed cost** (20 % of qk, "43 ms/prefill") was the redundant
+causal safety scan, and built `mla_fast_causal` to skip it. Measured in isolation (`scan_iso.c`, the
+shipped `mla_causal_safe_values` loop over all 15,872 calls a prefill makes):
+
+| quantity | measured |
+|---|---:|
+| causal safety scan, whole prefill (15,872 calls) | **2.30 ms** |
+| per call | **0.15 µs** |
+| expected saving from skipping it | **≈2.3 ms/prefill = 0.13 %** |
+
+So the flag can save at most **2.3 ms**, which is **below the 1.04 ms/call harness noise floor**
+(`FASTCAUSAL=0` vs `=1`, 20 interleaved pairs: paired delta median **−0.014 ms**, mean +0.027,
+min delta −0.435) — consistent with zero. **The flag is a no-op for performance and must not be
+counted.** Its bit-exactness proof stands (identical 5 MB output), but there is nothing to win.
+
+**The 0.689 ms/call fixed cost is therefore NOT the safety scan.** It is the key-loop structure
+itself: per 16-key block the kernel runs 4 score-write lane loops with `if(idx<total)` guards, the
+`-inf` tail fills, and per-row-pair setup. That is the genuinely irreducible-looking loop overhead
+and it is a different (harder) target than the one I picked.
+
+**Net effect on the plan:** the "43 ms of cheap fixed overhead" I advertised does not exist as
+cheaply as stated. Attention's realistic headroom remains the marginal inefficiency
+(qk runs at 44 % of the FMA roof on its marginal), which needs the register-economic change that
+`attn6` proved is blocked at 16 live accumulators. The forecast's attention row is unchanged
+numerically (it was always based on the 33 %-of-floor figure, not on the 43 ms), but its "cheapest
+first step" framing must be withdrawn.
