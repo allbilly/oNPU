@@ -19,12 +19,29 @@
 Decisive levers: head-blocked MLA decode kernels (`ONPU_MLA_HEAD_BLOCK=4`, qk
 8.09->7.46, pv 8.07->4.11 ms/token) plus the session-2/3 host stack.
 
-**MiniCPM3-4B prefill — improved from -29.4% to ≈-13% bit-exact; the
-vendor-style FP16 attention lever was implemented and measured FASTER than
-RKLLM but is quality NO-GO and has been CLOSED (2026-11-10 evening).**
-TTFT trajectory this session (bit-exact, warm-cache probe):
-**2407 (recorded cohort) -> 2300 -> 1911 -> 1850 -> 1799 -> 1706 -> 1684 ms**
-vs the recorded local RKLLM **1461.6 ms**. Three bit-exact fusion levers got
+**MiniCPM3-4B prefill — SUPERSEDED FRAMING (2026-11-11). The "-13 %" figure and its
+1683.9/1685.1 ms must not be used any more. A fresh pre-registered paired cohort
+measures the current stack at +50.2 ms behind.**
+soak-v5 (2026-11-11, pre-registration committed `788719f` BEFORE any arm, n=7 ABBA
+pairs, 55 °C start gate, per-arm single-owner gate `owner=0 load=0.35–1.96`, ids 64/64
+every oNPU arm): oNPU **1477.5 ms** median vs local RKLLM **1427.3 ms** in the same
+window ⇒ delta **+50.2 ms**, median pair delta **+54.7**, ratio **0.9661** (median
+ratio 1.0390), sign **0/7** (exact binomial p=0.0156), paired-bootstrap 95 % CI
+**[+36.1,+61.0] ⇒ decisive LOSE**. Together with soak-v4 (0/9) that is **16 of 16
+pairs favouring RKLLM**: a real ~3.5 % gap, not drift.
+TTFT trajectory (bit-exact, warm-cache probe):
+**2407 (recorded cohort) -> 2300 -> 1911 -> 1850 -> 1799 -> 1706 -> 1684 -> 1477.5 ms**
+= **−206 ms of genuine progress**, but the old "-13 %" compares oNPU 1684 against a
+recorded RKLLM 1461.6 from a *different cohort* — this board's rival median moved
+**+16.5 ms** between cohorts, so that comparison is invalid. Do not re-derive a
+favourable ratio by mixing cohorts.
+New bit-exact lever found and measured this round: `ONPU_SWIGLU_CHANNEL_SCRATCH=1`
++ `ONPU_SWIGLU_BATCHED_PACK=1` (+ `ONPU_EXP2_FAST_PATH`/`ONPU_EXP2_SCALE_BITS`)
+activates a fully implemented but **never-executed** batched-exp2 pack path (the
+`sdk_batch4` conjunction needs all four flags; the shipped env set only two).
+ABBA **−5.91 ms** (sign 2/2), pack label 76.30/76.65 → 71.55/72.27 ms, and
+byte-equality proven (623,616-byte payload identical, scales identical). Evidence:
+`analysis/minicpm3/prefill/batched-pack-ab/`. Three bit-exact fusion levers got
 most of it: `ONPU_MLA_QK_SOFTMAX=1` (-59 ms), `ONPU_MLA_FUSED_ATTN=1`
 (638.8 -> 553.0 ms attention, -86 ms), `ONPU_MLA_FUSED_QUERY=1` (-21 ms).
 The earlier "structurally blocked / NPU floor 1486 ms" claim was **wrong** — it

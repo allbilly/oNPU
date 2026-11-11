@@ -5,19 +5,27 @@ operational facts that are not in the code and not in `progress.md`.
 
 ## 0. Status in one paragraph
 
-**MiniCPM3-4B (2026-11-10, session-4 final).** Decode **WINS, verified
-twice**: s11 re-verify of the full stack reads oNPU **6.1244/6.1298** vs RKLLM
-5.8915/5.8545 tok/s (paired median **+4.33%**, sd 0.0053, 312 submits/token,
-all trials 1 GHz, gates PASS); the original soak-minicpm3-hb-v1 read +3.89%.
-**Prefill improved from -29.4% to ≈-13%** (TTFT 2407 recorded -> 2300 -> 1911 ->
-1850 -> 1799 -> 1706 -> **1684 ms** vs RKLLM 1461.6), bit-exact, via three
-fusion levers in the reviewed branch (ONPU_MLA_QK_SOFTMAX, ONPU_MLA_FUSED_ATTN,
-ONPU_MLA_FUSED_QUERY). The old "NPU floor 1486 ms" blocker claim was WRONG (it
-came from a non-native 32-s profile): the native prefill NPU phase is ~462 ms and
-the phase is host-bound; the final quantified assessment is in
-`analysis/minicpm3/prefill/FINAL_ASSESSMENT.md`. Closing the last ~222 ms needs
-the SDK M128/A16-C4 NPU tiling port for k=2560/4096/2304 (multi-week,
-model-specific) - the one out-of-scope item.
+**MiniCPM3-4B (2026-11-11, session-5).** Decode **WINS, verified twice**; s11
+re-verify of the full stack reads oNPU **6.1244/6.1298** vs RKLLM 5.8915/5.8545
+tok/s (paired median +4.33%, sd 0.0053, 312 submits/token, gates PASS).
+**Prefill: the "-13 %" framing is SUPERSEDED — current measured state is +50.2 ms
+BEHIND.** soak-v5 (pre-registered before data, `788719f`; 7 ABBA pairs, 55 °C gate,
+single-owner gate clean, ids 64/64 every arm) reads oNPU **1477.5 ms** vs local
+RKLLM **1427.3 ms** ⇒ **+50.2 ms, ratio 0.9661, sign 0/7 (p=0.0156), CI
+[+36.1,+61.0] = decisive LOSE**; soak-v4 was 0/9, so **16/16 pairs favour RKLLM**.
+The trajectory is 2407 -> 2300 -> 1911 -> 1850 -> 1799 -> 1706 -> 1684 -> **1477.5 ms**
+(−206 ms real progress), but the old ratio compared against a recorded RKLLM 1461.6
+from another cohort (rival median drifts +16.5 ms between cohorts here) — never mix
+cohorts. Prefill is host-bound: native NPU phase ~462 ms, CPU attention ~456 ms,
+projection ~197 ms, pack ~72 ms, quantize ~47 ms, elementwise/layout 103 ms.
+New this round: `ONPU_SWIGLU_CHANNEL_SCRATCH=1` + `ONPU_SWIGLU_BATCHED_PACK=1` turns
+on a never-executed batched-exp2 pack path (**−5.91 ms** ABBA, byte-identical payload
+proven) — see `analysis/minicpm3/prefill/batched-pack-ab/`.
+Closing the remaining ~45 ms has **no known bit-exact mechanism**: the `E_*`/`r_toks`
+set (103 ms) already runs at 24–28 GB/s = the measured copy ceiling, the projection is
+at 73 % of the FMA roof with loads using only 38 % of the issue budget, and attention
+has 10 measured structural negatives. The only route to a decisive win is the FP16 NPU
+attention lever (−157 ms measured) which fails competitor parity and is CLOSED.
 
 Historical detail of the decode win: soak-minicpm3-hb-v1
 (55 °C cold start, n=3 pairs x3 trials, 64 tokens, every arm at 55 °C, all 64 ids
