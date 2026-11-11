@@ -78,7 +78,9 @@ complete evidence chain (three independent reproductions; artifacts listed below
   execution.
 
 **Decision (recorded):** close/revert the FP16 attention lever; keep the exact-FP32 attention as
-the shipped path (MiniCPM3 prefill stays ~13 % behind RKLLM: 1683.9/1685.1 ms vs 1461.6 recorded).
+the shipped path (MiniCPM3 prefill then measured 1683.9/1685.1 ms; it has since improved to
+**1477.5 ms**, which is **+50.2 ms (3.5 %)** behind local RKLLM in a fresh paired cohort — see the
+target table above. The older "−13 %" framing used a recorded RKLLM number from a different cohort.)
 The lever's measured speed win stays documented as a CUT/provable-negative, so it is not retried.
 Double-fp16 (hi/lo fp16) expansion operands are the only remaining precision idea (~+54 ms NPU
 prefill for the largest single rounding source, with P/v fp16 irreducible in the CNA path) and were
@@ -210,13 +212,35 @@ Updated target table:
 |---|---:|---:|---|
 | LFM2.5-VL 450M | 103.70 ms / 54.58 tok/s | 70.13 ms / 67.59 tok/s | oNPU wins both |
 | ChatGLM3-6B | 1372.5 ms prefill / 5.0630 decode | **1261.5 ms prefill / 5.1212 decode** | prefill 1.09x, **decode 1.0115x (soak-v18)** |
-| MiniCPM3-4B | 1461.6 ms / 5.8260 tok/s | **~1684 ms** / **6.1271 tok/s** | **decode 1.0433x (win, s11 re-verify)**; prefill 0.87x (open, TTFT −9% via the attention+query fusions) |
+| MiniCPM3-4B | **1427.3 ms** (soak-v5 fresh) / 5.8260 tok/s | **1477.5 ms** / 6.1271 tok/s | **decode wins (1.0433x)**; **prefill +50.2 ms behind (ratio 0.9661, 0/7 pairs)** — not stale-recorded 1684 vs 1461.6 |
 
-What remains: **MiniCPM3-4B prefill** (~−13% TTFT; ~1684 ms vs the recorded
-RKLLM 1461.6). The earlier "NPU-floor" claim was **corrected**: the recorded
+What remains: **MiniCPM3-4B prefill**, now **+50.2 ms (3.5 %) behind on a fresh paired cohort**, not
+the ~−13 % implied by the older recorded figures. Soak-v5 (2026-11-11, pre-registered before data,
+7 ABBA pairs, 55 °C gate, single-owner gate clean, ids 64/64 every arm) measured oNPU **1477.5 ms**
+median vs local RKLLM **1427.3 ms** in the same window: delta **+50.2 ms (median of pair deltas +54.7,
+ratio 1.0352/1.039)**, **sign 0/7 (exact binomial p=0.0156)**, paired-bootstrap 95 % CI
+**[+36.1, +61.0] ⇒ decisive LOSE**. The two cohorts (soak-v4 0/9 pairs, soak-v5 0/7) agree:
+**16 of 16 pairs favour RKLLM on prefill**, so this is a real gap, not drift. The historical 1683.9/1685.1
+oNPU figures are **superseded** (a genuine −206 ms of progress), but the recorded 1461.6 ms RKLLM
+number was from a different cohort and must not be mixed with it. The earlier "NPU-floor" claim was **corrected**: the recorded
 budget came from a non-native 32-second profile, and on the current stack the
 native prefill NPU phase is only ~462 ms and is host-bound (CPU MLA
 qk+softmax 346 + pv 292 + projection 256 + other host ~430 + copies; NPU tiling
+**New bit-exact levers landed after the historical record (2026-11-11 session):** the FFN-style
+`ONPU_SWIGLU_BATCHED_PACK` + `ONPU_SWIGLU_CHANNEL_SCRATCH` pair activates a fully implemented but
+**never-executed** batched-exp2 pack path (it was gated on a flag combination the shipped env never
+set: `sdk_batch4` needs `channel_scratch`). ABBA on hardware measured **−5.91 ms** (sign 2/2) with the
+`rockchip_int8_swiglu_pack` label itself moving **76.30/76.65 → 71.55/72.27 ms (−4.57)**, matching the
+predicted mechanism. Byte-equality proven separately: with the path live (0 → 5 `exp2_batch4` calls)
+the **623,616-byte payload is byte-identical and scales identical**. Evidence:
+`analysis/minicpm3/prefill/batched-pack-ab/` (README + BITEXACT_PROOF.md).
+
+**Measured memory floor (do not re-chase):** the `E_*`/`r_toks` elementwise+layout kernels total
+**102.94 ms** (1677 calls) and the largest already run at **24–28 GB/s = 102–117 % of the measured
+single-thread copy ceiling** on this box, so they are **memory-bound and irreducible by kernel
+tuning**; only eliminating data movement helps, and both fold attempts (`ONPU_MLA_ATTN_DIRECT_VALUE`,
+`E_40960_4`) measured **0 ms**.
+
 empirically at a local optimum — a bit-exact 128-row K-split variant measured
 150 ms *slower*). The attention fusion (`ONPU_MLA_QK_SOFTMAX=1` then `ONPU_MLA_FUSED_ATTN=1`,
 bit-exact) cut TTFT 1850 → 1799.5 → ~1706 ms (trajectory from the recorded
