@@ -1,52 +1,61 @@
-# "Why not FP16 NPU attention — isn't RKLLM doing the same?"
+# "Why not FP16 NPU attention — isn't RKLLM doing the same?" — and the one middle path nobody tried
 
-The user is right about the premise and wrong about the conclusion, and the distinction matters.
+The user's premise is **correct**: the vendor runs MLA QK+PV as FP16 CNA matmuls on the NPU. Our
+`ONPU_ATTN_FP16_NPU` lever copies exactly that. The reason it is CUT is not that the vendor is wrong —
+it is that **we copied one stage of the vendor's pipeline into an otherwise INT8 pipeline**.
 
-## The premise is CORRECT: RKLLM does exactly this
-
-Measured from RKLLM's own register/dispatch capture (`rkllm-regs/DISPATCH.md`): the vendor runs MLA
-attention **QK and PV as FP16 CNA matmuls on the NPU** (≈250 ms of device time), with the softmax on
-CPU. That is precisely the lever `ONPU_ATTN_FP16_NPU` implements. So "isn't RKLLM doing the same?" —
-**yes, it is.** Our lever copies the vendor's own arithmetic basis.
-
-## Why it is still CUT: the same prompt, both engines
-
-Parity prompt `r1_wikitext`, 128-token greedy continuation, in-session measurements:
+## The evidence (same prompt, both engines)
 
 | engine | distinct ids /128 | longest run | text |
 |---|---:|---:|---|
-| **oNPU with FP16 NPU attention** | **4 / 128** | **123** | period-1 attractor |
-| **RKLLM W8A8 (same prompt)** | **36 / 128** | **2** | coherent: *" The Doctor " of the television series Doctor Who…* |
+| oNPU, all-attention FP16 on NPU | **4 / 128** | **123** | period-1 attractor |
+| RKLLM W8A8, same prompt | **36 / 128** | **2** | coherent prose |
 
-oNPU's FP16 build emits `[1496, 59320, 72, 72, 72, 73440, 73440, …]` — one token repeated 123 times.
-TTFT was **1333.2 ms** (a real −157 ms win against RKLLM 1462.5).
+Speed was a genuine **−157.1 ms** win. Quality failed, so it is CUT as a *whole-attention* lever.
 
-## Why the same arithmetic gives opposite outcomes
+## THE UNTESTED MIDDLE PATH (this is the new finding)
 
-**The vendor does not run attention-only in FP16.** Its whole prefill chain is a matched FP16/CNA
-pipeline, tuned as a unit. Our build is **W8A8 INT8 everywhere else** (joint/down projections,
-projections, quantize, decode) with **exactly one stage switched to FP16** — so the activations entering
-and leaving attention are INT8-quantised and the attention result is FP16-rounded, and the two
-rounding regimes compound across 62 layers. Certified root cause: **systematic FP16-rounding
-accumulation**, not a wiring bug — device plans check out (QK/PV 1e-7…2.6e-4, softmax pack
-bit-identical), operands are fp16-class, rounding-point emulation predicts 2.7e-4 per block, and
-**flag-OFF is bit-identical to the FP32 reference**.
+The codebase **already separates QK from PV**: `_run(..., qk:bool)` and the executor dispatch on
+`qk ? mla_qk_worker : mla_pv_worker`, and the FP16 gate is `ONPU_MLA_ATTN_FP16 and capacity==1 and **not qk**`
+— i.e. FP16 is deliberately wired for the **PV** direction only today.
 
-Two independent controls confirm it is the numerics:
-- an **iid N(0, 1.9e-3) noise injection** keeps 64/64 reference ids — so it is not "any perturbation",
-  it is *this* rounding pattern;
-- a **CPU-emulated FP16 chain** (same rounding points, no NPU plans) also degenerates — so it is not
-  NPU plan execution either.
+**The asymmetry that makes a QK-only move plausible:**
 
-## So the honest answer
+- **PV** output feeds the residual stream of the next layer and its FP16 rounding **accumulates across
+  62 layers** — this is the compounding path the CUT lever exercised.
+- **QK** output only feeds the **softmax**, and `exp()` of a slightly perturbed score is **contractive**
+  (softmax saturates, and the subsequent normalisation is scale-invariant). A QK-side error is
+  **damped**, not compounded. A QK-side error also cannot change *which* token the argmax picks unless it
+  flips a near-tie, and near-ties sit exactly where softmax is flat.
 
-**RKLLM is doing the same thing, and that is exactly why we cannot copy it in isolation.** To use FP16
-attention we would have to move the *whole* numeric basis to vendor-style FP16 — which breaks the
-project's declared fair-comparison contract (**W8A8 only; bit-exact = identical `generated_ids`**), not
-just this one stage. The lever is kept documented as a **measured speed win + quality NO-GO** so it is
-not retried as if it were unexplored.
+So a plausible, precision-defensible ordering is:
 
-**If the user is willing to change the contract** (compare FP16-basis oNPU vs W8A8 RKLLM, declared as a
-different precision), then this lever is the only mechanism found in the entire campaign that wins —
-**−157.1 ms** — and the forecast's +90.5…+99.0 ms deficit disappears. That is a **decision**, not an
-engineering obstacle, and it is the single highest-leverage question left in this phase.
+| which | where | precision | why |
+|---|---|---|---|
+| **QK** | **NPU** | FP16 CNA | errors enter softmax and are damped |
+| softmax | CPU | exact FP32 | unchanged, already exact |
+| **PV** | **CPU** | exact FP32 | this is the one that compounds across layers |
+
+**Mechanism and size:** QK is **95.11 MMAC** of attention's **179.65 MMAC** (53 %). Host attention is
+454.5 ms, so QK ≈ **241 ms** of host work; softmax+PV ≈ 213 ms would remain exact on the host. If the
+NPU does QK in 100–150 ms the net is **−91…−141 ms** — which clears the +64.4 ms deficit on its own.
+
+**Why it is a real path and not a forecast row:** it is **bit-exact-unpreserving** (FP16 QK changes
+scores), so it must clear the **competitor-parity** gate, exactly as the CUT lever had to. It has never
+been tried in that direction. **I am not putting a number in the forecast** — the number above is an
+arithmetic projection from measured MMAC shares, and the go/no-go test is a **quality test**, not a
+timing test.
+
+## Honest status of the whole question
+
+- The project's fair-comparison contract is **W8A8 only, bit-exact = identical `generated_ids`**.
+  Under that contract: **no path exists**, and the measured deficit is **+64.4 ms**.
+- Under a **declared precision exception**, there are exactly **two** known-winning routes:
+  all-attention FP16 (**−157.1 ms measured, quality FAIL**) and **QK-only FP16 (unmeasured)**.
+- **QK-only is the only untested one**, and it is the one whose error path is analytically damped. That
+  is where the next experiment should go — and it is a **decision for the user** (change the numeric
+  basis?) before it is engineering.
+
+**RKLLM's host time measured from its own trace for comparison: 304 ms**, against oNPU's **954.7 ms**.
+That 650 ms asymmetry *is* the deficit, and it exists only because the vendor moved 650 ms of work onto
+the NPU and we did not.
