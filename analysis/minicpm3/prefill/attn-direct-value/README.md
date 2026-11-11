@@ -68,3 +68,38 @@ candidate: + ONPU_MLA_ATTN_DIRECT_VALUE=1
 ```
 id-gate: `generated_ids` must stay 64/64 vs `recorded_reference.json`. Profile gate: the
 `CPU:E_40_128_64_4` label must vanish from the prefill label list (or drop to ~0).
+
+---
+
+# HARDWARE VERDICT (2026-11-11 16:12–16:32): the fold does NOT fire in production — 0 ms
+
+Same-tree ABBA A/B, all four arms ids 64/64, files in `hw/`:
+
+| arm | TTFT | E_40_128_64_4 label |
+|---|---:|---:|
+| DV-OFF1 | 1886.9 (outlier trial: 101.3 s warmup) | — |
+| DV-ON1 | 1588.1 | — |
+| DV-ON2 | 1567.7 | **29.11 ms** |
+| DV-OFF2 | 1556.8 | **28.31 ms** |
+
+**The label is unchanged with the flag on (29.11 vs 28.31 ms)** — so the guarded path never took
+effect in the production graph, and the ABBA delta (−143.9 ms) is entirely the OFF1 outlier
+(drift +328 ms on that arm, −10.96 on the clean adjacent pair).
+
+**Root cause, found by instrumenting the real call:** `query.uop.op.name` reaching
+`query_key_softmax_value` is **`COPY`**, not `RESHAPE`/`AFTER`. The materialisation already happened
+*upstream* of the attention — so `capacity_input(...).contiguous()` at line 224 is operating on an
+already-copied tensor and is a no-op, and my fold removes nothing. (In my synthetic test the input
+was a raw `RESHAPE`, which is why the fold appeared to remove 2 `STAGE` nodes there — that test did
+not reproduce the production graph.)
+
+So the earlier `host-fold-identified/` diagnosis was wrong about *where* the copy is emitted: the
+`E_40_128_64_4` label is fed by a `COPY` that originates above the attention call, and the fold site
+I chose is downstream of it.
+
+**Disposition:** the flag is kept in the tree — it is **bit-exact (0/1,310,720 mismatched, proven)**,
+guarded to the exact prefill shape, and harmless — but it buys **0 ms** and must not be counted in
+the forecast. It becomes a no-op cleanup, not a lever. **Row 1 of the corrected forecast (host folds
+−40 ms) is therefore reduced: only the `E_40960_4` candidate remains, and the worker's own
+measurement says that label also did not reproduce as a standalone kernel on this tree** (it folds
+into the residual/quantize producers). Treat row 1 as **−0 ms until re-profiled**.
