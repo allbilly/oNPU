@@ -69,6 +69,23 @@ To clear the project's −20 ms "rule-clearing win", rows 11–13 would have to 
 than their entire combined budget (46.6 + 46.2 + 16.0 = 108.8 ms of *total* kernel time, so it would
 require ~74 % elimination of those three kernels). Nothing measured suggests that is possible.
 
+## TWO APPARATUS MECHANISMS now measured — they invalidate some of my own runs, and I am not using them to shrink the deficit
+
+**1. Thermal throttling.** After ~30 min of back-to-back processes the box hit **86 °C** and CPU6 dropped
+**2.256 → 1.80 GHz**; prefill went to **~2450 ms** and **decode to 4.26 tok/s** (from 5.88). Decode rate
+is the sentinel: any arm below ~5.70 tok/s is thermally invalid. Idling 60 s recovered it to 64 °C /
+2.256 GHz.
+
+**2. Page-cache residency.** The RKLLM model is **4.51 GB** and re-reads at **1.6 GB/s cold** vs
+**4.3 GB/s cached**. The oNPU arm holds ~9.7 GB RSS, so alternating arms evicts it; a cold page-in is
+~2.8 s of I/O per fresh process. This is the most plausible source of the **70 ms between-process**
+prefill variance (medians 1405.5 / 1419.1 / 1467.6 at full clock) and of soak v6's bimodality.
+
+**Neither is an engine property**, and neither changes the direction of the result. Under valid
+conditions RKLLM measures **~1400–1475 ms** against oNPU **1466.1 ms** ⇒ between parity and ~66 ms
+behind. **I keep the honest planning number as the rival's fast mode ⇒ +66.3 ms behind**, and I discard
+the 86 °C / 1.80 GHz runs rather than quoting them.
+
 ## THE COMPARATOR IS BIMODAL — read `comparator-mode/README.md` before quoting any deficit
 
 Soak v6's seven RKLLM arms split **only in prefill**: normal **1399.8 ms** (n=5, sd 3.2) vs slow
