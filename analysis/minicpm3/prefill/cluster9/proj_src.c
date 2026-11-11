@@ -207,3 +207,51 @@ static int mla_project(float *out,const float *input,const __fp16 *weight,
   void *args[4]={&work,0,0,0};
   return ((MLAParallel)parallel)(tiling==2?project_worker_kpair:tiling?project_worker_blocked:project_worker,args,0);
 }
+
+
+/* f32-weight variant: requires w->weight to point at an fp32 copy */
+static void project_part_f32w(MLAProjection *w,int group,int groups) {
+  for(int h=group;h<w->heads;h+=groups) {
+    const float *wt=((const float*)w->weight)+(size_t)h*w->columns*w->depth;
+    const float *xh=w->input+(size_t)h*w->capacity*w->depth;
+    for(int row=0;row<w->rows;row+=8) {
+      int count=w->rows-row<8?w->rows-row:8;
+      const float *x=xh+(size_t)row*w->depth;
+      for(int column=0;column<w->columns;column+=8) {
+        MLA4 a00={0,0,0,0},a01={0,0,0,0},a10={0,0,0,0},a11={0,0,0,0};
+        MLA4 a20={0,0,0,0},a21={0,0,0,0},a30={0,0,0,0},a31={0,0,0,0};
+        MLA4 a40={0,0,0,0},a41={0,0,0,0},a50={0,0,0,0},a51={0,0,0,0};
+        MLA4 a60={0,0,0,0},a61={0,0,0,0},a70={0,0,0,0},a71={0,0,0,0};
+        const float *w0=wt+(size_t)column*w->depth,*w1=wt+(size_t)(column+4)*w->depth;
+        for(int k=0;k<w->depth;k+=2) {
+          MLA4 c0=__builtin_convertvector(*(const MLAH4*)(w0+(size_t)k*4),MLA4);
+          MLA4 d0=__builtin_convertvector(*(const MLAH4*)(w0+(size_t)(k+1)*4),MLA4);
+          MLA4 c1=__builtin_convertvector(*(const MLAH4*)(w1+(size_t)k*4),MLA4);
+          MLA4 d1=__builtin_convertvector(*(const MLAH4*)(w1+(size_t)(k+1)*4),MLA4);
+#define MLA_K2(R,A0,A1)                                                        \
+          { MLA2 xs=*(const MLA2*)(x+(size_t)(R)*w->depth+k);                    \
+            MLA4 b0={xs[0],xs[0],xs[0],xs[0]},b1={xs[1],xs[1],xs[1],xs[1]};      \
+            A0=A0+b0*c0;A0=A0+b1*d0;A1=A1+b0*c1;A1=A1+b1*d1; }
+          MLA_K2(0,a00,a01);
+          if(count>1)MLA_K2(1,a10,a11);
+          if(count>2)MLA_K2(2,a20,a21);
+          if(count>3)MLA_K2(3,a30,a31);
+          if(count>4)MLA_K2(4,a40,a41);
+          if(count>5)MLA_K2(5,a50,a51);
+          if(count>6)MLA_K2(6,a60,a61);
+          if(count>7)MLA_K2(7,a70,a71);
+#undef MLA_K2
+        }
+        float *out=w->out+mla_out_offset(w,h,row,column);
+        *(MLA4*)out=a00;*(MLA4*)(out+4)=a01;
+        if(count>1){float *o=out+MLA_ROW_STRIDE(w);*(MLA4*)o=a10;*(MLA4*)(o+4)=a11;}
+        if(count>2){float *o=out+2*MLA_ROW_STRIDE(w);*(MLA4*)o=a20;*(MLA4*)(o+4)=a21;}
+        if(count>3){float *o=out+3*MLA_ROW_STRIDE(w);*(MLA4*)o=a30;*(MLA4*)(o+4)=a31;}
+        if(count>4){float *o=out+4*MLA_ROW_STRIDE(w);*(MLA4*)o=a40;*(MLA4*)(o+4)=a41;}
+        if(count>5){float *o=out+5*MLA_ROW_STRIDE(w);*(MLA4*)o=a50;*(MLA4*)(o+4)=a51;}
+        if(count>6){float *o=out+6*MLA_ROW_STRIDE(w);*(MLA4*)o=a60;*(MLA4*)(o+4)=a61;}
+        if(count>7){float *o=out+7*MLA_ROW_STRIDE(w);*(MLA4*)o=a70;*(MLA4*)(o+4)=a71;}
+      }
+    }
+  }
+}
