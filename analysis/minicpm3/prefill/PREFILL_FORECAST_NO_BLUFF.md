@@ -69,6 +69,21 @@ To clear the project's −20 ms "rule-clearing win", rows 11–13 would have to 
 than their entire combined budget (46.6 + 46.2 + 16.0 = 108.8 ms of *total* kernel time, so it would
 require ~74 % elimination of those three kernels). Nothing measured suggests that is possible.
 
+## Apparatus facts established this round (they protect the numbers above)
+
+1. **DRAM ceiling measured with disjoint chunks**: 1 thread **23.6 GB/s**, 2 **26.0**, 3 **25.2**,
+   4 **24.2** — **flat**, because one A76 thread already saturates DRAM. `qprod-trace/bandwidth_probe.c`.
+2. **Row 11's reconciliation is therefore sound**: 538.2 MB of activation input read twice at
+   ~24 GB/s = 45.0 ms, against **45.2 ms measured** (0.4 %). Dropping pass A saves one read =
+   **−22.5 ms**.
+3. **The pack stays issue-bound**: 4.98 MB in 1.249 ms = **4.0 GB/s = 16 %** of the 24.2 ceiling ⇒ it
+   is waiting on instructions, not memory. The two-pass rewrite would still **add** work.
+4. **`E_128_640_4` at 28.0 GB/s is *above* the 24.2 ceiling ⇒ L2-resident**, not DRAM-bound. Still
+   irreducible, for a better reason than the one I first gave.
+5. **The 438 `rockchip_quantize` labels are activation quantizes (1132 calls, 538 MB);** the weight
+   quantizes (438 calls, 16.0 GB) are **`prepare()`-time** and do not appear in prefill TTFT. I had
+   conflated the two.
+
 ## What would actually have to be true for a win
 
 | route | requirement | status |
