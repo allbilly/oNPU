@@ -47,7 +47,7 @@ Sign **2/7** (formal INCONCLUSIVE, CI [−61.6, +67.6]) **only because RKLLM was
 | 8 | fast-causal skip | **0** | **MEASURED** | **no** | the scan it removes is 2.30 ms/prefill |
 | 9 | move float work to NPU | **0** | **IMPOSSIBLE** | **no** | INT8→INT32 order-independence is *why* the current matmuls are exact; every remaining item is ordered float accumulate |
 | 10 | port vendor A16/C4 registers | **0** | **NO UPSIDE** | **no** | oNPU **1.67× faster** on device (466.3 vs 777.5) |
-| 11 | **quantize pass/duplicate elimination** | 0…−20 | **HYPOTHESIS** | **no** | 46.6 ms over 438 calls; needs emitted-C pass count + duplicate audit |
+| 11 | **quantize: drop pass A (max scan) — producer emits the row max** | **≈ −29** | **MEASURED (instruction-level)** | **yes, as an upper bound** | emitted C reads the fp32 input **twice**; faithful micro-bench (128×2560, shipped vector ops) = pass A **0.2178 ms = 62.8 %** of the 0.3468 ms kernel ⇒ 46.58 × 62.8 % = **29.3 ms**. `quant-pass-a/` |
 | 12 | **dequantize/residual dedupe** | 0…−14 | **HYPOTHESIS** | **no** | 46.2 ms over 314 calls; 190 dequantize calls is 3.06/block (not a multiple of 62 — unexplained) |
 | 13 | **rmsnorm** | 0…−6 | **HYPOTHESIS** | **no** | 128 µs/call on a 2560-wide norm |
 | — | FP16 NPU attention | **−157.1** | **MEASURED but CUT** | **no — quality** | 4 distinct tokens/128, period-1 attractor vs rival's coherent 36 |
@@ -57,13 +57,15 @@ Sign **2/7** (formal INCONCLUSIVE, CI [−61.6, +67.6]) **only because RKLLM was
 ```
 deficit (clean-5, median pair Δ)   +59.7 ms  (+66.1 as difference of medians)
 banked lever (already in tree)     −11.4     (already reflected in 1466.1)
-open HYPOTHESIS rows 11-13          0 … −40
-                                   ----------
-best case remaining                +20 … +60 ms behind
+row 11 quantize pass A            −29.3      MEASURED upper bound
+row 12 dequantize dedupe          0 … −14    HYPOTHESIS
+row 13 rmsnorm                    0 … −6     HYPOTHESIS
+                                 ----------
+best case remaining               −59.3 … +30.4 ms   (≈ parity at the top end)
 ```
 
-**Even if all three open rows land at their optimistic bound, the bit-exact path stays ~20 ms behind.**
-To clear the project's −20 ms "rule-clearing win", rows 11–13 would have to deliver **~80 ms** — more
+**With row 11 measured at −29.3 and rows 12-13 at their optimistic bound, the bit-exact path reaches ≈ parity (−59.3 ms against a +59.7 gap) — i.e. at best a dead heat, and still not a rule-clearing win.**
+To clear the project's −20 ms "rule-clearing win", rows 11–13 would have to deliver **~80 ms** (they cap at ~49 ms measured+optimistic) — more
 than their entire combined budget (46.6 + 46.2 + 16.0 = 108.8 ms of *total* kernel time, so it would
 require ~74 % elimination of those three kernels). Nothing measured suggests that is possible.
 
