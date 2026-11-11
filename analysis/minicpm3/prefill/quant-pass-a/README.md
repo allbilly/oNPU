@@ -1,0 +1,84 @@
+# `rockchip_quantize`: pass A (the max scan) is 62.8 % of the kernel — ~29 ms candidate
+
+Row 11 of the forecast ("quantize, 0…−20 ms, HYPOTHESIS"). Now measured at the instruction level,
+from the **emitted C** plus a faithful micro-benchmark. This is the first mechanism-backed candidate
+larger than 10 ms since the roofline rows were withdrawn.
+
+## The mechanism, read out of the emitted C (`rockchip_int8.py:181-207`, `part()`)
+
+```c
+for(int row=begin;row<end;row++) {
+  const float *x=input+(row+row0)*depth;
+  /* PASS A: max + inf detection */
+  for(;i+3<depth;i+=4){ float4 v=*(const float4*)(x+i); uint4 bits=*(const uint4*)(x+i);
+    bad|=(bits&0x7f800000)==0x7f800000;
+    float4 a=v>=0?v:-v; maximum=a>maximum?a:maximum; }
+  ... largest=max(maximum); scale=largest/127; inverse=1/scale;
+  /* PASS B: quantize + write */
+  for(i=0;i+3<depth;i+=4){ float4 value=invalid?0:*(const float4*)(x+i);
+    *(char4*)(output+row*padded+i)=rockchip_quantize_vector(value,inverse); }
+}
+```
+
+**The kernel reads the fp32 input twice.** Two passes are inherent *given this structure* — the scale
+`largest/127` needs the max before any element can be quantized. So the removable half is **pass A**,
+and only if the max can be obtained from whoever produced the input.
+
+Also visible in the wrapper (`quantize()`): `x.float().contiguous()` materialises a full FP32 copy
+before the kernel runs. That copy is a separate label, so it is *not* part of the 46.58 ms — but it is
+extra traffic worth noting.
+
+## The measurement
+
+`bench_quant_passes.c` — faithful to the shipped code (same `float4`/`uint4`/`char4` types, same
+`bad`/`maximum` reduction, same `convertvector` quantizer), 128 rows × 2560 depth, single A76 thread,
+stores made observable so nothing is optimised away. 20 repetitions × 3 runs:
+
+| mode | ms/call | runs |
+|---|---:|---|
+| **pass A only** (max scan) | **0.2178** | 0.2178 / 0.2178 / 0.2181 |
+| **pass B only** (quantize+write) | **0.1231** | 0.1258 / 0.1230 / 0.1231 |
+| **full kernel** (A then B) | **0.3468** | 0.3485 / 0.3468 / 0.3468 |
+
+`A + B = 0.3409` vs measured full `0.3468` ⇒ the halves compose as expected (no overlap win to be had).
+
+**Pass A is 62.8 % of the kernel.** Applied to the measured `rockchip_quantize` total of **46.58 ms /
+438 calls**:
+
+> **candidate saving ≈ 46.58 × 62.8 % ≈ −29.3 ms** (upper bound; assumes the 438-call shape mix
+> resembles this bench, which is dominated by the same 2560-wide activations the profile shows).
+
+## The change that would realise it
+
+Have the **producer** of each fp32 input emit the per-row max, and drop pass A from `rockchip_quantize`:
+
+- For most calls the producer is `rockchip_dequantize` / `rockchip_dequantize_residual_add` or the
+  projection output. Those kernels already hold each output row in registers while writing it, so a
+  running `maximum = max(maximum, |value|)` and the `bad` inf-detect are **~2 extra vector ops per
+  element on data already loaded** — nearly free.
+- The wrapper then passes `(largest, invalid)` alongside the tensor, and `part()` runs only pass B.
+
+**Bit-exactness argument (must be proven, not assumed):** pass A reduces with
+`maximum = a>maximum?a:maximum` over ascending `i` in steps of 4, then a scalar tail. If the producer
+applies the *identical* reduction over the *identical* values in the *identical* order while writing
+them, `largest` and `invalid` are bit-identical, and pass B is unchanged ⇒ payload and scales are
+byte-identical. The verification is a `uint32`/byte comparison of the full payload + scales, the
+same method used for the batched-pack proof.
+
+## What this does and does not change
+
+| | |
+|---|---|
+| deficit (soak-v6 clean-5) | **+59.7 ms** (median pair Δ) |
+| this candidate | **≈ −29 ms** |
+| remaining | **≈ +31 ms** |
+| plus rows 12-13 optimistic (−14, −6) | **≈ +11 ms** |
+
+**Still short of a rule-clearing win**, but this is the largest honest candidate found in five forecast
+revisions, and it is backed by an instruction count rather than a fraction of a roof.
+
+## Status
+
+**Candidate, NOT implemented and NOT measured end-to-end.** It is an upper bound from a single-shape
+bench. The next steps are: (1) confirm the shape mix of the 438 calls from a profile diff; (2) build it
+as a default-OFF flag; (3) prove payload+scale byte equality; (4) A/B on hardware, then a soak.
