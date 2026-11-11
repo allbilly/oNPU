@@ -40,117 +40,89 @@ same-window numbers count.
 
 ---
 
-## 2. CPU ledger (host work, 62 blocks) — measured 2026-11-11
+## 2. TABLE 1 — CPU time: oNPU vs RKLLM
 
-Source `analysis/minicpm3/prefill/arms/F32W-ON/profile.jsonl` (`ONPU_REPLAY_PROFILE=1`, prefill
-line = the one with `submits=932`). Full tables: `analysis/minicpm3/prefill/PREFILL_DECOMPOSITION_20261111.md`.
+Both engines in one table. Vendor figures are trace-measured (`analysis/minicpm3/rkllm-regs/`);
+oNPU figures from `analysis/minicpm3/prefill/arms/F32W-ON/profile.jsonl` (`ONPU_REPLAY_PROFILE=1`,
+prefill line = `submits=932`). Full per-label detail: `analysis/minicpm3/prefill/PREFILL_COMPARISON_TABLES.md`.
 
-| group | label | ms/prefill | calls | µs/call | share of host |
-|---|---|---:|---:|---:|---:|
-| **attention (fused)** | `rockchip_cpu_mla_fused_attn` | **471.15** | 62 | 7599 | 48.0 % |
-| **projection** | `rockchip_cpu_mla_projection` | **204.94** | 124 | 1653 | 20.9 % |
-| FFN pack | `rockchip_int8_swiglu_pack` | 77.44 | 62 | 1249 | 7.9 % |
-| quantize | `rockchip_quantize` | 46.42 | 438 | 106 | 4.7 % |
-| residual fold | `rockchip_dequantize_residual_add` | 32.99 | 124 | 266 | 3.4 % |
-| layout/reshape | `E_128_640_4` | 29.85 | 310 | 96 | 3.0 % |
-| projection companion | `E_40_128_64_4` | 27.07 | 62 | 437 | 2.8 % |
-| rmsnorm | `rockchip_cpu_rmsnorm` | 16.49 | 125 | 132 | 1.7 % |
-| MLA query head | `rockchip_mla_query_head_entry` | 14.14 | 62 | 228 | 1.4 % |
-| dequantize | `rockchip_dequantize` | 13.96 | 190 | 73 | 1.4 % |
-| ffn residual (unfolded rest) | `E_28toks2A256029` | 11.80 | 123 | 96 | 1.2 % |
-| layout | `E_32_256_4_3`, `E_128_960_4` | 19.28 | 124 | 155 | 2.0 % |
-| token staging | `r_toks_*`, `E_toks_*` | 11.6 | | | 1.2 % |
-| packing | `E_40960_4` | 5.15 | 124 | 42 | 0.5 % |
-| argmax / misc | `gpt2_argmax`, `E_16_4`, `E`, `E_640_4` | 0.19 | | | 0.0 % |
-| **host total** | | **982.5** | 2865 | | **100 %** |
+| CPU work item | oNPU ms | oNPU calls | µs/call | RKLLM ms | RKLLM basis |
+|---|---:|---:|---:|---:|---|
+| MLA attention QK | **239.0** | 62 | 3855 | **0** | on NPU as FP16 CNA (decoded) |
+| MLA attention softmax | **126.0** | 62 | 2032 | *unknown; must be on CPU* | inferred |
+| MLA attention PV | **106.2** | 62 | 1713 | **0** | on NPU as FP16 CNA (decoded) |
+| MLA absorbed projections | **204.9** | 124 | 1653 | *unknown; must be on CPU* | inferred |
+| MLA query head entry | 14.1 | 62 | 228 | unknown | — |
+| SwiGLU pack | 77.4 | 62 | 1249 | unknown | — |
+| quantize | 46.4 | 438 | 106 | unknown | — |
+| dequantize + residual fold | 47.9 | 314 | 153 | unknown | — |
+| rmsnorm / norm weights | 30.6 | 187 | 164 | unknown | — |
+| layout/reshape (`E_*`) | 81.4 | | | unknown | — |
+| token staging / argmax | 23.6 | | | unknown | — |
+| copies (in host ledger) | 42.0 | 1434 | 29 | n/a | — |
+| **host total** | **982.5** | 2865 | | **≈688** | **wall − per-core NPU busy (scalar only)** |
+| outside-submit host | — | | | 12.1–31.8 | JSONL span vs wall |
 
-**Two kernels are 69 % of host work**: attention 471 ms (48 %) and the projection 205 ms (21 %).
-Everything else is ≤77 ms per item. Roofline: at the measured A76 vector ceiling of
-**2.00 FMLA/cycle** (2.256 GHz, 4 cores = 72.2 GMAC/s — `analysis/minicpm3/prefill/attn6/fmla_bench.c`)
-attention is at **62 % of its 306.1 ms roofline** and the projection at **76 % of its 144.1 ms
-roofline** (after the f32w lever; it was 61 % before).
+**Two cells are deliberately blank.** RKLLM's host phase was never decomposed past a scalar: the
+capture hooks the ioctl boundary, not librknnlrt's host compute. Certain: it is ≈688 ms, it contains
+no attention QK/PV matmuls (those are the 4,158 decoded dom0 submits), and softmax must be on the CPU
+because no captured regcmd implements it. Everything else is uncaptured — filling those cells would
+be invention.
 
-## 3. NPU ledger (device work, 932 submits / 2802 tasks)
+**Decisive row:** oNPU carries **676 ms of attention+projection CPU work the vendor does not have on
+the CPU at all** (239 + 126 + 106 + 205). The vendor has only its softmax there. That is the host
+deficit, and it accounts for the +294.5 ms total gap.
 
-| group | label | ms/prefill | calls | µs/call | dom |
-|---|---|---:|---:|---:|---|
-| q_b / absorbed-q | `rockchip_int8_64_12288_2560` | **179.75** | 104 | 1728 | 0 |
-| ffn down | `rockchip_int8_64_2560_4096` | 71.05 | 104 | 683 | 0 |
-| o_proj | `rockchip_int8_64_2560_2560` | 37.83 | 104 | 364 | 0 |
-| ffn up | `rockchip_int8_64_2560_2304` | 34.90 | 104 | 336 | 0 |
-| q_b (dom1 mirror) | `ROCKCHIP:1:…12288_2560` | 34.61 | 20 | 1731 | 1 |
-| q_a | `rockchip_int8_128_3840_768` | 21.13 | 52 | 406 | 0 |
-| gate | `rockchip_int8_64_768_2560` | 17.92 | 104 | 172 | 0 |
-| kv_a | `rockchip_int8_64_512_2560` | 14.18 | 104 | 136 | 0 |
-| kv_a (2) | `rockchip_int8_64_288_2560` | 11.72 | 104 | 113 | 0 |
-| dom1 mirrors + lm_head tail + q_a | `ROCKCHIP:1:…` | 39.0 | 134 | | 1 |
-| **NPU total** | | **470.3** | 934 | | |
+## 3. TABLE 2 — NPU time: oNPU vs RKLLM
 
-Domain split **dom0 388.5 / dom1 81.9 ms**, both serialised into the wall (blocking submits) ⇒
-NPU phase = 31.2 % of prefill. Copies add **42.0 ms** (780 + 154 D2H, 416 + 84 H2D).
+Aggregated by **layer role** on both sides. oNPU = `ROCKCHIP:` labels only (exact label→role map);
+RKLLM = per-core `hw_elapse_time` written to the wall.
 
-**Reconciliation** — CPU 982.5 + NPU 470.3 + copies 42.0 = **1494.8 ms** vs measured TTFT
-**1505.3 ms** ⇒ only **0.7 % unexplained**. The three ledgers are additive, which is the check
-that this is physical cost and not bucket soup.
+| layer role | oNPU dom0 ms | oNPU dom1 ms | oNPU calls | RKLLM ms | RKLLM submits | winner |
+|---|---:|---:|---:|---:|---:|---|
+| q_a (768 out, k=2560) | 17.92 | 3.49 | 124 | 51.6 | tn3-class (753) | oNPU −30.2 |
+| q_b (3840 out, k=768) | 21.13 | 4.12 | 62 | 65.3 | tn3-class | oNPU −39.9 |
+| kv_a (288 out, k=2560) | 11.72 | 2.33 | 124 | 18.6 | tn6-class | oNPU −4.6 |
+| **gate + up (n=12800, k=2560)** | 193.93 | 37.42 | 248 | **855.6** | 1,848 (tn6) | **oNPU −624.2** |
+| attn_output (2560 out, k=2560) | 37.83 | 7.38 | 124 | 170.0 | tn6-class | oNPU −124.8 |
+| **ffn_down (2560 out, k=6400)** | 105.95 | 21.16 | 248 | **876.1** | 366 (tn12) | **oNPU −749.0** |
+| absorbed q-side (5120 out, k=256) | **0** | 0 | **0 on NPU** | 29.1 | tn3-class | vendor-only |
+| **MLA attention QK + PV** | **0** | 0 | **0 on NPU** | **≈406 (EST)** | not separable | **vendor-only trade** |
+| lm_head | 0 | 5.97 | 4 | 18.1 | 3 (dom1 tail) | oNPU −12.1 |
+| **NPU phase total** | **388.48** | **81.87** | 934 | **≈780** | 12,890 | **oNPU −309.7** |
 
-## 4. Vendor RKLLM prefill — NPU ledger (decoded to the register word)
+Two rows are **zero on oNPU by construction and they are the point of the table**: the absorbed q-side
+projection and MLA attention QK+PV both run on the *NPU* in the vendor engine (29.1 + ≈406 ms) and on
+the *CPU* in oNPU (inside the 471 ms fused attention kernel and the 205 ms absorbed projection of
+Table 1).
 
-Source `analysis/minicpm3/rkllm-regs/` (3 trials × 12,890 submit records with `hw_elapse_time`,
-plus decoded 40-byte task descriptors and 4.38 M regcmd words).
+*How the vendor split was obtained.* Measured submit classes per trial: `dom0 tn=3` 753 submits /
+94.4 ms, `dom0 tn=6` 1,848 / 1,096.9, `dom0 tn=12` 366 / 876.1, `dom1` 9,920 / 246.9, tail 3 / 18.1.
+Class→role from the decoded BO templates: tn=3 = the two single-task M=256 chains (q_b + absorbed-q;
+expected 744 ≈ 753), tn=6 = the five 2-task M=64 chains (q_a, kv_a, o_proj, gate, up; expected 1,860
+≈ 1,848), tn=12 = the 4-task ffn_down chain (expected 372 ≈ 366) — all inside the capture's 9-submit
+attach gap. Within-class allocation uses streamed weight bytes (n×k). **Validation:** the class sums
+are per-core busy across three *parallel* cores, so Σ/3 = 2,332.4/3 = **777.5 ms** reproduces the
+measured **≈780 ms** wall. The vendor's attention share is a residual estimate (EST) and is never
+quoted as measured.
 
-| phase | submits | per-core NPU busy |
-|---|---:|---:|
-| dom0 compute | 2,967 (24 × 124 cycles) | **769.3 / 790.7 / 782.4 ms** (cores 1/2/4) |
-| dom1 weight-staging helpers | 9,923 (80 × 124 + 3 tail) | 89.1 / 87.8 / 91.8 ms |
-| **NPU phase wall** | 12,890 | **≈780 ms**, utilisation **53–55 %** |
+## 4. Both tables together
 
-124 clean cycles `[dom0 x24 → dom1 x80]`, median cycle **11.31 ms** (dom0 8.44 + dom1 1.90),
-matching 62 layers × 2 row-passes. Per-submit `hw_ns`: dom0 median **173.5 µs**, dom1 **23.6 µs**.
-The decoded plan is 8 matmuls × 62 layers × 3 cores = 24 single-core chains per layer-chunk, with
-A16/C4 surfaces (M=64, rows split 14+50 for k>2048) and n split per core as
-{256,256,256} / {96,96,96} / {864,864,832} / {2144,2144,2112}. Every submit is **one single-core
-ioctl** (`core_mask` ∈ {0x1,0x2,0x4}, never combined) — structurally worse than oNPU's one
-ioctl / three tasks, which is why our NPU phase is 470 ms against their 780.
+| resource | oNPU | RKLLM | delta | direction |
+|---|---:|---:|---:|---|
+| CPU (host, incl. copies) | **982.5 ms** | ≈688 ms | **+294.5** | oNPU worse |
+| NPU (device) | **470.3 ms** | ≈780 ms | **−309.7** | **oNPU better** |
+| **wall** | **1505.3 ms** | 1468.0 (soak median 1410.8) | **+37…+95** | oNPU slower |
 
-## 5. Vendor RKLLM prefill — CPU ledger: a single number, and that is the point
+The two deltas almost cancel: **+295 host against −310 NPU.** Neither engine is simply better — they
+sit on opposite sides of one trade: *who computes MLA attention*. The vendor moved it to the NPU in
+FP16; that lever measured **1305.4 vs 1462.5 ms (−157 ms)** and is CUT for quality (§6).
 
-| term | value | how obtained |
-|---|---:|---|
-| runner wall | 1468.0 / 1446.1 / 1495.5 ms | the three trials |
-| outside-submit host | 12.1–31.8 ms | JSONL span vs wall |
-| **host remainder** | **≈688 ms** | wall − mean per-core NPU busy |
-| per-kernel host breakdown | **NONE** | never captured |
-| per-thread / instruction / array trace | **NONE** | never captured |
+**Additive check on the oNPU side:** CPU 982.5 + NPU 470.3 + copies 42.0 = **1494.8** vs TTFT
+**1505.3** ⇒ **0.7 % unexplained**. That is what makes these tables a decomposition of physical cost
+rather than bucket soup.
 
-The vendor CPU side for MiniCPM3 prefill was never decomposed beyond the scalar residual. (For
-ChatGLM **decode** we did get a CPU sample split — 167.41 core-ms/token, of which 70.6 % is
-`libgomp` barrier spin, 21.1 % librkllmrt — but that is a different model and phase and does not
-transfer. See [chatglm.md](chatglm.md).)
-
-## 6. The two ledgers side by side — the verdict
-
-| | oNPU (7 bit-exact levers) | RKLLM (vendor) | delta |
-|---|---:|---:|---:|
-| NPU phase | **470.3 ms** | **≈780 ms** | **oNPU −310 ms (better)** |
-| host phase | **982.5 ms** | **≈688 ms** (residual only) | **oNPU +295 ms (worse)** |
-| wall | **1505.3 ms** (soak median 1500.7) | **1468.0** (soak median 1410.8) | **+37…+95 ms** |
-
-The prefill gap is **exactly one trade, not a replay failure**: the vendor spends +310 ms of NPU
-time to save ~295 ms of host time by running MLA attention QK+PV as **FP16 CNA matmuls** (softmax
-stays on the CPU). oNPU computes that attention in exact FP32 on the CPU.
-
-That lever was implemented and measured: `ONPU_ATTN_FP16_NPU=1` gave prefill **1305.4 ms median
-vs in-session RKLLM 1462.5** — a genuine **−157 ms win** — and is **CUT for quality**: 4 distinct
-tokens/128 with a period-1 attractor against RKLLM's coherent 36, reproduced twice, a
-block-0-exact hybrid still degenerates, cause certified as systematic FP16-rounding accumulation
-over 62 layers (`analysis/minicpm3/prefill/attn-npu/wiring/gate/debug/FINAL_VERDICT_task26.md`).
-
-**So a prefill win requires a numerics change that fails competitor parity.** That is the
-boundary of the W8A8/bit-exact basis this benchmark is defined on, not a gap in effort.
-
----
-
-## 7. The seven bit-exact levers (all default-OFF, all ids 64/64)
+## 5. The seven bit-exact levers (all default-OFF, all ids 64/64)
 
 | # | lever | env | measured |
 |---|---|---|---|
@@ -159,7 +131,7 @@ boundary of the W8A8/bit-exact basis this benchmark is defined on, not a gap in 
 | 3 | FFN residual fold (SwiGLU-pack route) | `ONPU_PREFILL_RESIDUAL_FUSE` | −43.7 ms in one window, **−6 ms at paired median** ⇒ single-window A/Bs overstate |
 | 4 | residual fold joins the parked pool | `@shared_program` on `_dequant_residual` | offline −113.8 ms/62 blocks, BITDIFF 0 |
 | 5 | MLA projection k-pair kernel | `ONPU_MLA_PROJ_KPAIR` | **−25.0 ms ABBA** (label −21.7), 63 → 62 %/76 % roofline depends on tile |
-| 6 | **FP32-prepacked projection weights** | `ONPU_MLA_PROJ_F32W` | label **236.1 → 204.9 ms (−31.2)**, wall **−23.2 ms** adjacent pair, uint32-identical ⇒ 76 % of roofline |
+| 6 | **FP32-prepacked projection weights** | `ONPU_MLA_PROJ_F32W` | label **236.1 → 204.9 ms (−31.2)**, wall **−23.2 ms** adjacent pair; offline after the final rebuild (guard-hoisted `f32w8`) **1.90 → 1.47 ms/call (−21…−24 %)**, 62 → **78–80 %** roofline. uint32-identical (0 of 1,810,432). **Costs +310 MiB RSS** |
 | 7 | (bundle) b1+b2+b4 combined arm | — | 1562.6 ms TTFT, ids 64/64 |
 
 Bundles: `analysis/minicpm3/prefill/bit-exact-b1`, `-b2`, `-b3`, `-b4`, `l1-proj-kpair`,
@@ -170,9 +142,14 @@ Bundles: `analysis/minicpm3/prefill/bit-exact-b1`, `-b2`, `-b3`, `-b4`, `l1-proj
 paired medians moved only −6 ms (soak v2 1552.6 → soak v3 1546.8) — single-window A/Bs of ~40 ms
 on this box are not trustworthy. The f32w hardware A/B is also incomplete: its fourth arm stalled
 (109.9 s warmup, 2448 ms, decode 4.15 tok/s = whole-machine stall) and is void with evidence, so
-only the adjacent pair counts and a fresh pair is required before it enters a soak.
+only the adjacent pair counts and a fresh pair is required before it enters a soak. That first A/B
+also ran against a **half-patched tree**: the delivered version fixed two real defects afterwards
+(`ONPU_MLA_CPU_FP16=1` at capacity 1 was fed the fp32 table and indexed it as `__fp16`; selector 3
+could silently demote to an `__fp16`-indexed kernel on a bad shape) — so those four arms are
+superseded and a fresh pair is required. The lever's **+310 MiB RSS cost** (162.5 → 487.6 MB packed
+weights, peak RSS 9.30 → 9.72 GB) must be checked against the soak memory budget before promotion.
 
-## 8. Closed levers — measured negatives, do not retry
+## 6. Closed levers — measured negatives, do not retry
 
 | attempt | what it tried | result |
 |---|---|---|
@@ -187,13 +164,13 @@ only the adjacent pair counts and a fresh pair is required before it enters a so
 | FP16 NPU attention | vendor-style FP16 QK+PV | **−157 ms speed win, CUT for quality** (`attn-npu/…/FINAL_VERDICT_task26.md`) |
 | vendor A16/C4 M64 recipe | port the captured register recipe | analysed, not armed (`SDK_EXTENSION_REJECTED.md`, `K128_REJECTED.md`) |
 
-## 9. Where a win would have to come from (arithmetic, measured)
+## 7. Where a win would have to come from (arithmetic, measured)
 
 At the measured 2.00-FMLA/cycle ceiling the two dominant kernels hold:
 
 | kernel | measured | 100 % roofline | headroom |
 |---|---:|---:|---:|
-| MLA projection (124 calls) | **204.9 ms** (f32w) | 144.1 ms | **60.8 ms** |
+| MLA projection (124 calls) | **204.9 ms** (f32w); offline 124×1.47 ≈ 182 ms after the guard hoist | 144.1 ms | **60.8 ms** (≈38 ms if the offline per-call figure holds in production) |
 | fused attention (62 calls) | **471.2 ms** | 306.1 ms | **165.1 ms** |
 | combined | 676.1 ms | 450.2 ms | **225.9 ms** |
 
@@ -210,7 +187,7 @@ projection kernel (keep the FP16→FP32-converted weight vector live across the 
 converting per row) — and even that caps at parity. A defensible **win** needs both kernels at ≥85 %
 of roofline, which nothing measured supports today.
 
-## 10. Evidence index
+## 8. Evidence index
 
 - Decomposition tables: `analysis/minicpm3/prefill/PREFILL_DECOMPOSITION_20261111.md`
 - Roofline accounting + the case study where a projection was off by 166 ms:
