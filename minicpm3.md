@@ -110,73 +110,46 @@ neither engine is simply better. They sit on opposite sides of one question: *wh
 attention*. The vendor's answer is FP16 CNA matmuls on the NPU; that lever measured
 **1305.4 vs 1462.5 (−157 ms)** and is **CUT for quality**.
 
-## 5. PATH TO WIN — forecast from the corrected roofline
+## 5. PATH TO WIN — latest forecast (2026-11-11 16:45)
 
-Baseline **1498.4 ms** (8 bit-exact levers incl. f32w; fresh 2-vs-2 ABBA OFF 1521.1/1549.3,
-ON 1488.0/1508.8 ⇒ **−36.8 ms**) vs RKLLM **1410.8** median / **1406.0** best. **Deficit ≈88 ms.**
+Full version with all corrections: `analysis/minicpm3/prefill/PREFILL_FORECAST_LATEST.md`.
+Baseline is given two ways because the newest lever has not been soak-validated:
 
-Corrected rooflines at the measured A76 ceiling (2.00 vector-FMLA/cycle × 2.256 GHz × 4 cores =
-72.2 GMAC/s). Attention's denominator is the **causal** MAC count — see §8's correction note:
+| anchor | ms | basis |
+|---|---:|---|
+| **soak-anchored** (optimistic) | **1463.9** | soak v4 measured 1500.7 (7 levers) + fresh 2-vs-2 ABBA for f32w (−36.8). **Assumes the delta transfers across windows** — which the FFN fold showed we should not assume. |
+| **in-window** (conservative) | **1498.4** | measured on the h5 tree this session (OFF 1521.1/1549.3, ON 1488.0/1508.8) |
 
-| kernel | measured | attainable floor | headroom |
-|---|---:|---:|---:|
-| MLA projection (124 calls) | **197.5 ms** (78–80 %) | 144.1 | **53.4** |
-| fused attention (62 calls, **33 %**) | **467.6 ms** | **289** = 154.3 causal FMA roof + 135 irreducible softmax | **178.6** |
-| combined | 665.1 | 433.1 | **232.0** |
+Competitor: RKLLM **median 1410.8**, **best 1406.0**. **Deficit +53.1 to +87.6 ms.**
 
-| # | lever | Δ ms | lands at | vs 1410.8 | basis |
-|---|---|---:|---:|---|---|
-| 0 | current (8 levers) | — | **1498.4** | **+87.6** | MEASURED |
-| 1 | host: pack fusion + quant dedupe + copies | **−40** | 1458.4 | +47.6 | labels 26.6 + 5.1 ms identified |
-| 2a | projection → 85 % | −28.0 | 1470.4 | +59.6 | each 15 % step has been worth 25–30 ms here |
-| 2b | projection → 100 % (floor 144.1) | −53.4 | 1445.0 | +34.2 | never achieved by any kernel here |
-| 3a | attention → 60 % of floor (482 ms) | −14.1 | 1484.3 | +73.5 | — |
-| 3b | **attention → 70 %** (413 ms) | **−54.7** | 1443.7 | +32.9 | pivot: 33 % today, register-bound at 16 accs |
-| 3c | attention → 80 % (361 ms) | −106.4 | 1392.0 | **−18.8** | projected |
-| 3d | attention → 100 % of floor (289 ms) | −178.6 | 1319.8 | −91.0 | hardware floor |
+| # | lever | Δ ms | lands at | vs median | basis |
+|---|---|---:|---:|---:|---|
+| 0 | **current** (8 levers) | — | **1463.9** | **+53.1** | soak v4 + measured f32w ABBA |
+| 1 | projection → 85 % roofline (weight-stationary) | **−28.0** | 1435.9 | +25.1 | **delivered precedent: kpair −25, f32w −36.8** |
+| 2 | projection → 100 % (floor 144.1) | −53.4 | 1410.5 | **−0.3 (parity)** | never achieved here |
+| 3 | attention → 60 % of floor | −14.1 | 1449.8 | +39.0 | a restructure could even cost this much |
+| 4 | **attention → 70 %** | **−54.7** | **1409.2** | **−1.6 (dead heat)** | at 33 % today; needs the register change attn6 blocked |
+| 5 | attention → 80 % | −106.4 | **1357.6** | **−53.2 (WIN)** | projected |
+| 6 | attention → 100 % of floor (289 ms) | −178.6 | 1285.3 | −125.5 | hardware floor incl. irreducible softmax |
+| — | host folds | **−0** | — | — | **MEASURED: neither fires** |
 
-(Rows 2a/2b and 3a–3d are **alternatives inside their lever**, not cumulative with each other.)
-
-**Combined paths:**
-
-| path | lands at | vs median | vs best | verdict |
+| combined path | lands at | vs median | vs best | verdict |
 |---|---:|---:|---:|---|
-| host only (−40) | 1458.4 | +47.6 | +52.4 | LOSS |
-| host + proj@85 % | 1430.4 | +19.6 | +24.4 | LOSS (closest yet) |
-| **host + proj@85 % + attn@70 %** | **1375.7** | **−35.1** | **−30.3** | **WIN, clears the −20 ms rule** |
-| host + proj@85 % + attn@80 % | 1324.0 | −86.8 | −82.0 | strong win |
+| projection @85 % only | 1435.9 | +25.1 | +29.9 | LOSS |
+| attention @70 % only | 1409.2 | −1.6 | +3.2 | dead heat |
+| **projection @85 % + attention @70 %** | **1381.2** | **−29.6** | **−24.8** | **WIN, clears the −20 ms rule** |
+| projection @100 % + attention @70 % | 1355.8 | −55.0 | −50.2 | WIN |
+| **projection @85 % + attention @80 %** | **1329.6** | **−81.2** | **−76.4** | strong WIN |
 
-**What the forecast concludes.** The host levers alone are **arithmetically insufficient**
-(−40 ms against 87.6 needed). Projection to 100 % alone is not enough either (+34.2 behind).
-**Attention is the lever that decides it**: at 70 % of its floor combined with the host work and an
-85 % projection, the win is **−35.1 ms** with margin; attention at 80 % *alone* is −18.8 ms, a win
-that would not clear the −20 ms rule by itself. **Next action:** arm rows 1+2a first (all bit-exact,
-host-side, projected −68 ms ⇒ ≈1430 ms) and measure; that fixes whether the optimistic branch is
-real before committing to attention research.
+On the **conservative** baseline add 34.5 ms: proj85+attn70 ⇒ 1415.7 (+4.9, dead heat),
+proj85+attn80 ⇒ 1364.1 (**−46.7, WIN**). **So the win needs attention at ≥80 % of its floor on the
+conservative baseline, ≥70 % on the optimistic one. Either way attention decides it; projection
+alone cannot.**
 
-## 5b. Where attention's 178.6 ms actually is (attn9 depth scan)
-
-Attention's headroom is now **attributed**, not just quantified
-(`analysis/minicpm3/prefill/attn9/README.md`). Method: INSTR variant with
-`-DSKIP_SOFTMAX -DSKIP_PV`, scanning depth 64/128/256 at production geometry.
-
-| nope | full fused | qk-only | implied sm+pv |
-|---:|---:|---:|---:|
-| 64 | 5.930 | 1.357 | 4.573 |
-| 128 | 6.402 | 2.257 | 4.145 |
-| 256 | 7.520 | 3.362 | 4.156 |
-
-`qk = 0.689 + 0.01044 × nope` ⇒ **20 % fixed overhead** (loops/guards/score writes) +
-**marginal at 44 % of the FMA roof**; whole qk = **39 % of its 1.317 ms roof**.
-**sm+pv is flat at ≈4.16 ms** (≈2.2 ms softmax transcendentals + PV) and cannot be tiled away.
-
-⇒ of the 178.6 ms headroom: **~2.0 ms/call qk, ~0.9 pv, ~0 softmax**, and **43 ms/prefill is pure
-fixed qk overhead** — the cheapest attention slice and the only one that needs no new register
-economics. Its first candidate (`mla_fast_causal`, skipping the redundant per-row causal safety scan
-when `start==0 && rows==capacity`) is **bit-exact (identical 5 MB output)** but **could not be
-measured**: the harness noise floor in that window was **2.235 ms/call with the same binary**
-(kswapd0 active, 13 GB concurrent cache scan), 18× the expected effect. Recorded as default-OFF,
-unquoted, to be bundled with a larger arm.
+**Next steps, in order:** (1) re-soak the current 8-lever tree to settle 1463.9 vs 1498.4;
+(2) projection weight-stationary rewrite (−28 ms, 2-for-2 delivered precedent); (3) attention
+restructuring targeting the **marginal 44 % of FMA roof**, not the fixed cost (the fixed cost is
+0.69 ms/call and mostly key-loop structure — the "43 ms cheap overhead" was withdrawn, see §5b).
 
 ## 6. The eight bit-exact levers (all default-OFF, all ids 64/64)
 
