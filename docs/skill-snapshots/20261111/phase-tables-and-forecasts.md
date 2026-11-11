@@ -135,11 +135,20 @@ measured copy ceiling on the same board (single-thread `memcpy`: **23.9 GB/s** h
 
 - `E_40_128_64_4`: 10.49 MB in 0.431 ms = **24.3 GB/s** = 102 % of ceiling ⇒ **memory-bound,
   irreducible**.
-- `E_128_640_4`: 2.62 MB in 0.094 ms = **28.0 GB/s** = 117 % of ceiling ⇒ **irreducible**.
+- `E_128_640_4`: 2.62 MB in 0.094 ms = **28.0 GB/s** ⇒ *above* the ceiling, which means it is
+  **L2-resident**, not DRAM-bound — still **irreducible**, for a better reason.
 
-Report these as a **memory floor** in the table so nobody re-chases them. But measure the ceiling
-honestly: a multi-thread test where all threads memcpy the *same* buffers measures contention, not
-bandwidth (it produces rates that *fall* with more threads — that is the tell).
+Report these as a **memory floor** in the table so nobody re-chases them.
+
+**Measure the ceiling properly, and note what it implies.** With **disjoint** chunks per thread on
+this box: 1 thread **23.6 GB/s**, 2 **26.0**, 3 **25.2**, 4 **24.2** — **flat**, because a single A76
+thread already saturates DRAM. Two consequences:
+- a multi-thread test where every thread copies the *same* buffers measures contention, and its rate
+  *falls* with more threads — that is the tell, not a scaling result;
+- a kernel running at a *few* GB/s against a ~24 GB/s ceiling is **issue-bound, not memory-bound**,
+  while one at ≥100 % is memory-bound/L2-resident and closed. Check which before proposing a fix:
+  the same kernel can read as issue-bound in a single-thread micro-bench and memory-bound in
+  production where its worker pool shares the same ceiling.
 
 ### The arithmetic of the gap, stated plainly
 
