@@ -1,109 +1,112 @@
-# MiniCPM3 prefill — win forecast with NO bluffing (2026-11-11 18:10)
+# MiniCPM3 prefill — win forecast, no bluff (rev 3, 2026-11-11 23:20)
 
-Written after soak v5 returned a pre-registered **LOSE**. Every row below is tagged with its
-evidence class. **Nothing in this table is a derived fraction of a roof.** Where I have no mechanism,
-the row says so and contributes **0**.
+Baseline is the **measured** soak-v5 result. Every candidate below is either **measured** or carries
+an **explicit instruction count from the captured emitted C**. Rows with neither are marked
+**NO MECHANISM** and contribute 0.
 
-## Baseline — MEASURED, and the only number that counts
+## Baseline — soak v5, pre-registered
 
-| | value | source |
-|---|---:|---|
-| oNPU, h5 = 7 levers + `ONPU_MLA_PROJ_F32W` | **1477.5 ms** (median of 7) | soak v5, pre-registered, sign 0/7, CI [+36.1,+61.0] |
-| RKLLM same cohort | **1427.3 ms** (median of 7) | same cohort |
-| **deficit** | **+54.7 ms (ratio 1.0352)** | pre-registered LOSE (median ratio in soak.json is 1.0390) |
-
-My previous two baselines were **both wrong**: the probe-arm average (1498.4) was pessimistic and the
-soak-anchored extrapolation (1463.9) was optimistic. **Only paired soaks produce a usable number here.**
-
-## The table — evidence class on every row
-
-| # | change | Δ ms | evidence class | lands at | verdict |
-|---|---|---:|---|---:|---|
-| 0 | current (measured) | — | **MEASURED (soak v5)** | **1477.5** | **+54.7 LOSS** |
-| 1 | SwiGLU pack: is it compute- or memory-bound? | **unknown, 0–?** | **MECHANISM NOT YET ESTABLISHED** | — | see §1 |
-| 2 | `ONPU_SWIGLU_PACK_STATIC_LAYOUT=1` | 0 to −10 | **FLAG EXISTS, NEVER MEASURED** | ≤1477.5 | one-word A/B |
-| 3 | quantize duplicate payloads | 0 to −5 | **UNPROFILED** | ≤1477.5 | needs a profile diff |
-| 4 | `E_128_640_4` (5/block) layouts | 0 to −10 | **EMITTED C NOT READ** | ≤1477.5 | needs the C |
-| — | projection → 85 % of roofline | **0** | **WITHDRAWN — no instruction to delete** | — | §2 |
-| — | attention → 70/80 % of roofline | **0** | **WITHDRAWN — 10 measured negatives** | — | §2 |
-| — | `ONPU_MLA_ATTN_DIRECT_VALUE` | **0** | **MEASURED 0** (label 28.31→29.11) | — | closed |
-| — | fast-causal scan skip | **0** | **MEASURED 0** (scan 2.30 ms/prefill, below noise) | — | closed |
-| — | `E_40960_4` fold | **0** | **MEASURED 0** (does not reproduce) | — | closed |
-| — | move work to the NPU | **0** | **NO bit-exact migration exists** | — | §4 |
-| — | port vendor A16/C4 registers | **0** | **we are already 1.67× faster there** | — | §4 |
-
-**Host rows 2–4 sum to at most −25 ms.** Against **+54.7 ms**, that closes **at most 46 %** of the gap
-and leaves **≈ +30 ms**. There is no row that closes it.
-
-## §1 What I got wrong about the SwiGLU pack (and fixed today)
-
-I first claimed the pack moves 13.93 MB/call at 11.2 GB/s and that its `float values[6400]` array is
-47 % wasted DRAM traffic worth −36.5 ms. **That was wrong**: `values[6400]` is 25 KB per row and fits
-in the 64 KB L1, and the raw double-read (51.2 KB/row) also fits L1 — **real DRAM traffic is 7.37 MB
-per call**, not 13.93.
-
-Corrected accounting (exact, from the emitted source):
-
-| quantity | value |
+| | value |
 |---|---:|
-| DRAM traffic per call | **7.37 MB** (6.55 raw + 0.82 out) |
-| measured time | 1.249 ms/call ⇒ **5.9 GB/s** |
-| memory floor | 7.37 MB at 23.9 GB/s (one A76 thread, measured) = **0.308 ms** |
-| measured / floor | **4×** |
-| core-cycles spent | 1.249 ms × 2.256 GHz × 4 cores = **11.27 M cycles** for 819,200 elements = **13.8 cycles/element (55 cycles per 4-lane group)** |
+| oNPU (h5: 7 levers + `ONPU_MLA_PROJ_F32W`) | **1477.5 ms** (median of 7) |
+| RKLLM, same cohort | **1427.3 ms** |
+| **deficit** | **+54.7 ms** (median of the 7 per-pair deltas; the difference of the two medians is +50.2), ratio 1.039, sign **0/7** (p=0.0156), CI [+36.1, +61.0] ⇒ **LOSE** |
 
-⇒ **the pack is compute-bound, not memory-bound**, and the compute is `gate/(1+exp2(-gate*log2e))*up`
-plus a max scan plus int8 quantize. Whether 55 cycles per 4-lane group is reducible is an
-**open measurement** — it needs the emitted asm of that loop, which I have not read yet. **So row 1
-carries no number.** My −36.5 ms is retracted.
+Two pre-registered cohorts agree: **16/16 pairs favour RKLLM** (soak v4 0/9, soak v5 0/7).
 
-## §2 Why the roofline rows are gone permanently
+## Rows — every one measured or instruction-counted
 
-- **projection**: measured **1.593 ms/call vs a 1.162 ms FMA roof = 73 %**. Instruction census from
-  the emitted asm: **12 loads per 32 FMA = 0.38 loads/FMA**, so loads consume **37 % of the issue
-  budget** — they are *not* the wall. The two wins that ever landed here each **deleted real
-  instructions** (pointer addressing, then `fcvtl`), and **`fcvtl` was the last one visible**.
-  "85 %" was `144.1/0.85` — a fraction, with no instruction identified to remove.
-- **attention**: measured **467.6 ms = 33 % of a 289 ms attainable floor** (causal MAC count). Its
-  loss is **80 % marginal inefficiency + 20 % fixed loop cost**, and its serial cross-lane passes
-  cannot be reordered without changing bits. Ten restructurings all measured neutral-or-negative.
-- Both were fractions of a numerator divided by a denominator. That is what you called bluffing, and
-  it is withdrawn.
+| # | candidate | Δ ms | evidence | verdict |
+|---|---|---:|---|---|
+| 0 | current | — | **MEASURED** soak v5 | **+54.7 LOSS** |
+| 1 | `ONPU_SWIGLU_PACK_STATIC_LAYOUT=1` | **+218.5 / +229.9** | **MEASURED, both orders** | **NEGATIVE — closes** |
+| 2 | pack: split the 3 ternary addressing segments | **≤ −5.6** | **instruction count from captured C** | see §2 |
+| 3 | pack: the sigmoid's `fdiv` | **≤ −?** | **fdiv present in captured C; bit-exact replacement unknown** | see §3 |
+| 4 | quantize duplicate payloads | 0…−5 | **UNPROFILED** | open |
+| 5 | `E_128_640_4` (5/block) | 0…−10 | **C NOT READ** | open |
+| — | projection → 85 % | **0** | **WITHDRAWN**: 12 loads/32 FMA = 38 % of issue budget ⇒ loads not the wall; `fcvtl` was the last deletable instruction | closed |
+| — | attention → 70/80 % | **0** | **WITHDRAWN**: 10 measured negatives | closed |
+| — | `ONPU_MLA_ATTN_DIRECT_VALUE` | **0 ms** | **MEASURED** (28.31→29.11) | closed |
+| — | fast-causal scan skip | **0 ms** | **MEASURED** (scan 2.30 ms/prefill) | closed |
+| — | `E_40960_4` fold | **0 ms** | **MEASURED** (does not reproduce) | closed |
+| — | NPU migration / vendor registers | **0** | **no bit-exact migration; already 1.67× faster** | closed |
 
-## §3 What would actually have to be true for a win
+## §2 Row 2 — the ternary chain, quantified exactly (this is a real, small win)
 
-Only three families can produce −55 ms:
+From the captured emitted C, `project()` evaluates:
 
-| family | requirement | status |
-|---|---|---|
-| A. delete host instructions | find ≥55 ms of removable instruction work | **best known: ≤25 ms from rows 2–4** |
-| B. delete FLOPs | an algebraic reduction of attention or projection | **none exists**: MLA absorption is already the cheap form, attention is dense causal |
-| C. change numerics | FP16 NPU attention (measured **−157 ms**) or grouped FP16 projections (**net-neutral**) | **fails competitor parity** (4 distinct tokens/128, period-1 attractor) |
+```c
+int position=(column<4288 ? 0+row*4288+column-0
+              : (column<8576 ? 548864+row*4288+column-4288
+              : row*4224+column-8576+1097728));
+```
 
-**So the bit-exact path is bounded at ≈ +30 ms behind**, and the only known route to a win is C, which
-is a quality violation.
+`project` is called **twice per iteration** (`c+0` and `c+6400`) ⇒ **4 compares + 4 selects per
+4-lane iteration** purely for addressing. The breakpoints **4288** and **8576** are **compile-time
+constants** (`width = round_up(ceil(12800/3),32)`), and the index is **piecewise-affine in `c`** ⇒ the
+loop can be **split at c=4288 and c=8576 into three straight-line loops with no ternary at all**.
 
-## §4 The two questions from TABLE 1, answered with no bluffing
+Arithmetic: 8 instructions × 204,800 iterations/call = **1.6 M instructions**; at 8 instructions/cycle
+(4 cores × 2 issue) and 2.256 GHz = **0.091 ms/call ⇒ 5.6 ms/prefill**.
 
-**Move more prefill work to the NPU?** The NPU is 68.7 % idle and phases are serialised (async
-impossible: `CONFIG_ROCKCHIP_RKNPU_FENCE` not set; `JOB_NONBLOCK` never fills `task_counter`; no
-completion query). But **no remaining CPU work can move and stay bit-exact**: our NPU matmuls are
-INT8→INT32 (order-independent, which is *why* they are exact) and every remaining item is float
-accumulation. The one measured migration gave −157 ms and broke quality.
+**This is an UPPER BOUND** (assumes pure issue-limitation). **≤ −5.6 ms** is the honest number.
 
-**Use the dumped vendor registers?** **No GEMM upside — we are 1.67× faster there** (466.3 vs
-777.5 ms), and INT32 accumulation makes their tiling recipe irrelevant to our results anyway. Their
-value was diagnostic: they proved the vendor buys host time with NPU time, and they are the
-implementation reference for the option we cannot take.
+## §3 Row 3 — the sigmoid's division, and why I will not claim it
 
-## §5 The honest remaining plan
+The captured C shows `rockchip_sigmoid_vector(value) = 1.0f/(rockchip_exp2_vector(x)+1.0f)`, i.e. a
+**true `fdiv`** per 4-lane group, 204,800/call. `fdiv s` on A76 is ~10–15 cycles and not fully pipelined.
 
-1. **Measure `ONPU_SWIGLU_PACK_STATIC_LAYOUT=1`** — a flag already in the tree, never tested. Cheapest
-   possible experiment; 0 to −10 ms.
-2. **Read the pack's emitted asm** and decide whether 13.8 cycles/element is reducible. If it is,
-   that is the largest host item (77.45 ms). If it is not, close it.
-3. **Profile quantize for remaining duplicates** (0–5) and read `E_128_640_4`'s C (0–10).
-4. Then **re-soak**. Expected landing: **≈1450–1465 ms, i.e. +25…+40 behind** — still a loss.
+- **A reciprocal-multiply is NOT bit-exact** (`x/sum` ≠ `x*(1/sum)` in IEEE), so the obvious
+  replacement is forbidden.
+- **If the existing `-ffast-math` is off** (it is: build flags are `-O2 -mcpu=native -ffixed-x18
+  -fno-math-errno`, no fast-math), then clang emits a real `fdiv` — **confirmed by the source**.
+- **Whether a bit-exact replacement exists** (e.g. a correctly-rounded Newton-Raphson with the exact
+  same final rounding, which is not generally possible) is **an open question I have not proven**.
+  **So this row carries no number.** I am not repeating the "−36.5 ms" mistake of quoting an
+  unmeasured mechanism.
 
-I will not publish another path that sums to a win unless one of rows 2–4 turns out materially bigger
-than the range above. If that happens, the number will come from a measured mechanism, not a ratio.
+## §4 What the captured C also disproves from my earlier claims
+
+| my earlier claim | status from the captured C |
+|---|---|
+| "`float values[6400]` is 47 % wasted **DRAM** traffic, −36.5 ms" | **WRONG.** `values` is 25 KB/row, fits in 64 KB L1; the raw double-read (51.2 KB/row) also fits L1 ⇒ **real DRAM is 7.37 MB/call**, and the memory floor at 23.9 GB/s is **0.308 ms** vs measured **1.249 ms** ⇒ **4.1× above floor ⇒ compute-bound.** |
+| "the pack is bandwidth-starved at 5.9 GB/s" | **MISLEADING.** 5.9 GB/s is the *achieved* DRAM rate, not the bottleneck: the kernel is spending cycles on `exp2`+`fdiv`, not waiting on memory. |
+| "removing `values[]` saves ~36 ms" | **RETRACTED.** It is L1 traffic; the store/reload is cheap. The remaining cost is the arithmetic. |
+
+## §5 The honest arithmetic of the gap
+
+| | ms |
+|---|---:|
+| deficit | **+54.7** (median of pair deltas) |
+| best case from rows 2+4+5 (5.6 + 5 + 10) | **−20.6** |
+| **remaining after every open row lands ideally** | **+34.1** (+29.6 if measured against the difference-of-medians 50.2) |
+| row 3 (fdiv), *if* a bit-exact replacement were found | unknown, 0 to −? |
+
+**So even if all three open rows land at their optimistic bound, the bit-exact path remains ≈ +34 ms
+behind.** A win requires either a bit-exact fdiv replacement of unknown feasibility, or a mechanism in
+attention/projection that ten and two attempts respectively have failed to find.
+
+## §6 The two questions, restated after all evidence
+
+**Move more prefill work to the NPU?** NPU is 68.7 % idle and phases serialise (async impossible:
+`CONFIG_ROCKCHIP_RKNPU_FENCE` unset; `JOB_NONBLOCK` never fills `task_counter`). But our NPU matmuls
+are INT8→INT32 (order-independent — that *is* why they are exact) and everything left is float
+accumulation ⇒ **no bit-exact migration exists**. The one migration measured gave −157 ms and broke
+quality (4 distinct tokens/128).
+
+**Use the dumped vendor registers?** **No GEMM upside — oNPU is 1.67× faster there** (466.3 vs
+777.5 ms), and INT32 accumulation makes their tiling recipe irrelevant to our result. Their value is
+diagnostic and as the reference for the option we cannot take.
+
+## §7 Next actions (all measurable, cheapest first)
+
+1. **Row 2**: implement the 3-segment loop split in `_ffn_pack`, prove byte equality of the payload,
+   measure. Predicted **≤ −5.6 ms**. This is the only row with a firm instruction count.
+2. **Row 4**: profile the 438 quantize calls for remaining same-input duplicates (a profile diff
+   costs nothing on hardware).
+3. **Row 5**: read `E_128_640_4`'s emitted C (same capture trick used here) and classify its 5
+   calls/block.
+4. Re-soak. Expected landing **≈1455–1465**, i.e. **+30…+40 behind**.
+
+I will not add a row that sums to a win unless one of rows 2/3/4/5 measures materially beyond its
+bound. If row 3 turns out to have a bit-exact replacement, that is the only remaining large unknown.
