@@ -9,7 +9,7 @@ Every row is tagged. A tag decides whether the row **counts** in the total, not 
 |---|---:|---:|---:|
 | soak v5 (Nov-11 16:47, 7 pairs) | 1477.5 | 1427.3 | +50.2 (median pair Δ +54.7) |
 | **soak v6 (Nov-12 00:07, 7 pairs, + batched-pack)** | **1466.1** | 1403.0 | **+55.8** |
-| soak v6, **clean-5** (RKLLM in its normal mode) | **1466.1** | **1400.0** | **+59.7** (median of pair Δ; difference of medians +66.1) |
+| soak v6, **clean-5** (RKLLM in its normal mode) | **1466.1** | **1399.8** | **+59.7** (median of pair Δ; difference of medians **+66.3**) |
 
 Sign **2/7** (formal INCONCLUSIVE, CI [−61.6, +67.6]) **only because RKLLM was bimodal** (five arms
 ~1398–1406, two arms ~1548/1571; rival sd **77.5 ms** vs oNPU **18.1**). On the clean-5:
@@ -68,6 +68,24 @@ best case remaining               −34.0 … +59.7 ms   (≈ +26 ms behind even
 To clear the project's −20 ms "rule-clearing win", rows 11–13 would have to deliver **~80 ms** (they cap at ~49 ms measured+optimistic) — more
 than their entire combined budget (46.6 + 46.2 + 16.0 = 108.8 ms of *total* kernel time, so it would
 require ~74 % elimination of those three kernels). Nothing measured suggests that is possible.
+
+## THE COMPARATOR IS BIMODAL — read `comparator-mode/README.md` before quoting any deficit
+
+Soak v6's seven RKLLM arms split **only in prefill**: normal **1399.8 ms** (n=5, sd 3.2) vs slow
+**1559.5 ms** (n=2), while **decode stayed flat at 5.80–5.90 tok/s in every arm**. The slow arms started
+**cooler** (80.4 / 83.2 °C) than the normal 85.0 °C arm, so it is not thermal, not load (owner gate `0`),
+and not a clock throttle. It is intrinsic RKLLM prefill behaviour.
+
+**Within one process RKLLM is very stable**: 7 measured trials of a single process gave
+`[1472.8, 1463.3, 1475.0, 1468.9, 1466.1, 1466.6, 1467.6]` ⇒ median **1467.6**, sd **4.0 ms**,
+spread 11.7 ms (**0.28 % CV**). The soak design runs **`RUNS=1`** per arm in fresh processes, so each
+pair sampled the *between-process* distribution — which is why the CI could never resolve 3.5 % and why
+the sign test flipped on two arms.
+
+**The honest comparator is the fast mode (~1400 ms)**: it is RKLLM's own steady state and the *stronger*
+opponent, so using the slow mode would flatter oNPU.
+
+> **oNPU 1466.1 vs RKLLM 1399.8 ⇒ +66.3 ms behind** (worse than the +55.8 the all-7 median suggested).
 
 ## Apparatus facts established this round (they protect the numbers above)
 
