@@ -164,6 +164,28 @@ If the honest sum does not reach a win, **say so**. Do not add a withdrawn row b
 total close. The valuable output in that case is the statement "the bit-exact path is bounded at
 +Y ms behind" plus the one or two experiments that could change it, not another fractional path.
 
+## Before choosing a statistical rule, check whether the COMPARATOR is bimodal
+
+A cohort can be formally INCONCLUSIVE for a reason that has nothing to do with the engine under test.
+On this board RKLLM's **prefill** phase has two modes: normal **1399.8 ms** (n=5, sd **3.2**) and slow
+**1559.5 ms** (n=2), while its **decode** is flat at 5.80-5.90 tok/s in *every* arm. The slow arms
+started **cooler** than the normal ones and the single-owner gate passed, so it is intrinsic rival
+behaviour, not environment.
+
+**Within one process the rival is stable**: 7 measured trials gave median 1467.6 with sd **4.0 ms**
+(0.28 % CV). A soak that runs **`RUNS=1` per arm in fresh processes** samples *between-process* variance,
+which is what makes a 3.5 % effect unresolvable while the engine under test is stable to 0.3 %.
+
+Mandatory before fixing a rule:
+
+1. **Run >= 5 measured trials in one process per arm** and use the arm's internal median. One trial per
+   fresh process measures process-start variance, not the engine.
+2. **Split the comparator by phase** before quoting a spread - one engine's decode can be rock-stable
+   while its prefill is bimodal, and a single TTFT sd hides exactly that.
+3. **Pre-declare which mode you compare against, and pick the stronger one.** Using the rival's bad mode
+   flatters your engine and will be caught. Here the honest claim is `1466.1 vs 1399.8 = +66.3 ms behind`,
+   not the +55.8 an all-arms median produced.
+
 ## The stale-document rule
 
 A benchmark document that quotes a superseded number is worse than one that admits a gap. When the
