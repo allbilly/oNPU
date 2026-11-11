@@ -1,0 +1,286 @@
+{
+  "schema": "onpu.rkllm-stock-run.v1",
+  "model": "/home/orangepi/vlm-bench/rkllm-target-reproduction-20261106/artifacts/MiniCPM3-4B_RK3588_w8a8.rkllm",
+  "model_sha256": "3815a59593df7aebda90f86844caf2fd625d9d0e996e35aa31fd74790d10b130",
+  "model_bytes": 4510237828,
+  "tokens": "/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/staged/w8a8-missing-domains-v1/minicpm3-4b.tokens",
+  "tokens_sha256": "045dee778d566ed85cf95ddce32744d9eb847a3167e8e4f7c9ae1a259c865d47",
+  "input_tokens": 128,
+  "new_tokens": 64,
+  "runner": "/home/orangepi/vlm-bench/rkllm-target-reproduction-20261106/rkllm_bench_official",
+  "runner_kind": "official",
+  "runner_sha256": "858a709ff71ae805fc96018c6daf53696605b6cba37a689b8d4d4e2fb487cbeb",
+  "runtime": "/home/orangepi/qwen3-bench/runtime-1.3.1/librkllmrt.so",
+  "runtime_sha256": "f25e9b099db08aaacd0a3ac62b4697d3951d6ae61ae41ea09f6702cfa89eb32c",
+  "protocol": "one process, 4 runs, first 3 warmup, last 1 measured; KV cleared per run; the official runner uses top_k=1, top_p=0.95, temperature=0.8, repeat_penalty=1.1, ignore_eos=false",
+  "sampling": {
+    "top_k": 1,
+    "top_p": 1.0,
+    "temperature": 0.0,
+    "ignore_eos": true
+  },
+  "rkllm_log_level": 1,
+  "runner_parameters": {
+    "max_context_len": 512,
+    "embed_flash": 1,
+    "n_batch": 1,
+    "enabled_cpus_num": 4,
+    "enabled_cpus_mask": "0xf0"
+  },
+  "clocks_before": {
+    "cpu0_khz": 1800000,
+    "cpu4_khz": 2256000,
+    "cpu6_khz": 2256000,
+    "npu_hz": 1000000000,
+    "ddr_hz": 2112000000,
+    "temperature_millidegrees": 57307
+  },
+  "started": 1794415887.631392,
+  "command": [
+    "taskset",
+    "-c",
+    "4-7",
+    "/home/orangepi/vlm-bench/rkllm-target-reproduction-20261106/rkllm_bench_official",
+    "/home/orangepi/vlm-bench/rkllm-target-reproduction-20261106/artifacts/MiniCPM3-4B_RK3588_w8a8.rkllm",
+    "/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/staged/w8a8-missing-domains-v1/minicpm3-4b.tokens",
+    "64",
+    "4"
+  ],
+  "exit_code": 0,
+  "stdout_rows": 4,
+  "stderr": "",
+  "clocks_after": {
+    "cpu0_khz": 1800000,
+    "cpu4_khz": 2256000,
+    "cpu6_khz": 2256000,
+    "npu_hz": 1000000000,
+    "ddr_hz": 2112000000,
+    "temperature_millidegrees": 76692
+  },
+  "runs": [
+    {
+      "mode": "stock_rkllm_1.3.1",
+      "run": 1,
+      "prefill_tokens": 128,
+      "prefill_ms": 1398.122,
+      "prefill_tps": 91.551,
+      "decode_steps": 63,
+      "decode_ms": 10705.956,
+      "decode_tps": 5.885,
+      "first_token_ms": 1398.648,
+      "memory_mb": 4531.7,
+      "t_rel_s": 16.427,
+      "clocks": {
+        "cpu0_khz": 1800000,
+        "cpu4_khz": 2256000,
+        "cpu6_khz": 2256000,
+        "npu_hz": 1000000000,
+        "ddr_hz": 2112000000,
+        "temperature_millidegrees": 74846
+      }
+    },
+    {
+      "mode": "stock_rkllm_1.3.1",
+      "run": 2,
+      "prefill_tokens": 128,
+      "prefill_ms": 1409.049,
+      "prefill_tps": 90.841,
+      "decode_steps": 63,
+      "decode_ms": 10722.865,
+      "decode_tps": 5.875,
+      "first_token_ms": 1409.304,
+      "memory_mb": 4531.7,
+      "t_rel_s": 28.577,
+      "clocks": {
+        "cpu0_khz": 1800000,
+        "cpu4_khz": 2256000,
+        "cpu6_khz": 2256000,
+        "npu_hz": 1000000000,
+        "ddr_hz": 2112000000,
+        "temperature_millidegrees": 78538
+      }
+    },
+    {
+      "mode": "stock_rkllm_1.3.1",
+      "run": 3,
+      "prefill_tokens": 128,
+      "prefill_ms": 1503.01,
+      "prefill_tps": 85.162,
+      "decode_steps": 63,
+      "decode_ms": 11598.738,
+      "decode_tps": 5.432,
+      "first_token_ms": 1503.265,
+      "memory_mb": 4531.7,
+      "t_rel_s": 41.696,
+      "clocks": {
+        "cpu0_khz": 1800000,
+        "cpu4_khz": 2256000,
+        "cpu6_khz": 2256000,
+        "npu_hz": 1000000000,
+        "ddr_hz": 2112000000,
+        "temperature_millidegrees": 81307
+      }
+    },
+    {
+      "mode": "stock_rkllm_1.3.1",
+      "run": 4,
+      "prefill_tokens": 128,
+      "prefill_ms": 1406.178,
+      "prefill_tps": 91.027,
+      "decode_steps": 63,
+      "decode_ms": 10863.264,
+      "decode_tps": 5.799,
+      "first_token_ms": 1406.433,
+      "memory_mb": 4531.7,
+      "t_rel_s": 53.983,
+      "clocks": {
+        "cpu0_khz": 1800000,
+        "cpu4_khz": 2256000,
+        "cpu6_khz": 2256000,
+        "npu_hz": 1000000000,
+        "ddr_hz": 2112000000,
+        "temperature_millidegrees": 83153
+      }
+    }
+  ],
+  "complete": true,
+  "warmups": [
+    {
+      "mode": "stock_rkllm_1.3.1",
+      "run": 1,
+      "prefill_tokens": 128,
+      "prefill_ms": 1398.122,
+      "prefill_tps": 91.551,
+      "decode_steps": 63,
+      "decode_ms": 10705.956,
+      "decode_tps": 5.885,
+      "first_token_ms": 1398.648,
+      "memory_mb": 4531.7,
+      "t_rel_s": 16.427,
+      "clocks": {
+        "cpu0_khz": 1800000,
+        "cpu4_khz": 2256000,
+        "cpu6_khz": 2256000,
+        "npu_hz": 1000000000,
+        "ddr_hz": 2112000000,
+        "temperature_millidegrees": 74846
+      }
+    },
+    {
+      "mode": "stock_rkllm_1.3.1",
+      "run": 2,
+      "prefill_tokens": 128,
+      "prefill_ms": 1409.049,
+      "prefill_tps": 90.841,
+      "decode_steps": 63,
+      "decode_ms": 10722.865,
+      "decode_tps": 5.875,
+      "first_token_ms": 1409.304,
+      "memory_mb": 4531.7,
+      "t_rel_s": 28.577,
+      "clocks": {
+        "cpu0_khz": 1800000,
+        "cpu4_khz": 2256000,
+        "cpu6_khz": 2256000,
+        "npu_hz": 1000000000,
+        "ddr_hz": 2112000000,
+        "temperature_millidegrees": 78538
+      }
+    },
+    {
+      "mode": "stock_rkllm_1.3.1",
+      "run": 3,
+      "prefill_tokens": 128,
+      "prefill_ms": 1503.01,
+      "prefill_tps": 85.162,
+      "decode_steps": 63,
+      "decode_ms": 11598.738,
+      "decode_tps": 5.432,
+      "first_token_ms": 1503.265,
+      "memory_mb": 4531.7,
+      "t_rel_s": 41.696,
+      "clocks": {
+        "cpu0_khz": 1800000,
+        "cpu4_khz": 2256000,
+        "cpu6_khz": 2256000,
+        "npu_hz": 1000000000,
+        "ddr_hz": 2112000000,
+        "temperature_millidegrees": 81307
+      }
+    }
+  ],
+  "measured": [
+    {
+      "mode": "stock_rkllm_1.3.1",
+      "run": 4,
+      "prefill_tokens": 128,
+      "prefill_ms": 1406.178,
+      "prefill_tps": 91.027,
+      "decode_steps": 63,
+      "decode_ms": 10863.264,
+      "decode_tps": 5.799,
+      "first_token_ms": 1406.433,
+      "memory_mb": 4531.7,
+      "t_rel_s": 53.983,
+      "clocks": {
+        "cpu0_khz": 1800000,
+        "cpu4_khz": 2256000,
+        "cpu6_khz": 2256000,
+        "npu_hz": 1000000000,
+        "ddr_hz": 2112000000,
+        "temperature_millidegrees": 83153
+      }
+    }
+  ],
+  "median_first_token_ms": 1406.433,
+  "median_prefill_ms": 1406.178,
+  "median_prefill_tps": 91.027,
+  "median_decode_tps": 5.799,
+  "prefill_proxy_tps": 91.0268827986215,
+  "external_prefill_proxy_tps": 91.01037873826908,
+  "decode_steps": [
+    63
+  ],
+  "stats": {
+    "first_token_ms": {
+      "median": 1406.433,
+      "mean": 1406.433,
+      "min": 1406.433,
+      "max": 1406.433,
+      "stdev": 0.0
+    },
+    "prefill_ms": {
+      "median": 1406.178,
+      "mean": 1406.178,
+      "min": 1406.178,
+      "max": 1406.178,
+      "stdev": 0.0
+    },
+    "prefill_tps": {
+      "median": 91.027,
+      "mean": 91.027,
+      "min": 91.027,
+      "max": 91.027,
+      "stdev": 0.0
+    },
+    "decode_tps": {
+      "median": 5.799,
+      "mean": 5.799,
+      "min": 5.799,
+      "max": 5.799,
+      "stdev": 0.0
+    }
+  },
+  "npu_hz_measured": [
+    1000000000
+  ],
+  "temperature_measured": [
+    83153
+  ],
+  "npu_hz_all": [
+    1000000000,
+    1000000000,
+    1000000000,
+    1000000000
+  ]
+}
