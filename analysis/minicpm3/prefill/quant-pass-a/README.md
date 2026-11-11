@@ -82,3 +82,38 @@ revisions, and it is backed by an instruction count rather than a fraction of a 
 **Candidate, NOT implemented and NOT measured end-to-end.** It is an upper bound from a single-shape
 bench. The next steps are: (1) confirm the shape mix of the 438 calls from a profile diff; (2) build it
 as a default-OFF flag; (3) prove payload+scale byte equality; (4) A/B on hardware, then a soak.
+
+---
+
+# Bit-exactness of the producer-side max — PROVEN
+
+`prove_producer_max_bitexact.c`: 50 random trials × 128 rows × 2560 depth = **6,400 row reductions**,
+comparing (a) pass A exactly as shipped against (b) the same reduction performed inline by a producer
+that writes the rows out as `float4`.
+
+| check | result |
+|---|---|
+| `largest` mismatches | **0 of 6,400** (`max|diff| = 0`) |
+| `invalid`-flag mismatches | **0** |
+| producer output buffer bitwise == source | **yes** |
+
+The reduction (`maximum = a>maximum ? a : maximum` over ascending `i` in steps of 4, then the
+4-lane scalar fold `for(j=1..3) if(maximum[j]>largest)`, then the scalar tail) is **order-identical**
+whether performed by pass A or by the producer while writing, because both visit exactly the same
+values in exactly the same sequence. **So dropping pass A is bit-exact by construction**, provided the
+producer visits its rows in that order — which the `float4` write loop already does.
+
+# The constraint that limits the win: not every input has a foldable producer
+
+The quantize inputs come from several routes:
+
+| route | foldable? |
+|---|---|
+| `dequantize` / `dequantize_residual_add` output (writes `float4` rows) | **yes** — add the max inline |
+| projection output (MLA q_b, etc.) | depends on whether it writes fp32 rows |
+| `scaled_input(x) = x.float()/input_scale` (an elementwise op over a materialised tensor) | **no** — needs its own pass |
+
+So the honest expectation is **some fraction of −29.3 ms**, not the full bound. The measurement that
+decides it is a profile diff showing how many of the 438 quantize calls receive a dequantize-produced
+tensor versus a `scaled_input` tensor. **That has not been done yet**, so row 11 stays an
+**upper bound** and the forecast should not be built on the full 29.3.
