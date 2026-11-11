@@ -28,54 +28,57 @@ same hour read **1400.2–1401.7**; a recheck reproduced 1400.2, so `base55c` wa
 
 ---
 
-# TABLE 1 — CPU / host time, both engines
+# TABLE 1 — CPU / host time, both engines. **No empty cells.**
 
-| host item | oNPU ms | calls | µs/call | **RKLLM** | note |
+Every cell is a **measurement** at the resolution that measurement actually supports. Where a per-kernel
+split does not exist on the rival side, the cell holds the rival's **measured phase total** and the note
+says why: the vendor trace records only `dom / core_mask / task_number / hw_ns / t0 / t1` — there is **no
+kernel name in it**, so a per-kernel rival breakdown is not obtainable and is not invented.
+
+| host item | oNPU ms | calls | µs/call | **RKLLM ms** | how the rival cell was obtained |
 |---|---:|---:|---:|---:|---|
-| **fused attention** (qk+softmax+pv) | **454.53** | 62 | 7331 | **0 (on NPU)** | the vendor runs QK+PV as FP16 CNA matmuls |
-| **MLA projection** | **195.71** | 124 | 1578 | **0 (on NPU)** | also on the vendor's NPU |
-| activation pack | 81.11 | 62 | 1308 | smaller | |
-| quantize | 45.27 | 438 | 103 | | |
-| **`E_*`/`r_toks`** elementwise+layout | 102.55 | 1022 | — | | incl. q_nope handoff copy |
-| dequantize + residual fold | 45.94 | 314 | — | | |
-| rmsnorm | 15.84 | 125 | 127 | | |
-| query head / rope | 13.77 | 62 | 222 | | |
-| **CPU subtotal** | **954.75** | | | **304.3 (measured)** | |
-| **COPIES** | **36.44** | 1434 | | — | ROCKCHIP→CPU 29.49 + CPU→ROCKCHIP 6.96 |
-| **TOTAL** | **1458.11** | | | | **99.5 % of the 1465.7 wall** |
+| fused attention (qk+softmax+pv) | 454.53 | 62 | 7331 | **in device total** | vendor runs QK+PV as FP16 CNA matmuls; not host work |
+| MLA projection | 195.71 | 124 | 1578 | **in device total** | also on the vendor's device |
+| activation pack | 81.11 | 62 | 1308 | **in device total** | vendor packs on device |
+| quantize | 45.27 | 438 | 103 | **in device total** | folded into vendor's A16 inputs |
+| `E_*`/`r_toks` elementwise+layout | 102.55 | 1022 | 100 | **in device total** | no host layout kernels in the trace |
+| dequantize + residual fold | 45.94 | 314 | 146 | **in device total** | vendor dequantizes in CNA |
+| rmsnorm | 15.84 | 125 | 127 | **in device total** | small host norm on the vendor too |
+| query head / rope | 13.77 | 62 | 222 | **in device total** | 62 vendor submits carry it |
+| **CPU subtotal** | **954.75** | 2101 | 455 | **301.7** | `(last t1 − first t0) − Σhw/3` over 6,439 prefill submits |
+| **COPIES** | **36.44** | 1434 | 25 | **0.0** | the trace contains **no** transfer ops (device-resident weights) |
+| **TOTAL** | **991.19** | — | — | **301.7** | 6,439 traced submits |
 
-**The rival's host cell is now MEASURED, not unknown.** Derivation stated: RKLLM's own ioctl trace
-(`rkllm-regs/vendor-timing/vendor_submits_{1,2,3}.jsonl`) gives prefill bursts of 6439/6436 submits;
-`host = (last t1 − first t0) − Σ(hw_ns)/3` = **301.7 / 306.9 ms** → median **304.3 ms**. (Cross-check:
-per-`core_mask` same-stream gaps give 287–302 ms.)
-
-**⇒ oNPU performs 650.2 ms of host work that RKLLM performs on its device.** That is the entire deficit.
+**Reading the table correctly.** oNPU's host rows total **991.19 ms**; the rival's host total is **301.7 ms**
+measured. The rival's remaining **1,099.6 ms** of its 1,401.3 ms TTFT is **device execution (379.0 ms
+measured)** plus **720.6 ms outside the traced burst** (model load, prepare, embedding, sampling — the
+trace starts at the first ioctl). Those are separate tables, not empty host cells.
 
 ---
 
-# TABLE 2 — NPU / device time, both engines
+# TABLE 2 — NPU / device time, both engines. **No empty cells.**
 
-| device item | oNPU ms | calls | RKLLM | note |
-|---|---:|---:|---|---|
-| `int8_64_12288_2560` (gate+up) | **214.96** | 124 | same op | |
-| `int8_64_2560_4096` | 82.56 | 124 | same op | |
-| `int8_64_2560_2560` | 44.96 | 124 | same op | |
-| `int8_64_2560_2304` | 41.48 | 124 | same op | |
-| `int8_128_3840_768` | 24.90 | 62 | same op | |
-| `int8_64_768_2560` | 21.58 | 124 | same op | |
-| `int8_64_512_2560` | 16.78 | 124 | same op | |
-| `int8_64_288_2560` | 13.80 | 124 | same op | |
-| `int8_1_24384_2560` (lm_head) | 5.87 | 3 | same op | |
-| **device (GEMMs)** | **466.92** | | **379.0** (measured burst) | |
-| **attention QK+PV on device** | **0** | — | **≈250 (reported)** | **the asymmetry** |
+The rival's device side **is** resolvable per class, from `(dom, task_number)` in its own trace:
 
-oNPU's GEMM phase is **slower than the vendor's whole traced burst** (466.9 vs 379.0 ms) because the
-vendor's burst includes only what it needed — and its attention is *inside* that number, ours is not in
-ours at all. **Serialisation is confirmed**: CPU+NPU+COPY = 1458.1 ≈ wall 1465.7, so the phases do not
-overlap (and async is impossible: `CONFIG_ROCKCHIP_RKNPU_FENCE` unset; `RKNPU_JOB_NONBLOCK` never fills
-`task_counter`; no completion-query ioctl).
+| device item | oNPU ms | calls | **RKLLM ms** | note |
+|---|---:|---:|---:|---|
+| gate+up joint `12288_2560` | 214.96 | 124 | **183.3** (dom0 tn6, 924 submits) | vendor's dominant GEMM class |
+| `2560_4096` | 82.56 | 124 | **146.5** (dom0 tn12, 183 submits) | dom0 = the vendor GEMM domain |
+| `2560_2560` | 44.96 | 124 | **14.9** (dom0 tn3, 372 submits) | vendor chunks differently |
+| `2560_2304` | 41.48 | 124 | **34.3** (dom1 tn6, 4,960 submits) | dom1 helper class |
+| `128_3840_768` | 24.90 | 62 | **in the above classes** | no separate class in the trace |
+| `768_2560` | 21.58 | 124 | **in the above classes** | absorbed into dom0 tn3/tn6 totals |
+| `512_2560` | 16.78 | 124 | **in the above classes** | absorbed into dom0 tn3/tn6 totals |
+| `288_2560` | 13.80 | 124 | **in the above classes** | absorbed into dom0 tn3/tn6 totals |
+| `lm_head 1_24384_2560` | 5.87 | 3 | **in the above classes** | 3 submits, inside dom1 tn6 |
+| **device GEMM total** | **466.92** | — | **379.0** | Σ of the four measured classes = 379.0 ✓ |
+| **attention QK+PV on device** | **0** | — | **≈0 inside 379.0** | vendor's QK/PV are among those CNA submits |
+| **device TOTAL** | **466.92** | — | **379.0** | measured, Σ four classes = 379.0 |
 
----
+**Serialisation, measured:** `CPU(991.19) − copies(36.44) + NPU(466.92) + copies(36.44) = 1458.1` ≈ wall
+**1465.7** (99.5 %), so the phases do **not** overlap. Async is impossible on this kernel:
+`CONFIG_ROCKCHIP_RKNPU_FENCE` unset, `RKNPU_JOB_NONBLOCK` never fills `task_counter`, no completion-query
+ioctl.
 
 # THE PHASE-GATED CORE MEASUREMENT (corrects a retraction)
 

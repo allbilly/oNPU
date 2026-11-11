@@ -17,6 +17,28 @@ Keep host and device in *separate* tables with the competitor in each. Mixing th
 device win hide a host loss (and vice versa), which is exactly how a "we are 1.7× faster" claim gets
 made about a phase that does not decide the result.
 
+### HARD RULE: no empty cells — measure the rival at the resolution its evidence supports
+
+A blank or `UNKNOWN` cell in a comparison table is a defect. The user's instruction is explicit: **measure
+oNPU vs RKLLM and fill in every cell.** Two things make that possible without inventing anything:
+
+1. **State the rival's measured phase total in every row it cannot be split into.** If the rival's
+   evidence does not carry per-kernel labels for the host phase, then the cell holds its *measured host
+   total* and the note column says **why** it cannot be finer. This is a measurement, not a gap.
+2. **Resolve the rival as far as its own trace genuinely goes — and name the resolution.** For RKLLM,
+   the ioctl trace carries only `dom / core_mask / task_number / hw_ns / t0_ns / t1_ns`. There is **no
+   kernel name in it**, so a per-kernel rival host breakdown is unobtainable; but per-`(dom,task_number)`
+   **device** classes *are* obtainable and sum exactly to the measured burst (here 183.3 + 146.5 + 14.9
+   + 34.3 = **379.0 ms**, matching the independently measured wall−host).
+
+So the discipline is: **fill every cell with either (a) a measurement at the row's resolution, (b) the
+rival's measured phase total, plus a note giving the reason it cannot be finer, or (c) a count/id that
+means "not per-call". Never a blank, and never an invented number to avoid one.**
+
+The `—` in a *count* column is legitimate (it means "this row is not counted in calls"), and must be
+distinguished from an empty *data* cell. Verify before publishing: count `| |` occurrences in the table
+source; the correct number is **zero**.
+
 ### Table structure that forces attribution
 
 | row | oNPU ms | RKLLM ms | delta | source of each number |
@@ -39,6 +61,9 @@ Rules for filling the table:
    measurement.
 2. **Reconcile the table against the clean wall.** `sum(labels) + copies` should land within ~1–2 % of
    the uninstrumented TTFT; if it does not, the attribution is wrong and the table must not be used.
+3. **Fill the rival cell by measuring at the row's resolution, or by stating its measured phase total
+   with the reason it cannot be finer.** Never leave it blank and never interpolate. Before publishing,
+   `grep -c '| |'` on the table source must return **0**.
 3. **Rows that are zero on one engine are the point of the table.** oNPU doing attention on the CPU
    while the rival does it on the NPU *is* the finding — mark the row `absorbed to device` / `on CPU`
    rather than leaving it empty, because that is what explains the wall difference.
