@@ -22,10 +22,15 @@ prefill TTFT (production is 2–3 % behind the harness because of pool dispatch,
 
 ## Cost / risk notes
 
-- Extra resident memory: +5.2 MB for the fp32 copy of the projection weight tables (one per block;
-  measured across 62 blocks: the absorbed MLA projection table is `heads×columns×depth` = 40×256×64
-  + 40×64×256 = 1.31 MMAC-worth of weights, 2.6 MB fp16 per model — so roughly **+2.6 MB total**, not
-  10.4 MB; the two shapes share the table size).
+- **Extra resident memory: +310 MiB (CORRECTED — an earlier revision of this file said +2.6 MB,
+  which was wrong by ~120×).** The absorbed projection tables are `heads×(key_columns×key_depth +
+  value_columns×value_depth)` = 40×(256×64 + 64×256) = 1,310,720 elements per block = 2,621,440 B
+  fp16, and the fp32 copy is 5,242,880 B ⇒ **+5,242,880 B per block × 62 blocks = +325,058,560 B
+  (+310 MiB)**. Independently confirmed by the hardware arms: `cpu_mla_projection_packed_weight_bytes`
+  162,529,280 (flag off) → 487,587,840 (flag on) = +325,058,560, and peak RSS
+  9,303,347,200 → 9,718,030,336 (+414,683,136 B ≈ +395 MiB, the extra over the tensor delta being
+  allocator/page overhead). This matters: the box peaks ~9.3 GB without it and the soak scripts
+  hold ~14 GB, so **the memory budget must be checked before this lever is promoted to a soak.**
 - The conversion must happen in the existing prepare path (`CPUMLAProjections` weight realise) so
   that it is not on the prefill critical path; it is a pure `.float().contiguous()` on a CPU tensor
   (measured 0.24 ms per table at 10 GB/s — negligible, and once per model).
