@@ -47,7 +47,7 @@ Sign **2/7** (formal INCONCLUSIVE, CI [−61.6, +67.6]) **only because RKLLM was
 | 8 | fast-causal skip | **0** | **MEASURED** | **no** | the scan it removes is 2.30 ms/prefill |
 | 9 | move float work to NPU | **0** | **IMPOSSIBLE** | **no** | INT8→INT32 order-independence is *why* the current matmuls are exact; every remaining item is ordered float accumulate |
 | 10 | port vendor A16/C4 registers | **0** | **NO UPSIDE** | **no** | oNPU **1.67× faster** on device (466.3 vs 777.5) |
-| 11 | **quantize: drop pass A (max scan) — producer emits the row max** | **≈ −22.5** | **MEASURED (byte-exact trace)** | **yes, if all calls fold** | emitted C reads the fp32 input **twice**; faithful micro-bench (128×2560, shipped vector ops) = pass A **0.2178 ms = 62.8 %** of the 0.3468 ms kernel ⇒ traced byte count reconciles EXACTLY: **538.2 MB of activation input read twice at 23.9 GB/s = 45.0 ms vs measured 45.2 ms (0.4 %)**. 1132 activation calls are foldable (438 weight calls are prepare-time only). Dropping pass A = **one read = −22.5 ms**. Producer-side max proven **bit-identical** (6,400 row reductions, 0 mismatches). `quant-pass-a/`, `qprod-trace/` |
+| 11 | quantize: drop pass A (max scan) | **0 … −14** | **WITHDRAWN as a measured leak** | **no** | my −22.5 "two DRAM reads" claim is **refuted**: row-chunking to force L1 reuse changes nothing (0.1697 vs 0.1703 ms, flat 0.7 %) ⇒ pass B was already an L2 hit (a 640 KB row block fits the ~2 MB cluster L2), and production per-call 0.0399 ms is only **1.46× the one-read DRAM floor** ⇒ pass A is issue work hidden behind memory latency, not redundant traffic. `qprod-trace/` |
 | 12 | **dequantize/residual dedupe** | 0…−14 | **HYPOTHESIS** | **no** | 46.2 ms over 314 calls; 190 dequantize calls is 3.06/block (not a multiple of 62 — unexplained) |
 | 13 | **rmsnorm** | 0…−6 | **HYPOTHESIS** | **no** | 128 µs/call on a 2560-wide norm |
 | — | FP16 NPU attention | **−157.1** | **MEASURED but CUT** | **no — quality** | 4 distinct tokens/128, period-1 attractor vs rival's coherent 36 |
@@ -57,14 +57,14 @@ Sign **2/7** (formal INCONCLUSIVE, CI [−61.6, +67.6]) **only because RKLLM was
 ```
 deficit (clean-5, median pair Δ)   +59.7 ms  (+66.1 as difference of medians)
 banked lever (already in tree)     −11.4     (already reflected in 1466.1)
-row 11 quantize pass A            −22.5      MEASURED, byte-exact trace
+row 11 quantize pass A            0 … −14    WITHDRAWN as measured; unmeasured residual
 row 12 dequantize dedupe          0 … −14    HYPOTHESIS
 row 13 rmsnorm                    0 … −6     HYPOTHESIS
                                  ----------
-best case remaining               −56.5 … +37.2 ms   (≈ +0 deficit at the top end)
+best case remaining               −34.0 … +59.7 ms   (≈ +26 ms behind even at the top end)
 ```
 
-**With row 11 measured at −22.5 and rows 12-13 at their optimistic bound, the best case is −56.5 ms against a +59.7 gap ⇒ ≈ +3 ms behind: still a dead heat, still not a rule-clearing win.**
+**With row 11's measured route withdrawn and rows 12-13 at their optimistic bound, the best case is −34 ms against a +59.7 gap ⇒ ≈ +26 ms behind. The dead-heat I reported last round does not survive this correction.**
 To clear the project's −20 ms "rule-clearing win", rows 11–13 would have to deliver **~80 ms** (they cap at ~49 ms measured+optimistic) — more
 than their entire combined budget (46.6 + 46.2 + 16.0 = 108.8 ms of *total* kernel time, so it would
 require ~74 % elimination of those three kernels). Nothing measured suggests that is possible.
