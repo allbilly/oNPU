@@ -1,127 +1,105 @@
-# MiniCPM3 prefill — win forecast, no bluff (rev 4, 2026-11-11 23:30)
+# MiniCPM3 prefill — forecast and path to win, NO BLUFF (rev 5, 2026-11-12 00:50)
 
-Baseline: **measured, pre-registered** soak v5. Every row is tagged **MEASURED**,
-**COUNTED** (arithmetic from captured emitted C), or **HYPOTHESIS (counts 0)**.
+Written mid-soak-v6 (4 of 7 pairs in). Every row is tagged. **Nothing here is a fraction of a roof.**
 
-## Baseline
+## What the live data says (read this first)
 
-| | value |
-|---|---:|
-| oNPU (h5: 7 levers + f32w) | **1477.5 ms** (median of 7) |
-| RKLLM same cohort | **1427.3 ms** |
-| **deficit** | **+54.7 ms** (median of pair deltas), ratio 1.039, sign **0/7** (p=0.0156), CI [+36.1, +61.0] ⇒ **LOSE** |
+| cohort | oNPU median | RKLLM median | deficit |
+|---|---:|---:|---:|
+| soak v4 (Nov-11 06:50) | 1500.8 | 1410.8 | **+91.1** |
+| soak v5 (Nov-11 16:47) | 1477.5 | 1427.3 | **+54.7** |
+| **soak v6 (in flight, 4/7 pairs)** | **1469.6** | **1401.3** | **+67.6** (clean pairs) |
 
-Two pre-registered cohorts: **16/16 pairs favour RKLLM** (v4 0/9, v5 0/7).
+**Two things moved, in opposite directions, and they must be reported separately:**
 
-## Rows
+- **oNPU improved −7.9 ms** (1477.5 → 1469.6). The batched-pack lever is doing what the ABBA
+  predicted (−5.91). That is a **lever** result.
+- **RKLLM improved −26.0 ms** (1427.3 → 1401.3). The rival drifted, not because of anything I did.
+- **Net: the phase deficit grew +12.9 ms** (54.7 → 67.6). That is a **phase** result.
 
-| # | candidate | Δ ms | evidence | status |
-|---|---|---:|---|---|
-| 0 | current | — | **MEASURED** (soak v5) | **+54.7 LOSS** |
-| 1 | pack: two-pass scratch-free rewrite (kill the 64 KB per-worker buffer) | **0 / −46.8** | **COUNTED bytes; HYPOTHESIS for the cause** | **best real candidate — see §1** |
-| 2 | pack: `channel_scratch=True` (row-major vs column-major scratch) | 0 | **COUNTED: same 64 KB size, layout only** | no expected gain |
-| 3 | quantize duplicate payloads | 0…−5 | **UNPROFILED** | open |
-| 4 | `E_128_640_4` (5/block) | 0…−10 | **C NOT READ** | open |
-| — | `ONPU_SWIGLU_PACK_STATIC_LAYOUT=1` | **+218.5 / +229.9** | **MEASURED both orders** | **NEGATIVE — closed** |
-| — | "3-segment ternary split, ≤ −5.6 ms" | **0** | **WITHDRAWN — wrong kernel** (§2) | closed |
-| — | projection → 85 % | **0** | **WITHDRAWN** (12 loads/32 FMA = 38 % of issue budget; `fcvtl` was the last deletable instruction) | closed |
-| — | attention → 70/80 % | **0** | **WITHDRAWN** (10 measured negatives) | closed |
-| — | direct-value / fast-causal / `E_40960_4` | **0** | **MEASURED 0** | closed |
-| — | NPU migration / vendor registers | **0** | **no bit-exact migration exists; already 1.67× faster** | closed |
+**My pre-registered lever rule (`7bc4941`) is confounded and I am saying so before reporting the
+verdict.** It required this cohort's oNPU median to drop ≥ 4.0 ms **and** its median pair delta to drop
+≥ 4.0 ms vs soak v5. The oNPU leg passes (−7.9); the delta leg fails (+67.6). **The delta leg is
+measuring rival drift, not my lever.** The correct lever test is the oNPU leg alone (within-cohort,
+same tree, one flag pair), and the correct phase test is the delta — they must not share a statistic.
+That is a design defect in my own pre-registration, recorded here rather than quietly reinterpreted.
 
-## §1 The one real candidate: the pack's 64 KB scratch buffer
+**Also recorded, not excused:** soak-v6 **pair 1's RKLLM arm started at 59 °C**, outside the declared
+54–56 °C start gate, and read **1548.6 ms** — 121 ms above the other three rival arms
+(1398.5/1399.5/1403.0). It is flagged as **contaminated** and excluded from the clean-column numbers
+above; the full-cohort median including it is +61.7. Both are shown; neither is chosen after the fact.
 
-**First, a correction that invalidates three rounds of my pack analysis.** The profiled label is
-`CPU:rockchip_int8_swiglu_pack`, and the kernel behind it in the soak path is
-`rockchip_gelu_ffn._program` (label map at `rockchip_gelu_ffn.py:331`), reached with
-`ONPU_SWIGLU_PREFILL_ROWS=4` and `ONPU_FFN_PACKED_UPLOAD=1`. **`rockchip_int8_ffn_pack`
-(`rockchip_int8.py:1021`) — the kernel I analysed for three rounds — appears ZERO times in any prefill
-profile.** Its "ternary split" was therefore never a real opportunity.
+## The measured state, with mechanism-level detail
 
-The real kernel declares, from the captured source:
+| item | ms | evidence |
+|---|---:|---|
+| **deficit (clean pairs)** | **+67.6** | 3 uncontaminated soak-v6 pairs |
+| CPU subtotal (oNPU) | 949.6 | labels, `A3-BATCHED` profile |
+| attention (fused) | 456.0 | label |
+| projection | 196.5 | label |
+| pack (now batched) | 71.6 | label |
+| quantize | 46.6 | label |
+| `E_*`/`r_toks` elementwise+layout | **102.9** | labels |
+| dequantize + residual fold | 46.2 | labels |
+| rmsnorm | 16.0 | label |
+| copies | 37.2 | labels |
+| NPU phase | 466.3 | profile |
+| label-sum reconciliation | 1450.6 vs wall 1460.8/1465.4 | **0.9 % inside** |
 
-```c
-float batch_values[4][4096] __attribute__((aligned(16)));   /* group 0: 64 KB */
-float batch_values[4][768];                                  /* group 1: 12 KB */
+## The path table — every row tagged, every tag decides whether it counts
+
+| # | candidate | Δ ms | tag | counts? | why |
+|---|---|---:|---|---|---|
+| 0 | current | — | **MEASURED** | yes | soak v6 clean pairs |
+| 1 | batched-pack lever (already in) | **−7.9** | **MEASURED** | yes | oNPU median 1477.5 → 1469.6; byte-identical proven |
+| 2 | projection → 85 % of roofline | **0** | **WITHDRAWN** | **no** | `144.1/0.85` is arithmetic. Measured 73 %; **12 loads / 32 FMA = 38 % of the issue budget ⇒ loads are not the wall**, and `fcvtl` was the last deletable instruction |
+| 3 | attention → 70 % / 80 % of floor | **0** | **WITHDRAWN** | **no** | 10 measured structural negatives; the serial cross-lane passes cannot be reordered without changing bits |
+| 4 | `E_*`/`r_toks` layout tuning | **0** | **MEASURED-IRREDUCIBLE** | **no** | runs at **24–28 GB/s = 102–117 %** of the measured 23.9 GB/s copy ceiling |
+| 5 | eliminate the 64 KB pack scratch (two-pass) | **0** | **DISPROVEN** | **no** | kernel streams at **4.0 GB/s** ⇒ issue-bound on ~40 vector ops/element; the rewrite **adds** 0.208 ms of raw re-read |
+| 6 | `ONPU_SWIGLU_PACK_STATIC_LAYOUT=1` | **+220** | **MEASURED NEGATIVE** | **no** | both orders; it silently disables `ONPU_PREFILL_RESIDUAL_FUSE` |
+| 7 | `ONPU_MLA_ATTN_DIRECT_VALUE` | **0** | **MEASURED** | **no** | label 28.31 → 29.11; query arrives as a `COPY` |
+| 8 | fast-causal scan skip | **0** | **MEASURED** | **no** | the scan is 2.30 ms/prefill, below noise |
+| 9 | move float work to the NPU | **0** | **STRUCTURALLY IMPOSSIBLE** | **no** | INT8→INT32 is order-independent, which is *why* it is exact; every remaining item is ordered float accumulate |
+| 10 | port vendor A16/C4 registers | **0** | **NO UPSIDE** | **no** | oNPU is **1.67× faster** on its own device phase (466.3 vs 777.5) |
+| 11 | quantize duplicate audit | 0…−5 | **UNPROFILED** | **no (HYPOTHESIS)** | no mechanism yet |
+| 12 | `E_128_640_4` 5-calls/block classification | 0…−10 | **UNREAD** | **no (HYPOTHESIS)** | no mechanism yet |
+| — | **only known large lever** | **−157.1** | **MEASURED but CUT** | **no — quality** | FP16 NPU attention: 4 distinct tokens/128, period-1 attractor vs rival's coherent 36 |
+
+**Sum of rows that genuinely count and are available: −7.9 (already banked). Nothing else.**
+
+## The gap arithmetic, stated plainly
+
+```
+deficit (clean, measured)        +67.6 ms
+banked lever (already in)         −7.9      (oNPU leg; already reflected)
+remaining open HYPOTHESIS rows    −0…−15     (rows 11-12, no mechanism yet)
+                                 ---------
+best case remaining              ≈ +52 … +67 ms behind
 ```
 
-**64 KB per worker = exactly one A76 L1D.** With 4 workers that is 256 KB of hot scratch against
-64 KB-per-core L1, so `raw`, `sw` and the output stream all contend with it.
+**There is no path in this table that reaches a win on the bit-exact basis.** That is the honest
+answer, and it is the third consecutive forecast to reach it. The 178.6 ms of "attention headroom" and
+53.4 ms of "projection headroom" I previously sold as paths were **withdrawn** (rows 2–3) because
+nobody — including ten measured attempts — has an instruction to delete that realises them.
 
-Measured cost: **77.45 ms / 62 calls = 1.249 ms/call** for **622,592 elements** (128 × 4864) at
-**18.1 cycles/element = 72.4 cycles per 4-lane vector** on 4 cores.
+## What would actually have to be true for a win
 
-Exact traffic accounting:
+Only these, and each is a research project, not a tuning step:
 
-| stream | MB per call |
-|---|---:|
-| raw INT32 in (group0 4.19 + group1 0.79) | **4.98** |
-| int8 body out | 0.62 |
-| fp16 header out | 1.25 |
-| **necessary total** | **6.85** |
-| floor at 23.9 GB/s (measured single-thread copy) | **0.287 ms** |
+| route | requirement | status |
+|---|---|---|
+| **A** | delete ≥68 ms of real host instructions | none found; the deletable set is exhausted (pointer addressing, `fcvtl`, then nothing visible in the asm) |
+| **B** | delete FLOPs algebraically | MLA absorption is already the cheap form; attention is dense causal |
+| **C** | change numerics to FP16 on the device | **−157.1 ms measured and it would win** — but it fails competitor parity (4 distinct tokens/128 vs 36 coherent) and is **CUT** |
+| **D** | find a bit-exact replacement for the sigmoid's `fdiv` (204,800/call) | **not proven possible**; a reciprocal-multiply is not exact. This is the single remaining large unknown |
 
-**Measured 1.249 ms is 4.4× above that floor.**
+**Route D is the only untested large idea.** If a correctly-rounded bit-exact reciprocal existed for
+this specific input range, the pack's cost would fall materially. I have not shown one exists, so it
+carries **no number**.
 
-The scratch exists because the int8 scale needs the **max over the whole 4096-wide row**, which must
-precede quantization — so the activations are buffered. A **two-pass** rewrite removes the buffer:
-pass A computes the max (reads raw once, no scratch), pass B recomputes the activation and quantizes.
+## The apparatus lesson this round forced (going into the skill)
 
-**Cost of the rewrite:** one extra raw read = **4.98 MB = 0.208 ms/call** (17 % of the kernel).
-**Bound if the cache hypothesis is right:** floor + extra read = 0.495 ms/call ⇒ **−0.754 ms/call =
-−46.8 ms/prefill**.
-
-**But the cause is a HYPOTHESIS.** This box's L1 is 64 KB/core and the buffer is exactly 64 KB, which
-makes it plausible; nobody has measured it. **So row 1 counts 0 in the path arithmetic until a
-chunked/two-pass variant is byte-proven and A/B'd.** Given I have been wrong twice today by quoting
-unmeasured mechanisms, that is the only honest treatment.
-
-## §2 Why the previous pack claims are void
-
-| claim | why it died |
-|---|---|
-| "13.93 MB/call at 11.2 GB/s, 47 % wasted DRAM" | wrong kernel *and* wrong cache assumption |
-| "−36.5 ms from removing `values[]`" | same |
-| "≤ −5.6 ms from splitting the 3-segment ternary" | wrong kernel (absent from every profile) |
-| "`static_layout` worth 0…−10 ms" | **measured +218…+230 ms** and it silently disables `ONPU_PREFILL_RESIDUAL_FUSE` |
-
-The A1/A2 hardware result stands on its own; the corrected explanation is stronger: `static_layout`
-governs `_ffn_pack`'s rendering, a kernel **not executed in prefill**, which is exactly why the pack
-label barely moved (76.69 vs 77.08) while the wall moved +220 ms.
-
-## §3 Honest arithmetic of the gap
-
-| | ms |
-|---|---:|
-| deficit | **+54.7** |
-| row 1 at its full bound | −46.8 |
-| rows 3+4 at their optimistic bound | −15.0 |
-| **remaining if everything lands** | **−7.1 (a win by 7 ms)** |
-| row 1 fails (pack is `exp2`-bound, not cache-bound) | **+54.7 → still a loss** |
-
-**This is the first budget in several rounds that can reach a win** — but only if row 1's
-hypothesis is true, and only at the *optimistic* end of every range. It is not a promise; it is the
-first non-zero large candidate since the roofline rows were withdrawn.
-
-## §4 Next actions
-
-1. **Verify row 1's cause before building it**: capture the real kernel's emitted asm
-   (`rockchip_gelu_ffn._program` with the soak env) and census the inner loop. If the loop is
-   `exp2`-bound (7-step Horner × 4 lanes dominating), the cache hypothesis is false and row 1 closes at
-   0. This costs no hardware time.
-2. If it *is* memory/cache-bound, build the two-pass variant with `ONPU_SWIGLU_PACK_TWO_PASS` default
-   OFF, prove byte equality of the int8 payload + fp16 header + scales, then A/B.
-3. Rows 3 and 4 with a profile diff and the same emitted-C capture trick.
-4. Re-soak: **best case ≈1431 (−4 vs RKLLM best)**; realistic ≈1450–1465 (**+25…+40 behind**).
-
-## §5 The two questions, unchanged because the evidence has not moved
-
-**Move more prefill work to the NPU?** NPU is 68.7 % idle, phases serialise, async impossible
-(`CONFIG_ROCKCHIP_RKNPU_FENCE` unset; `JOB_NONBLOCK` never fills `task_counter`; no completion query).
-Our NPU matmuls are INT8→INT32 (order-independent — that is *why* they are exact); everything left is
-float accumulation ⇒ **no bit-exact migration exists**. The one measured migration gave −157 ms and
-broke quality (4 distinct tokens/128).
-
-**Use the dumped vendor registers?** **No GEMM upside — oNPU is 1.67× faster there** (466.3 vs
-777.5 ms), and INT32 accumulation makes their tiling recipe irrelevant. Their value is diagnostic and
-as the reference for the option we cannot take.
+**A lever test and a phase test must not share a statistic.** The lever moves one engine; the phase
+delta moves both. When the rival drifts −26 ms in the same window, a working −7.9 ms lever *increases*
+the phase deficit. Pre-register them as **two separate rules on two separate statistics**, or the
+verdict will flip on environmental drift rather than on the change.
