@@ -82,8 +82,10 @@ syncs 0.12 = 318.4 ms/prefill; NPU device +128 ms (expansions 54 measured; QK/PV
 the Qwen3 NPU-attention probe — largest uncertainty, +30 % keeps GO). Net **−389 ms central**
 (−351 pessimistic, −480 with future 4-worker packs). Detail + provenance: `../REPORT.md` §4.
 
-## Hardware results (clean, uncontended) + pool fix
-**CLEAN RESULT: candidate pooled TTFT 1289.2095 ms** (`arms/CLEAN-C1` trial 3), decode 6.0199 tok/s
+## Hardware results (clean, uncontended) + pool fix — STATUS FINAL
+**FINAL: clean replicate set TTFT 1289.2095 / 1305.3700 / 1319.6836 ms, median 1305.4** on the debug-stripped tree (`arms/CLEAN-C1` / `CLEANED-CONFIRM` / `PAIRED-C2`, trial 3; the confirmation arm
+1305.37 ms with identical ids [1544,59324] hardware-proves the debug strip is behaviour-neutral), decode
+6.020–6.021 tok/s
 unchanged, 1180 prefill submits (932 + 248 attention), label sum 1282.8 vs A2 1738.1; same-session
 baseline 1695–1749 ms; RKLLM in-session warm 1467.5/1524.4 ms (recorded reference 1461.6) →
 **delta ≈ −172…−178 ms, prefill ~+12 % faster than RKLLM**. Softmax pack 338.30 → 87.34 ms (pool),

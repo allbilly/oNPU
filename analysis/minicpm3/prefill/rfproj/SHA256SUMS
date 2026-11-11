@@ -1,0 +1,7 @@
+78310d34f1d122afc832f231f6951dd9af3928427c74ad5757744d87903ebac5  tg-exp-rfproj/extra/rockchip/benchmark_inference.py
+afdd204b949262e3e3ddbed4ee153b70218f003bad02623f05f2941c0e33be16  tg-exp-rfproj/tinygrad/llm/kernels/rockchip_mla_cpu.py
+476c12bd9382f48f77c04c7f684e4c186690a7287b9b4ef91d4d9ff0c6f02f6e  tg-exp-rfproj/tinygrad/llm/kernels/rockchip_mla_projections.py
+b83849eadbce8e9cc6a74a1840d85694aaa37f552344103bff4914c98ab3e808  tg-exp-rfproj/tinygrad/llm/kernels/rockchip.py
+1097480c16edad33abb34b77989e3fa16cc25b8794a5833a2d7d9b8025880ac9  tg-exp-rfproj/tinygrad/llm/model.py
+7a0471e265c68b5fd2e068593eebff4e8ecf9a4f62a8f6783c21eb9d549ba13a  tg-exp-rfproj/tinygrad/runtime/ops_rockchip.py
+546273b0e77515d49c7cbe4cbfb65688ce996cc89d15cdcda79af9b685309e2f  tg-exp-rfproj/test/models/test_mla_npu_projection_prefill.py

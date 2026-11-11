@@ -1,0 +1,121 @@
+--- tg-exp-stream/tinygrad/llm/kernels/rockchip_int8.py	2026-11-10 13:34:28.593060446 +0800
++++ tg-exp-e2/tinygrad/llm/kernels/rockchip_int8.py	2026-11-10 16:13:33.817109592 +0800
+@@ -11,6 +11,10 @@
+ from tinygrad.llm.kernels.rockchip_shared_pool import ONPU_PREFILL_CPU_TUNING, shared_program
+ from tinygrad.llm.kernels.rockchip_padding import capacity_input
+ from tinygrad.runtime.support.rockchip_int8 import padded_depth, supported_depth, sdk_prefill_supported
++
++# Opt-in: quantize a row window of the shared dense activation buffer instead of
++# materialising each row tile into its own temporary (bit-exact, see quantize()).
++ONPU_INT8_ROW_FOLD = ContextVar('ONPU_INT8_ROW_FOLD',0)
+ from tinygrad.uop.ops import KernelInfo, Ops, ProgramInfo, UOp
+ if TYPE_CHECKING:
+   from tinygrad.llm.kernels.rockchip_pool import AttentionPool
+@@ -35,13 +39,13 @@
+   }'''
+ 
+ 
+-def _sdk_quantize_part(rows:int, depth:int, padded:int, header:int) -> str:
++def _sdk_quantize_part(rows:int, depth:int, padded:int, header:int, row0:int=0) -> str:
+   return f'''static void part(unsigned char *raw,const float *input,float *scale_out,int begin,int end) {{
+     float *scales=(float*)raw;signed char *output=(signed char*)(raw+{header});
+     for(int first=begin;first<end;first+=4) {{
+       int count=end-first<4?end-first:4;float inverse[4];int invalid[4];
+       for(int r=0;r<count;r++) {{
+-        const float *x=input+(first+r)*{depth};float4 maximum={{0}};uint4 bad={{0}};int i=0;
++        const float *x=input+(first+r+{row0})*{depth};float4 maximum={{0}};uint4 bad={{0}};int i=0;
+         for(;i+3<{depth};i+=4) {{
+           float4 v=*(const float4*)(x+i);uint4 bits=*(const uint4*)(x+i);
+           bad|=(bits&(uint4)0x7f800000)==(uint4)0x7f800000;
+@@ -55,7 +59,7 @@
+         scales[first+r]=scale_out[first+r]=invalid[r]?__builtin_nanf(""):scale;inverse[r]=1.0f/scale;
+       }}
+       for(int c=0;c<{padded};c+=16)for(int r=0;r<count;r++) {{
+-        const float *x=input+(first+r)*{depth};signed char *dest=output+(c/16*{rows}+first+r)*16;
++        const float *x=input+(first+r+{row0})*{depth};signed char *dest=output+(c/16*{rows}+first+r)*16;
+         for(int j=0;j<16;j+=4) {{
+           if(c+j+3<{depth}) {{float4 value=invalid[r]?(float4)0:*(const float4*)(x+c+j);
+             *(char4*)(dest+j)=rockchip_quantize_vector(value,inverse[r]);}}
+@@ -71,7 +75,8 @@
+ 
+ @shared_program
+ @functools.cache
+-def _quantize(out:UOp, inp:UOp, scale_out:UOp, rows:int, depth:int, padded:int, sdk_prefill:bool=False) -> UOp:
++def _quantize(out:UOp, inp:UOp, scale_out:UOp, rows:int, depth:int, padded:int, sdk_prefill:bool=False,
++              row0:int=0) -> UOp:
+   header = round_up(rows*4,64)
+   index = f'(i/16*{rows}+row)*16+i%16' if sdk_prefill else f'row*{padded}+i'
+   parallel = rows*depth>=32768
+@@ -89,7 +94,7 @@
+   part = f'''static void part(unsigned char *raw,const float *input,float *scale_out,int begin,int end) {{
+     float *scales=(float*)raw;signed char *output=(signed char*)(raw+{header});
+     for(int row=begin;row<end;row++) {{
+-      const float *x=input+row*{depth};float4 maximum={{0}};uint4 bad={{0}};int i=0;
++      const float *x=input+(row+{row0})*{depth};float4 maximum={{0}};uint4 bad={{0}};int i=0;
+       for(;i+3<{depth};i+=4) {{
+         float4 v=*(const float4*)(x+i);uint4 bits=*(const uint4*)(x+i);
+         bad|=(bits&(uint4)0x7f800000)==(uint4)0x7f800000;
+@@ -111,7 +116,7 @@
+   source = f'''typedef float float4 __attribute__((aligned(4),ext_vector_type(4)));
+   typedef unsigned uint4 __attribute__((aligned(4),ext_vector_type(4)));
+   {_quantize_vector_source()}
+-  {_sdk_quantize_part(rows,depth,padded,header) if sdk_prefill else part}
++  {_sdk_quantize_part(rows,depth,padded,header,row0) if sdk_prefill else part}
+   {declarations}
+   void rockchip_quantize(unsigned char *raw,const float *input,float *scale_out) {{
+     for(int i={rows*4};i<{header};i++)raw[i]=0;{dispatch}
+@@ -124,23 +129,35 @@
+                                      UOp(Ops.BINARY,arg=renderer.compiler.compile_cached(source))))
+ 
+ 
+-def quantize(x:Tensor, padded:int, *, sdk_prefill:bool=False, weight:bool=False) -> tuple[Tensor,Tensor]:
++def quantize(x:Tensor, padded:int, *, sdk_prefill:bool=False, weight:bool=False,
++             rows:int|None=None, row_offset:int=0) -> tuple[Tensor,Tensor]:
+   if x.ndim!=2 or x.device!='CPU' or not isinstance(x.shape[0],int) or not isinstance(x.shape[1],int):
+     raise ValueError('INT8 quantization requires a static CPU matrix')
+-  rows,depth = x.shape
+-  assert isinstance(rows,int) and isinstance(depth,int)
+-  if not 1<=rows<=24576 or not 1<=depth<=padded or not supported_depth(padded): raise ValueError('Unsupported INT8 quantization geometry')
++  total,depth = x.shape
++  assert isinstance(total,int) and isinstance(depth,int)
++  if rows is None: rows = total
++  if (type(rows) is not int or type(row_offset) is not int or rows<1 or row_offset<0
++      or row_offset+rows>total or not 1<=rows<=24576):
++    raise ValueError('Unsupported INT8 quantization row window')
++  window = rows != total or row_offset != 0
++  if not 1<=depth<=padded or not supported_depth(padded): raise ValueError('Unsupported INT8 quantization geometry')
+   if type(sdk_prefill) is not bool:raise ValueError('SDK INT8 quantization layout must be a bool')
+   from tinygrad.llm.kernels.rockchip_hadamard import enabled,quantize as hadamard_quantize
+   if type(weight) is not bool:raise ValueError('Weight quantization selection must be a bool')
+   if enabled(depth):
+     if sdk_prefill or ONPU_NORM_QUANT:raise ValueError('Hadamard quantization requires ordinary layout and separate CPU normalization')
++    if window:raise ValueError('Hadamard quantization does not support row windows')
+     return hadamard_quantize(x,padded,weight=weight)
+   if ONPU_NORM_QUANT or ONPU_NORM_QUANT_DECODE:
+     from tinygrad.llm.kernels.rockchip_norm_quant import try_quantize
+-    if (fused:=try_quantize(x,padded,sdk_prefill=sdk_prefill)) is not None:return fused
++    if not window and (fused:=try_quantize(x,padded,sdk_prefill=sdk_prefill)) is not None:return fused
++  # rows/row_offset quantize one row window of a larger matrix in place, so the
++  # caller can feed the shared dense buffer instead of materialising a slice per
++  # tile (bit-exact: same per-row max/scale/rounding, same order, reads the same
++  # rows; only the input pointer changes).
+   result = Tensor.empty(round_up(rows*4,64)+rows*padded,device='CPU',dtype=dtypes.uint8).custom_kernel(
+-    x.float().contiguous(),Tensor.empty(rows,device='CPU',dtype=dtypes.float),fxn=lambda o,a,s:_quantize(o,a,s,rows,depth,padded,sdk_prefill))
++    x.float().contiguous(),Tensor.empty(rows,device='CPU',dtype=dtypes.float),
++    fxn=lambda o,a,s:_quantize(o,a,s,rows,depth,padded,sdk_prefill,row_offset))
+   return result[0],result[2]
+ 
+ 
+@@ -406,7 +423,11 @@
+       count = part.shape[0]
+       assert isinstance(count,int)
+       sdk = sdk_prefill and not self.k_parts and sdk_prefill_supported(count,round_up(self.columns,32),k)
+-      payload,scale = quantize(self.scaled_input(part),k,sdk_prefill=sdk)
++      if (ONPU_INT8_ROW_FOLD and not self.k_parts and self.input_scale is None
++          and isinstance(dense.shape[0],int) and dense.shape[0]>count):
++        payload,scale = quantize(self.scaled_input(dense),k,sdk_prefill=sdk,rows=count,row_offset=start)
++      else:
++        payload,scale = quantize(self.scaled_input(part),k,sdk_prefill=sdk)
+       if self.k_parts:
+         payloads = _split_payload(payload,count,k,_k_split_parts(k))
+         raw.append(self._sum_k_parts(payloads,count,0,0,self.columns))

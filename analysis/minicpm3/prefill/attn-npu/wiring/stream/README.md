@@ -41,6 +41,11 @@ build, except `ops_rockchip.py`, which is delivered clean (the frozen tree carri
   - `ONPU_MLA_NPU_PACK_CHECK=1` (debug, default OFF): every pack kernel asserts
     `np.isfinite(output).all()` and raises with bad indices and input ranges. This is the
     compensating control for ABI 10, which trusts pack outputs (see below).
+    **Limitation (verifier finding, 2026-11-10 18:00):** the check calls `out.numpy()`, so it
+    only works in eager/non-captured calls; on a TinyJit/native-replay capture it raises
+    `AssertionError: usage of device CPU disallowed`. Do NOT enable it for captured runs; the
+    gate protocol runs captures with PACK_CHECK off and covers boundedness by the offline
+    finite tests plus a post-hoc `np.isfinite(logits).all()` scan.
 - `tinygrad/llm/kernels/rockchip.py` — `grouped_matmul(..., validate_finite:bool=True)`:
   - `dynamic_weights=True,row_major=True` (default) -> ABI 8 (dynamic row-major)
   - `...,validate_finite=False` -> ABI 10 (dynamic row-major, no replay scans)
@@ -80,9 +85,9 @@ special-case is needed, only the row-major exemption above:
 
 ABI 10 deliberately skips the replay finiteness scans, so it **trusts the pack-kernel outputs**
 (and the ABI-9 expansion weights, which are finite-checked once at first call). Compensating
-controls: `ONPU_MLA_NPU_PACK_CHECK=1` on the validation/capture run (every pack kernel asserts
-finite output) plus the quality gate Q1-Q4 and the real-layer finite smoke; the pack kernels'
-own tests include real-scale and extreme-score inputs. ABI 8 (`validate_finite` absent) is the
+controls: offline finite/extreme-score pack tests, the quality gate Q1-Q4, and a post-hoc
+`np.isfinite(logits)` scan of the captures; `ONPU_MLA_NPU_PACK_CHECK=1` is eager-only (see its
+limitation above) and must stay OFF in captured runs. ABI 8 (`validate_finite` absent) is the
 descriptor fallback only.
 
 Dependency structure of the FP16 attention arm (corrected 2026-11-10 after the 2q/2r arms;

@@ -1,0 +1,39 @@
+--- a/tinygrad/llm/kernels/rockchip_mla_npu_attn.py
++++ b/tinygrad/llm/kernels/rockchip_mla_npu_attn.py
+@@ -19,12 +19,19 @@
+ from __future__ import annotations
+ import inspect
+ from tinygrad import Tensor, dtypes
+-from tinygrad.helpers import ContextVar
++from tinygrad.helpers import ContextVar, getenv
+ from tinygrad.llm.kernels.rockchip import grouped_matmul, pack_grouped_weight
+ 
+ ONPU_ATTN_FP16_NPU = ContextVar('ONPU_ATTN_FP16_NPU', 0)
+ 
+ 
++def _debug_skip_layers() -> frozenset[int]:
++  """TIER-2b DIAGNOSTIC ONLY (off by default; byte-identical when off): comma-separated block indices
++  routed back to the exact FP32 CPU attention path, per verify/QUALIFICATION.md v2 §3.3 (T2b)."""
++  raw=getenv('ONPU_ATTN_FP16_NPU_SKIP_LAYERS','') or ''
++  return frozenset(int(part.strip()) for part in raw.split(',') if part.strip())
++
++
+ def _static_start(start:int|object) -> int|None:
+   """Resolve a bound/constant position UOp to its captured integer (prefill binds start_pos to 0)."""
+   if type(start) is int: return start
+@@ -78,6 +85,7 @@
+ 
+   def __call__(self, q_nope:Tensor, q_rope:Tensor, c_kv:Tensor, k_rope:Tensor, start:int, rows:int) -> Tensor|None:
+     """Return token-major (1, rows, heads*v_dim) FP32, or None to request the shipped CPU path."""
++    if getattr(self,'block_index',None) in _debug_skip_layers(): return None  # TIER-2b diagnostic
+     # MVP guard set: single full chunk (the benchmark prompt is one 128-token prefill chunk).
+     # The traced prefill graph carries a SYMBOLIC token dim, so row/shape checks must not
+     # evaluate symbolic comparisons: validate through max_shape and let the pack kernels take
+@@ -141,6 +149,7 @@
+     vb=block.attn_v_b.get('weight') if isinstance(getattr(block,'attn_v_b',None),dict) else None
+     try:block.npu_mla_prefill_attn=MLANPUAttention(kb,vb,pool=pool)
+     except (ValueError,TypeError):continue
++    block.npu_mla_prefill_attn.block_index=blocks.index(block)  # TIER-2b diagnostic
+     installed+=1
+   if not installed:
+     raise RuntimeError('ONPU_ATTN_FP16_NPU=1 but no eligible MLA transformer block was found '

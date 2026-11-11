@@ -1,0 +1,257 @@
+--- /home/orangepi/tg-exp-stream/tinygrad/llm/kernels/rockchip_int8.py	2026-11-10 13:34:28.593060446 +0800
++++ tinygrad/llm/kernels/rockchip_int8.py	2026-11-10 15:38:43.301389671 +0800
+@@ -1,6 +1,6 @@
+ """Opt-in dynamic per-token/per-channel INT8 matrices with FP32 dequantization."""
+ from __future__ import annotations
+-import copy, functools, math, struct
++import copy, functools, math, struct, weakref
+ from dataclasses import replace
+ from typing import TYPE_CHECKING
+ from tinygrad import Tensor, dtypes
+@@ -15,6 +15,40 @@
+ if TYPE_CHECKING:
+   from tinygrad.llm.kernels.rockchip_pool import AttentionPool
+ 
++# Prefill can quantize the SAME activation tile more than once with identical parameters:
++# the MLA q_a and kv_a projections both consume the attn_norm output with k=padded_depth(2560),
++# so their two quantize launches per 64-row tile produce byte-identical payloads and scales
++# (2 redundant launches per block x 62 blocks). This opt-in memoizes the quantize result for
++# one forward pass and shares the payload upload, which cannot change any value: the second
++# consumer reads exactly the bytes the first consumer wrote.
++ONPU_PREFILL_QUANT_REUSE = ContextVar('ONPU_PREFILL_QUANT_REUSE',0)
++_quantize_reuse:dict[tuple,tuple[Tensor,Tensor]] = {}
++_payload_upload_reuse:dict[tuple,Tensor] = {}
++
++
++def clear_quantize_reuse() -> None:
++  """Drop the per-forward memo. Called once per captured forward/token."""
++  _quantize_reuse.clear()
++  _payload_upload_reuse.clear()
++
++
++def _reuse_key(x:Tensor, padded:int, sdk_prefill:bool) -> tuple|None:
++  """Identity of a CPU activation tile, safe against same-shape buffer reuse.
++
++  `UOp.key` alone is not unique across different buffers (its Ops.BUFFER arg stringifies
++  without an identity), so the storage Buffer object itself is part of the key; holding it
++  also keeps the allocation alive for the lifetime of the memo.
++  """
++  if not ONPU_PREFILL_QUANT_REUSE or x.device!='CPU' or x.dtype is not dtypes.float:return None
++  rows = x.shape[0]
++  if not isinstance(rows,int) or not 1<=rows<=128:return None
++  base = x.uop.base
++  # A materialized tensor is BUFFER, or AFTER(BUFFER, kernel) for a custom-kernel output.
++  while base.op is Ops.AFTER:base = base.src[0].base
++  if base.op is not Ops.BUFFER:return None
++  return (base.buffer, base.arg, x.uop.key, padded, sdk_prefill)
++
++
+ ONPU_INT8_GROUPED_GATE_UP = ContextVar('ONPU_INT8_GROUPED_GATE_UP',0)
+ ONPU_GROUPED_DECODE_DOWN = ContextVar('ONPU_GROUPED_DECODE_DOWN',0)
+ ONPU_INT8_REUSE_ACTIVATION = ContextVar('ONPU_INT8_REUSE_ACTIVATION',0)
+@@ -131,6 +165,8 @@
+   assert isinstance(rows,int) and isinstance(depth,int)
+   if not 1<=rows<=24576 or not 1<=depth<=padded or not supported_depth(padded): raise ValueError('Unsupported INT8 quantization geometry')
+   if type(sdk_prefill) is not bool:raise ValueError('SDK INT8 quantization layout must be a bool')
++  reuse_key = None if weight else _reuse_key(x,padded,sdk_prefill)
++  if reuse_key is not None and (hit:=_quantize_reuse.get(reuse_key)) is not None:return hit
+   from tinygrad.llm.kernels.rockchip_hadamard import enabled,quantize as hadamard_quantize
+   if type(weight) is not bool:raise ValueError('Weight quantization selection must be a bool')
+   if enabled(depth):
+@@ -141,7 +177,9 @@
+     if (fused:=try_quantize(x,padded,sdk_prefill=sdk_prefill)) is not None:return fused
+   result = Tensor.empty(round_up(rows*4,64)+rows*padded,device='CPU',dtype=dtypes.uint8).custom_kernel(
+     x.float().contiguous(),Tensor.empty(rows,device='CPU',dtype=dtypes.float),fxn=lambda o,a,s:_quantize(o,a,s,rows,depth,padded,sdk_prefill))
+-  return result[0],result[2]
++  shared = (result[0],result[2])
++  if reuse_key is not None:_quantize_reuse[reuse_key] = shared
++  return shared
+ 
+ 
+ @functools.cache
+@@ -256,6 +294,144 @@
+                                        tuple(counts),columns,round_up(columns,32),sdk_tiles=sdk_tiles))[0]
+ 
+ 
++# ---------------------------------------------------------------------------
++# Prefill host fold: dequantize the ffn_down parts and add the block residual in one kernel.
++#
++# The prefill block output is `h + feed_forward*residual_scale` where feed_forward is the sum
++# of the ffn_down part dequantizers. Today that is one `rockchip_dequantize` kernel per part
++# (each writing a 128x2560 f32 tensor) plus one elementwise residual-add kernel that re-reads
++# them (profile: CPU:E_28toks2A256029 35.9 ms / 123 calls, bandwidth-bound). Registering the
++# part dequantizers lets one kernel dequantize every part in registers, sum them in the
++# reference order, scale, and add the residual, so no f32 down output is ever materialized.
++ONPU_PREFILL_RESIDUAL_FUSE = ContextVar('ONPU_PREFILL_RESIDUAL_FUSE',0)
++_pending_dequant:weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
++
++
++def _walk_registered(u:UOp):
++  if (found:=_pending_dequant.get(u)) is not None:return found
++  if u.op in (Ops.CAST,Ops.SHRINK,Ops.RESHAPE,Ops.PAD,Ops.CONTIGUOUS_BACKWARD,Ops.BITCAST):
++    return _walk_registered(u.src[0])
++  return None
++
++
++def _register_prefill_dequant(result:Tensor, raws:list[Tensor], sas:list[Tensor], sw:Tensor,
++                              counts:list[int], columns:int) -> None:
++  """Record one CPU prefill part-dequantizer so its f32 output can be folded away."""
++  if not ONPU_PREFILL_RESIDUAL_FUSE:return
++  _pending_dequant[result.uop] = {'raws':[r.uop for r in raws],'sas':[a.uop for a in sas],'sw':sw.uop,
++                                  'counts':tuple(counts),'columns':columns}
++
++
++def _register_prefill_sum(result:Tensor, parts:list, columns:int, rows:int) -> None:
++  """Record the sum of N registered part dequantizers (the ffn_down output)."""
++  if not ONPU_PREFILL_RESIDUAL_FUSE or any(part is None for part in parts):return
++  _pending_dequant[result.uop] = {'parts':parts,'columns':columns,'rows':rows}
++
++
++@functools.cache
++def _dequant_residual(out:UOp, hidden:UOp, raw:tuple[UOp,...], sa:tuple[UOp,...], sw:tuple[UOp,...],
++                      counts:tuple[int,...], columns:int, tile:int, nparts:int, scale:float) -> UOp:
++  """out[r,c] = hidden[r,c] + ((d0 + d1 + ...) * scale) with each d_p dequantized in place.
++
++  Mirrors `_dequantize_tiles` exactly: the raw INT32 tile stores the columns in ceil(n/3)
++  blocks of `part_width` (that is how the NPU writes each raw output), so the source index is
++  `start*m + local*part_width + (c-start)` for output column c, and the destination is
++  row-major. Everything else (per-row activation scale, per-column weight scale, multiply
++  order, part summation order) is the same expression as the standing dequantizer.
++  """
++  ntiles,total,n = len(counts),sum(counts),round_up(columns,32)
++  width = round_up(ceildiv(n,3),32)
++  column_parts = [(start,min(width,n-start)) for start in range(0,n,width)]
++  if len(column_parts)!=3:column_parts = [(0,n)]
++  parallel = total*columns>=131072
++  loads = ' '.join(f'const int *r{p}=wk->raw[{p*ntiles}+t];const float *a{p}=wk->sa[{p*ntiles}+t];'
++                   f'const float *w{p}=wk->sw[{p}];' for p in range(nparts))
++  sums = ' '.join(['float4 sum=d0;']+[f'sum=sum+d{p};' for p in range(1,nparts)])
++  loops = []
++  for start,count in column_parts:
++    used = min(count,columns-start)
++    if used<=0:continue
++    deqs = ' '.join(f'float4 g{p}=__builtin_convertvector(*(const int4*)(r{p}+{start}*m_+local*{count}+c-{start}),float4);'
++                    f'float4 d{p}=(g{p}*(float4)a{p}[local])*(*(const float4*)(w{p}+c));' for p in range(nparts))
++    loops.append(f'''for(int c={start};c<{start+used};c+=4) {{
++        {deqs}
++        {sums}
++        o[c/4]=hs[c/4]+sum*(float4){scale:.17g}f;
++      }}''')
++  declarations = '''typedef unsigned long thread_t;
++  extern int pthread_create(thread_t*,const void*,void*(*)(void*),void*);
++  extern int pthread_join(thread_t,void**);''' if parallel else ''
++  dispatch = (f'''Work work[4];thread_t threads[3];int created[3];
++    for(int i=0;i<4;i++)work[i]=(Work){{out,hidden,raw,sa,sw,{total}*i/4,{total}*(i+1)/4}};
++    for(int i=0;i<3;i++){{created[i]=pthread_create(&threads[i],(void*)0,worker,&work[i])==0;
++      if(!created[i])part(&work[i]);}}
++    part(&work[3]);for(int i=0;i<3;i++)if(created[i])pthread_join(threads[i],(void**)0);''' if parallel else
++              f'Work one={{out,hidden,raw,sa,sw,0,{total}}};part(&one);')
++  parameters = ','.join([*(f'const int *r{i}' for i in range(nparts*ntiles)),
++                         *(f'const float *a{i}' for i in range(nparts*ntiles)),
++                         *(f'const float *w{i}' for i in range(nparts))])
++  text = f'''#include <stddef.h>
++  typedef float float4 __attribute__((aligned(16),ext_vector_type(4)));
++  typedef int int4 __attribute__((aligned(16),ext_vector_type(4)));
++  typedef struct {{float *out;const float *hidden;const int *const *raw;const float *const *sa;
++                   const float *const *sw;int begin,end;}} Work;
++  static void part(Work *wk);
++  static void *worker(void *p);
++  {declarations}
++  static void part(Work *wk) {{
++    const int rows_per_tile[{ntiles}]={{{','.join(str(m) for m in counts)}}};
++    for(int r=wk->begin;r<wk->end;r++) {{
++      int t=r/{tile};if(t>={ntiles})t={ntiles-1};const int local=r-t*{tile},m_=rows_per_tile[t];
++      const float4 *hs=(const float4*)(wk->hidden+(size_t)r*{columns});
++      float4 *o=(float4*)(wk->out+(size_t)r*{columns});
++      {loads}
++      {''.join(loops)}
++    }}
++  }}
++  static void *worker(void *p){{part((Work*)p);return (void*)0;}}
++  void rockchip_dequantize_residual_add(float *out,const float *hidden,{parameters}) {{
++    const int *raw[{nparts*ntiles}]={{{','.join(f'r{i}' for i in range(nparts*ntiles))}}};
++    const float *sa[{nparts*ntiles}]={{{','.join(f'a{i}' for i in range(nparts*ntiles))}}};
++    const float *sw[{nparts}]={{{','.join(f'w{i}' for i in range(nparts))}}};
++    {dispatch}
++  }}'''
++  inputs = (out,hidden,*raw,*sa,*sw)
++  sink = UOp.sink(*inputs,arg=KernelInfo('rockchip_dequantize_residual_add'))
++  renderer = _renderer()
++  info = replace(ProgramInfo.from_sink(sink,renderer.target),outs=(0,),ins=tuple(range(1,len(inputs))))
++  return UOp(Ops.PROGRAM,arg=info,src=(sink,UOp(Ops.LINEAR,src=inputs),UOp(Ops.SOURCE,arg=text),
++                                     UOp(Ops.BINARY,arg=renderer.compiler.compile_cached(text))))
++
++def try_prefill_residual(hidden:Tensor, value:Tensor, scale:float) -> Tensor|None:
++  """Emit the fused dequantize+residual-add kernel when `value` is a registered ffn_down sum."""
++  if not ONPU_PREFILL_RESIDUAL_FUSE or hidden.device!='CPU' or value.device!='CPU':return None
++  if hidden.dtype is not dtypes.float or not isinstance(scale,(int,float)) or not math.isfinite(scale):return None
++  found = _walk_registered(value.uop)
++  if found is None:return None
++  # a bare part dequantizer (attention output projection) or the sum of N of them (ffn_down)
++  if 'parts' in found:parts,rows,columns = found['parts'],found['rows'],found['columns']
++  else:parts,rows,columns = [found],sum(found['counts']),found['columns']
++  if hidden.numel()!=rows*columns or value.numel()!=rows*columns or rows<2:return None
++  raws:list[Tensor] = []
++  sas:list[Tensor] = []
++  sws:list[Tensor] = []
++  counts:tuple[int,...]|None = None
++  for part in parts:
++    if counts is None:counts = tuple(part['counts'])
++    elif tuple(part['counts'])!=counts:return None
++    raws.extend(Tensor(u) for u in part['raws'])
++    sas.extend(Tensor(u) for u in part['sas'])
++    sws.append(Tensor(part['sw']))
++  if counts is None:return None
++  result = Tensor.empty(rows,columns,device='CPU',dtype=dtypes.float).custom_kernel(
++    hidden.reshape(rows,columns).contiguous(),*[r.contiguous() for r in raws],*[a.contiguous() for a in sas],
++    *[w.contiguous() for w in sws],
++    fxn=lambda o,h,*args:_dequant_residual(o,h,tuple(args[:len(raws)]),
++                                           tuple(args[len(raws):len(raws)+len(sas)]),
++                                           tuple(args[len(raws)+len(sas):]),counts,columns,counts[0],
++                                           len(parts),float(scale)))[0]
++  return result.reshape(*hidden.shape)
++
+ def raw_int8_matmul(payload:Tensor, weight:Tensor, rows:int, columns:int, column_offset:int=0, *,
+                     sdk_prefill:bool=False, cpu_output:bool=True, payload_offset:int|None=None) -> Tensor:
+   k = weight.shape[1]*32
+@@ -279,7 +455,19 @@
+   # core count so the scheduling difference can be A/B'd.
+   cores = int(getenv('ONPU_INT8_DECODE_CORES',0)) or 3
+   if cores not in (1,3): raise ValueError('INT8 core count must be 1 or 3')
+-  result = Tensor.empty(rows*n,device=weight.device,dtype=dtypes.int32).custom_kernel(payload.to(weight.device),weight,
++  if ONPU_PREFILL_QUANT_REUSE:
++    # One upload per (payload buffer, device) per forward: several projections can consume
++    # the same quantized activation (MLA q_a+kv_a, and wide gate/up tiles). A byte copy is
++    # idempotent, so sharing it cannot change any value; dropped by clear_quantize_reuse().
++    base = payload.uop.base
++    while base.op is Ops.AFTER:base = base.src[0].base
++    upload_key = (base.buffer, weight.device) if base.op is Ops.BUFFER else None
++    payload_device = _payload_upload_reuse.get(upload_key) if upload_key is not None else None
++    if payload_device is None:
++      payload_device = payload.to(weight.device)
++      if upload_key is not None:_payload_upload_reuse[upload_key] = payload_device
++  else: payload_device = payload.to(weight.device)
++  result = Tensor.empty(rows*n,device=weight.device,dtype=dtypes.int32).custom_kernel(payload_device,weight,
+     fxn=lambda o,a,b:_matmul(o,a,b,rows,n,k,column_offset,cores,sdk_prefill,payload_offset or 0))[0]
+   return result.to('CPU') if cpu_output else result
+ 
+@@ -483,6 +671,7 @@
+       raw_tiles,tile_scales,counts = self.raw_projection(x,sdk_prefill=sdk_enabled)
+       sdk_tiles = tuple(sdk_enabled and sdk_prefill_supported(m,round_up(self.columns,32),padded_depth(self.depth)) for m in counts)
+       out = dequantize_tiles(raw_tiles,tile_scales,scales[0],counts,self.columns,sdk_tiles=sdk_tiles)
++      if not any(sdk_tiles):_register_prefill_dequant(out,raw_tiles,tile_scales,scales[0],counts,self.columns)
+       out = out.reshape(*x.max_shape[:-1],self.columns)
+       out = out.shrink(tuple((0,s) for s in (*shape[:-1],self.columns))).cast(x.dtype)
+       return out if self.bias is None else out+self.bias
+@@ -582,6 +771,11 @@
+     result = values[0]
+     for value in values[1:]:result = result+value
+     result = result.cast(x.dtype)
++    # Record the summed down output so the block-output residual add can be folded into one
++    # dequantize+sum+add kernel (nothing is materialized when the consumer takes the fold).
++    rows = math.prod(x.shape[:-1])
++    if (self.bias is None and isinstance(rows,int) and rows>1 and len(self.parts)>1):
++      _register_prefill_sum(result,[_walk_registered(value.uop) for value in values],self.columns,rows)
+     return result if self.bias is None else result+self.bias
+ 
+ 

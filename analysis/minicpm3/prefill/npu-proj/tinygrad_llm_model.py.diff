@@ -1,0 +1,36 @@
+--- /home/orangepi/tg-exp-stream/tinygrad/llm/model.py	2026-11-10 11:56:18.056936130 +0800
++++ /home/orangepi/tg-exp-mlaproj/tinygrad/llm/model.py	2026-11-10 15:36:53.582844061 +0800
+@@ -430,6 +430,24 @@
+     return ((picked | (k_pos >= (q_pos + 1) // idx.kpool * idx.kpool)) & (k_pos <= q_pos)).where(0.0, -math.inf).reshape(B, 1, T, S).cast(x.dtype)
+ 
+ 
++def mla_projection_hook(block):
++  """Pick the MLA absorbed-projection hook for the current execution phase.
++
++  The grouped NPU hook (block.npu_mla_projections) owns only the phases selected at
++  configure time; the CPU kernel hook (block.cpu_mla_projections) owns the rest. When
++  only one hook is installed the historical behavior is preserved (NPU hook wins when
++  both phases are NPU, CPU hook alone otherwise), so flag-off runs are unchanged.
++  """
++  npu=getattr(block,'npu_mla_projections',None)
++  cpu=getattr(block,'cpu_mla_projections',None)
++  if npu is not None and cpu is not None:
++    phase=getattr(npu,'phase',None)
++    enabled=bool(getattr(npu,'prefill',False) if phase=='prefill'
++                 else getattr(npu,'decode',False) if phase=='decode' else False)
++    return npu if enabled else cpu
++  return npu if npu is not None else cpu
++
++
+ class MLATransformerBlock(FFNBlock):
+   def __init__(self, config:TransformerConfig):
+     super().__init__(config)
+@@ -461,7 +479,7 @@
+       q = q_proj.reshape(B, T, self.config.n_heads, self.config.head_dim).transpose(1, 2)
+       q_nope, q_rope = q[..., :q_nope_head_dim], q[..., q_nope_head_dim:]
+       if not self.config.ssm or not self.config.ssm.kda: q_rope = apply_rope(q_rope, self.freqs_cis[start_pos:start_pos+T])
+-    projections=getattr(self,'npu_mla_projections',None) or getattr(self,'cpu_mla_projections',None)
++    projections=mla_projection_hook(self)
+     q_nope = projections.query(q_nope) if projections is not None else q_nope @ self.attn_k_b["weight"].transpose(-1, -2)
+ 
+     kv_a = self.attn_kv_a_mqa(x)

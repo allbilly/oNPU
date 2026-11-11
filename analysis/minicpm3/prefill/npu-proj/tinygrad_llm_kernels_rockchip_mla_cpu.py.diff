@@ -1,0 +1,28 @@
+--- /home/orangepi/tg-exp-stream/tinygrad/llm/kernels/rockchip_mla_cpu.py	2026-11-10 06:08:44.558772535 +0800
++++ /home/orangepi/tg-exp-mlaproj/tinygrad/llm/kernels/rockchip_mla_cpu.py	2026-11-10 15:36:53.592843928 +0800
+@@ -90,6 +90,16 @@
+   def value(self,x:Tensor) -> Tensor:return self._run(x,False)
+ 
+ 
++def supported(model) -> int:
++  """Number of MLA blocks whose FP16 tables the CPU projection kernel supports (no preparation)."""
++  from tinygrad.llm.model import MLATransformerBlock
++  blocks=[b for b in getattr(model,'blk',[]) if isinstance(b,MLATransformerBlock)]
++  if not blocks:return 0
++  pairs=[(block.attn_k_b['weight'],block.attn_v_b['weight']) for block in blocks]
++  if any(not _supported(k,v) for k,v in pairs) or sum(w.nbytes() for pair in pairs for w in pair)>256*1024**2:return 0
++  return len(blocks)
++
++
+ def configure(model,enabled:bool=True,*,pool:AttentionPool|None=None,decode_pool:bool=False) -> int:
+   """Prepare supported CPU projections before capture; serial dispatch is the default."""
+   from tinygrad.llm.model import MLATransformerBlock
+@@ -101,7 +111,7 @@
+     if isinstance(getattr(block,'cpu_mla_projections',None),CPUMLAProjections):delattr(block,'cpu_mla_projections')
+   if not enabled or not blocks:return 0
+   pairs=[(block.attn_k_b['weight'],block.attn_v_b['weight']) for block in blocks]
+-  if any(not _supported(k,v) for k,v in pairs) or sum(w.nbytes() for pair in pairs for w in pair)>256*1024**2:return 0
++  if supported(model)!=len(blocks):return 0
+   for block,(key,value) in zip(blocks,pairs):
+     helper=CPUMLAProjections(key,value,pool=pool,decode_pool=decode_pool)
+     helper.prepare()

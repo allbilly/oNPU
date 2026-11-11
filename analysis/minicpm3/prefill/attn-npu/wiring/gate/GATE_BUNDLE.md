@@ -22,8 +22,9 @@ Capture protocol: `capture_logits.py`, JIT=0 eager greedy hook (no native-replay
 ## Inputs / provenance
 - checkpoint: `/home/orangepi/vlm-bench/baseline-20261021/checkpoints/MiniCPM3-4B/MiniCPM3-4B.Q8_0.gguf` (4,331,350,208 B; `ONPU_BENCHMARK_CHECKPOINT_SHA256=a7741eca9cf158d51c7a55da432b0609382b16fe9134aa7e1308f09784f56215`)
 - prompt tokens: `/home/orangepi/vlm-bench/baseline-20261021/main-task-20261023/staged/w8a8-missing-domains-v1/minicpm3-4b.tokens` (646 B, sha256 `045dee778d566ed85cf95ddce32744d9eb847a3167e8e4f7c9ae1a259c865d47`)
-- capture script: `verify/capture_logits.py` sha256 `254eb78f7afae3b7d9e9247b94d2f072e24b3120c86d7bd93f109a4414b54595`
+- capture script: `verify/capture_logits.py` sha256 **`a87ef7d92943d93b4cec02fe5487db27eb91b9a8e198f5eaad5e3d0064dd8599`** (commit `cd25527`; hash lineage `254eb78f…` -> `0d48850d…` -> `a87ef7d9…`)
 - gate script: `verify/quality_harness.py` sha256 `f9d6a3fec6af88c23f317321bbc9af95b48d8d9c95f98371b02364e318e502e9`
+- normalize helper (option-a for a pre-fix reference npz): `verify/normalize_capture.py` sha256 `fd01dfe95bd152805aac650b00ec1f023c86d5338469733cedb27bcd47bec9d0` — requires `rows == 2*tokens` and bit-identical warmup/measured halves; writes the last `--tokens` rows + measured-trial ids; prints input/output sha256; rc 2 if the halves differ (then rerun the arm with `a87ef7d9…`). Command: `python verify/normalize_capture.py --npz <ref.npz> --report <ref.report.json> --tokens 64 --out <ref.norm.npz>`
 - candidate build: the 12-file clean set in `../merged/MANIFEST.md`; the cleaned tree differs from the
   1289.2 ms measured build only by the two behaviour-neutral debug strips
   (`../merged/debug-strip-attn.diff`, `../merged/debug-strip-ops.diff`); Lead confirmation arm pending.
@@ -101,6 +102,39 @@ Three JIT=0 captures (ref + FP16 twice), each a full 128-token prefill + 64 gree
 ~14 GB RSS, run sequentially. If the window is tight, ref + ONE FP16 arm still allows classification
 but skips the determinism check — the verdict would then be labelled
 "NOISE-CONSISTENT (determinism unverified)" per the verifier. Two FP16 captures are preferred.
+
+## Capture-harness fix and CURRENT STATUS (corrected 2026-11-10 17:40)
+**The gate captures have NOT succeeded: there are no `.npz` files on disk yet.** The Lead's attempts
+failed on two argument-form bugs:
+1. `verify/capture_logits.py`'s `BENCH_FLAGS` defaulted to `--warmups 0`, which `benchmark_inference`
+   rejects ("Need prompt, >=2 output tokens, warmup and measured runs, within context"). The verifier
+   fixed this at 17:38 (default `--warmups 1`) — new capture-script hash
+   **`0d48850d7977999828e4eabfcc5dc1167b3402749afefd3dcaded16a9e1a7a56`** (supersedes `254eb78f…`);
+   `quality_harness.py` unchanged `f9d6a3fe…`.
+2. The retry workaround passed `--benchmark-flag --warmups --benchmark-flag 1`, which argparse cannot
+   parse (it needs `--benchmark-flag=--warmups` + `--benchmark-flag=1`, or nothing at all now that the
+   default is fixed). Our `run_gate_captures.sh` no longer passes any warmups workaround (redundant with
+   the fixed default) and is back at its audited hash `169d7df5…`.
+**Second harness bug (found during the retry, fixed):** with a now-valid `--warmups 1`, the greedy hook
+also fires during the **warmup** trial, so the old save path produced a `(2*tokens, vocab)` npz with
+warmup-trial ids. Fixed in `verify/capture_logits.py` commit `cd25527` (keeps only the measured trial's
+last `--tokens` rows and the non-warmup ids; self-tested synthetically): **current capture-script hash
+`a87ef7d92943d93b4cec02fe5487db27eb91b9a8e198f5eaad5e3d0064dd8599`** (supersedes `0d48850d…`).
+Consequence: the Lead's in-flight **reference** arm loaded the previous script, so
+`/tmp/minicpm/gate2/ref_fp32.npz` may carry 128 rows (2×64); acceptable after normalization with
+`verify/normalize_capture.py` (`fd01dfe9…`: bit-identical-halves check, last 64 rows + measured ids,
+sha256s printed; rc 2 -> rerun) or the reference arm is re-run. **The FP16 arms must use `a87ef7d9…`.**
+
+**Action:** re-run/finish the three captures with the current `capture_logits.py` (either the commands
+below or `WINDOW_CLOSED=1 ./run_gate_captures.sh`). Classification is blocked until `ref_fp32.npz`,
+`fp16*.npz` exist (hashed in the log) and the Lead confirms the actual names. Tier-2 debug edits are
+pre-staged and verifier-audited (`tier2/STAGED_TIER2.md`), not applied to the frozen tree.
+## Tier-2 diagnostics (pre-staged, NOT applied)
+`tier2/STAGED_TIER2.md` + `tier2/files/` + `tier2/tier2{a,b}-*.diff` stage the two GREY-contingency
+edits (`ONPU_ATTN_DEBUG_INJECT_RMS` on the FP32 fused attention output; `ONPU_ATTN_FP16_NPU_SKIP_LAYERS`
+single-block CPU fallback). Env-unset = byte-identical to the FINAL set; the frozen tree is untouched.
+Staged hashes: `rockchip_mla_attention.py c0a5b26c…`, `rockchip_mla_npu_attn.py b4317477…` (procedure +
+budget in the tier-2 doc). They are applied only on a Lead/verifier GO after a GREY classification.
 
 ## Binding rule (verifier, accepted)
 Any change to the captured files/env must be reflected in `../merged/MANIFEST.md`; the candidate tree

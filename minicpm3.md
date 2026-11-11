@@ -119,7 +119,7 @@ Roofline at the measured A76 ceiling (2.00 vector-FMLA/cycle, 2.256 GHz, 4 cores
 | kernel | measured | 100 % roofline | headroom |
 |---|---:|---:|---:|
 | MLA projection (124 calls) | **198.8 ms** (78–80 %) | 144.1 | **54.7** |
-| fused attention (62 calls, 62–66 %) | **471.2 ms** | 306.1 | **165.1** |
+| fused attention (62 calls, **33 %**) | **471.2 ms** | **154.3** (causal FMA roof) + 135 irreducible softmax = **289 floor** | **178.6** |
 | combined | 670.0 | 450.2 | **219.8** |
 
 | # | lever | Δ ms | cumulative | vs RKLLM 1410.8 | status |
@@ -141,7 +141,7 @@ Roofline at the measured A76 ceiling (2.00 vector-FMLA/cycle, 2.256 GHz, 4 cores
 | + attention 85 % (row 4) | **1358.0** | −52.8 (clear win) | −48.0 |
 
 **Conclusion of the forecast:** the host levers alone are **arithmetically insufficient** (−68.3 ms
-against 87.6 needed). A win requires attention to move 62 % → ≥70 % of roofline. At −14.6 ms the win
+against 87.6 needed). A win requires attention to move 62 % → ≥70 % of its *attainable floor*. At −14.6 ms the win
 is thinner than the pre-registered rule demands (median Δ < −20 ms **and** sign ≥ 8/9 **and** CI UB < 0),
 so **attention at 85 % is the first configuration that clears it comfortably.** Next action: arm rows
 1+6+7+8 together (all bit-exact and host-side, projected −68 ms) and measure; that establishes whether
@@ -155,7 +155,7 @@ the forecast's optimistic branch is real before any attention research round.
 | 2 | quantize share | `ONPU_PREFILL_QUANT_SHARE` | −14 ms (quantize 562 → 438 calls) |
 | 3 | FFN residual fold (SwiGLU-pack route) | `ONPU_PREFILL_RESIDUAL_FUSE` | −43.7 ms in one window, **−6 ms at paired median** ⇒ single-window A/Bs overstate |
 | 4 | residual fold joins the parked pool | `@shared_program` on `_dequant_residual` | offline −113.8 ms/62 blocks, BITDIFF 0 |
-| 5 | MLA projection k-pair kernel | `ONPU_MLA_PROJ_KPAIR` | **−25.0 ms ABBA** (label −21.7), 63 → 62 %/76 % roofline depends on tile |
+| 5 | MLA projection k-pair kernel | `ONPU_MLA_PROJ_KPAIR` | **−25.0 ms ABBA** (label −21.7); on the scaled projection tile this is one roofline step (~61 % → ~63 %) |
 | 6 | **FP32-prepacked projection weights** | `ONPU_MLA_PROJ_F32W` | label **236.1 → 204.9 ms (−31.2)**, wall **−23.2 ms** adjacent pair; offline after the final rebuild (guard-hoisted `f32w8`) **1.90 → 1.47 ms/call (−21…−24 %)**, 62 → **78–80 %** roofline. uint32-identical (0 of 1,810,432). **Costs +310 MiB RSS** |
 | 7 | (bundle) b1+b2+b4 combined arm | — | 1562.6 ms TTFT, ids 64/64 |
 

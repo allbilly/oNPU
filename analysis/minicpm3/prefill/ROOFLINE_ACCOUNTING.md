@@ -1,3 +1,10 @@
+> **SUPERSEDED IN PART (2026-11-11 late).** The attention roofline in this file used the
+> **non-causal** MAC count (356.5 MMAC/call). The kernel is causal-bounded: true work is
+> 179.65 MMAC/call, so attention runs at **33 %** (not 62–66 %) of its attainable floor with
+> **178.6 ms** of headroom, not ~160–195 ms. Tables below are updated in place; the reasoning that
+> depended on "attention is near its roof" is retracted — see `roofline-correction/README.md` and
+> `PREFILL_FORECAST_CORRECTED.md`.
+
 # Is a bit-exact prefill win possible at all? — roofline accounting (2026-11-11)
 
 Measured facts used below:
@@ -11,7 +18,7 @@ Measured facts used below:
 | kernel | MACs per prefill | measured | 100 %-roofline | efficiency | headroom |
 |---|---:|---:|---:|---:|---:|
 | MLA projection (124 calls, 83.886 MMAC each) | 10.40 GMAC | **236.0 ms** (kpair) | **144.1 ms** | **61 %** | **91.9 ms** |
-| fused MLA attention (62 calls: qk 40×128×128×288 + pv 40×128×128×256 = 356.5 MMAC) | 22.10 GMAC | **465–500 ms** | **306.1 ms** | **62–66 %** | **~160–195 ms** |
+| fused MLA attention (62 calls, **causal**: 179.65 MMAC/call = 11.14 GMAC) | 11.14 GMAC | **465–500 ms** | **154.3 ms FMA roof + 135 ms softmax = 289 floor** | **33 %** | **178.6 ms** |
 | swiglu pack + quantize + dequantize + residuals + copies | — (bandwidth work) | ~250 ms | — | — | unquantified |
 | NPU phase | — | ~465 ms | — | — | vendor at ~780 ms |
 
@@ -80,7 +87,7 @@ k-sweep while the weight vector stays live, i.e. 2 k-steps × 16 accumulators ×
 which is close to the register budget that killed attn6). Expected value: reaching 75 % of roofline
 would save ~29 ms (still +62 behind); 85 % saves ~40 ms (+34 behind); **100 % saves exactly 92 ms
 and lands at −2 ms (parity)**. Therefore even a perfect projection kernel yields parity, not a win;
-adding attention (needs ~160 ms of its own 62 %→100 % jump, which no attempt has moved) is required
+adding attention (needs ~178.6 ms of its own 33 %→floor jump) is required
 for an actual win.
 
 ## Conclusion (the answer to "can oNPU prefill beat RKLLM?")

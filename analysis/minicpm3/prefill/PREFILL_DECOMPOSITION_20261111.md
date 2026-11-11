@@ -39,7 +39,7 @@ count. Sum is the label total; it is additive with the NPU and copy ledgers to �
 
 Reading: **two kernels are 69 % of all host work** — fused attention (471, 48 %) and the MLA
 projection (205, 21 %). After tonight's FP32-weight lever the projection is 204.94 ms = **76 % of
-its 144.1 ms roofline**; attention is 471 ms = **62 % of its 306.1 ms roofline**. Everything
+its 144.1 ms roofline**; attention is 471 ms = **33 % of its 289 ms attainable floor** (see the correction note). Everything
 else (pack, quantize, residual, layout, copies) totals 277 ms and has no ≥30 ms single item.
 
 ## 2. oNPU prefill — NPU ledger (device work, 932 submits / 2802 tasks)
@@ -155,14 +155,19 @@ attention on the NPU plus their CPU softmax). Replaying it means adopting their 
 
 ## 8. What this decomposition implies for the forward plan
 
-- Our host side is 982.5 ms with **two kernels at 69 %**: attention 471 (62 % of roofline) and
+- Our host side is 982.5 ms with **two kernels at 69 %**: attention 471 (33 % of its floor — corrected) and
   projection 205 (76 % after tonight's f32w lever). Everything else is ≤77 ms per item.
 - Their host side is 688 ms and *contains no attention at all* (it is on the NPU).
 - Therefore **bit-exact parity is bounded by removing ~295 ms of host work that structurally
   cannot be removed** without moving attention to the NPU (numerics change).
 - The residual arithmetic: projection at 100 % roofline saves another 60.8 ms (204.9 → 144.1),
   giving ~1444 ms ≈ parity with RKLLM's *median*, still behind its 1410 best. Attention at 100 %
-  would be needed for a real win, and no measured attempt has moved it below 62 %.
+  would be needed for a real win, and no measured attempt has moved it below 62 % of its floor.
+
+> **CORRECTION (2026-11-11 late):** the attention efficiency figure in this document (62 % of a
+> 306.1 ms roofline) used the **non-causal** MAC count. The kernel is causal-bounded: true work is
+> 179.65 MMAC/call, so it runs at **33 % of its attainable floor (289 ms)** and holds **178.6 ms**
+> of headroom. See `roofline-correction/README.md` and `PREFILL_FORECAST_CORRECTED.md`.
 
 Sources: `arms/F32W-ON/profile.jsonl`, `arms/F32W-OFF/profile.jsonl`,
 `~/oNPU/analysis/minicpm3/rkllm-regs/{DISPATCH.md,vendor-timing/VERIFY.md,vendor-timing/*.jsonl}`,

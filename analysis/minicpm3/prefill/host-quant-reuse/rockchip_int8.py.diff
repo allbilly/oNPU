@@ -1,0 +1,84 @@
+--- /home/orangepi/tg-exp-stream/tinygrad/llm/kernels/rockchip_int8.py	2026-11-10 13:34:28.593060446 +0800
++++ tinygrad/llm/kernels/rockchip_int8.py	2026-11-10 14:50:22.009861293 +0800
+@@ -15,6 +15,40 @@
+ if TYPE_CHECKING:
+   from tinygrad.llm.kernels.rockchip_pool import AttentionPool
+ 
++# Prefill can quantize the SAME activation tile more than once with identical parameters:
++# the MLA q_a and kv_a projections both consume the attn_norm output with k=padded_depth(2560),
++# so their two quantize launches per 64-row tile produce byte-identical payloads and scales
++# (2 redundant launches per block x 62 blocks). This opt-in memoizes the quantize result for
++# one forward pass and shares the payload upload, which cannot change any value: the second
++# consumer reads exactly the bytes the first consumer wrote.
++ONPU_PREFILL_QUANT_REUSE = ContextVar('ONPU_PREFILL_QUANT_REUSE',0)
++_quantize_reuse:dict[tuple,tuple[Tensor,Tensor]] = {}
++_payload_upload_reuse:dict[tuple,Tensor] = {}
++
++
++def clear_quantize_reuse() -> None:
++  """Drop the per-forward memo. Called once per captured forward/token."""
++  _quantize_reuse.clear()
++  _payload_upload_reuse.clear()
++
++
++def _reuse_key(x:Tensor, padded:int, sdk_prefill:bool) -> tuple|None:
++  """Identity of a CPU activation tile, safe against same-shape buffer reuse.
++
++  `UOp.key` alone is not unique across different buffers (its Ops.BUFFER arg stringifies
++  without an identity), so the storage Buffer object itself is part of the key; holding it
++  also keeps the allocation alive for the lifetime of the memo.
++  """
++  if not ONPU_PREFILL_QUANT_REUSE or x.device!='CPU' or x.dtype is not dtypes.float:return None
++  rows = x.shape[0]
++  if not isinstance(rows,int) or not 1<=rows<=128:return None
++  base = x.uop.base
++  # A materialized tensor is BUFFER, or AFTER(BUFFER, kernel) for a custom-kernel output.
++  while base.op is Ops.AFTER:base = base.src[0].base
++  if base.op is not Ops.BUFFER:return None
++  return (base.buffer, base.arg, x.uop.key, padded, sdk_prefill)
++
++
+ ONPU_INT8_GROUPED_GATE_UP = ContextVar('ONPU_INT8_GROUPED_GATE_UP',0)
+ ONPU_GROUPED_DECODE_DOWN = ContextVar('ONPU_GROUPED_DECODE_DOWN',0)
+ ONPU_INT8_REUSE_ACTIVATION = ContextVar('ONPU_INT8_REUSE_ACTIVATION',0)
+@@ -131,6 +165,8 @@
+   assert isinstance(rows,int) and isinstance(depth,int)
+   if not 1<=rows<=24576 or not 1<=depth<=padded or not supported_depth(padded): raise ValueError('Unsupported INT8 quantization geometry')
+   if type(sdk_prefill) is not bool:raise ValueError('SDK INT8 quantization layout must be a bool')
++  reuse_key = None if weight else _reuse_key(x,padded,sdk_prefill)
++  if reuse_key is not None and (hit:=_quantize_reuse.get(reuse_key)) is not None:return hit
+   from tinygrad.llm.kernels.rockchip_hadamard import enabled,quantize as hadamard_quantize
+   if type(weight) is not bool:raise ValueError('Weight quantization selection must be a bool')
+   if enabled(depth):
+@@ -141,7 +177,9 @@
+     if (fused:=try_quantize(x,padded,sdk_prefill=sdk_prefill)) is not None:return fused
+   result = Tensor.empty(round_up(rows*4,64)+rows*padded,device='CPU',dtype=dtypes.uint8).custom_kernel(
+     x.float().contiguous(),Tensor.empty(rows,device='CPU',dtype=dtypes.float),fxn=lambda o,a,s:_quantize(o,a,s,rows,depth,padded,sdk_prefill))
+-  return result[0],result[2]
++  shared = (result[0],result[2])
++  if reuse_key is not None:_quantize_reuse[reuse_key] = shared
++  return shared
+ 
+ 
+ @functools.cache
+@@ -279,7 +317,19 @@
+   # core count so the scheduling difference can be A/B'd.
+   cores = int(getenv('ONPU_INT8_DECODE_CORES',0)) or 3
+   if cores not in (1,3): raise ValueError('INT8 core count must be 1 or 3')
+-  result = Tensor.empty(rows*n,device=weight.device,dtype=dtypes.int32).custom_kernel(payload.to(weight.device),weight,
++  if ONPU_PREFILL_QUANT_REUSE:
++    # One upload per (payload buffer, device) per forward: several projections can consume
++    # the same quantized activation (MLA q_a+kv_a, and wide gate/up tiles). A byte copy is
++    # idempotent, so sharing it cannot change any value; dropped by clear_quantize_reuse().
++    base = payload.uop.base
++    while base.op is Ops.AFTER:base = base.src[0].base
++    upload_key = (base.buffer, weight.device) if base.op is Ops.BUFFER else None
++    payload_device = _payload_upload_reuse.get(upload_key) if upload_key is not None else None
++    if payload_device is None:
++      payload_device = payload.to(weight.device)
++      if upload_key is not None:_payload_upload_reuse[upload_key] = payload_device
++  else: payload_device = payload.to(weight.device)
++  result = Tensor.empty(rows*n,device=weight.device,dtype=dtypes.int32).custom_kernel(payload_device,weight,
+     fxn=lambda o,a,b:_matmul(o,a,b,rows,n,k,column_offset,cores,sdk_prefill,payload_offset or 0))[0]
+   return result.to('CPU') if cpu_output else result
+ 

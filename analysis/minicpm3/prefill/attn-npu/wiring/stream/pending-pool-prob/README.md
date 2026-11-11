@@ -45,7 +45,8 @@ baseline 1695-1749 and RKLLM in-session 1467-1524. Clean paired exclusive re-run
    - `test_softmax_pack_pool_dispatch_error_falls_back`: fake dispatch address returning a
      nonzero code (compiled stub) -> serial fallback, identical fp16 bits;
    - `test_softmax_pack_large_magnitude_byte_exact` + exp2-guard grid: the NaN regime is covered;
-   - `ONPU_MLA_NPU_PACK_CHECK=1` finite smoke on the pool path.
+   - `ONPU_MLA_NPU_PACK_CHECK=1` finite smoke on the pool path (eager calls only: the check
+     calls `out.numpy()` and is rejected inside a TinyJit/native-replay capture).
 3. Bench with the pool active: expect prob <= ~0.9 ms/call in-graph after the hardware
    measurement; the in-graph number of record is the Lead's.
 

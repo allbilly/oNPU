@@ -1,0 +1,33 @@
+--- a/tinygrad/llm/kernels/rockchip_mla_attention.py
++++ b/tinygrad/llm/kernels/rockchip_mla_attention.py
+@@ -130,6 +130,21 @@
+     raise ValueError('Invalid CPU MLA position or row bounds')
+ 
+ 
++def _debug_inject_rms(t:Tensor) -> Tensor:
++  """TIER-2a DIAGNOSTIC ONLY (off by default; byte-identical when off). Adds a deterministic
++  N(0, ONPU_ATTN_DEBUG_INJECT_RMS) perturbation to the FP32 CPU attention context, for the
++  noise-injection calibration in verify/QUALIFICATION.md v2 §3.3 (T2a). The field is drawn from
++  numpy's default_rng with a fixed seed (independent of timing/order), so captures are reproducible;
++  no-op if unset or 0. Only injects into the concrete-shape fused output."""
++  rms=float(getenv('ONPU_ATTN_DEBUG_INJECT_RMS','0') or 0)
++  if rms<=0.0:return t
++  heads,capacity,values=t.shape[1],t.shape[2],t.shape[-1]
++  if not all(isinstance(n,int) for n in (heads,capacity,values)):return t
++  import numpy as np
++  noise=np.asarray(np.random.default_rng(20261110).standard_normal((1,heads,capacity,values)),
++                   dtype=np.float32)*rms
++  return t+Tensor(noise,device='CPU',dtype=dtypes.float)
++
+ class MLAAttention:
+   def __init__(self, heads:int, context:int, width:int, values:int, scale:float, pool:AttentionPool|None=None):
+     if (not all(type(n) is int for n in (heads,context,width,values)) or not 1<=heads<=128 or not 1<=context<=1024
+@@ -227,7 +242,7 @@
+       full=out.custom_kernel(dense,dense_rope,cache,position,count,fxn=lambda o,a,r,k,s,n:_fused_program(
+         o,a,r,k,s,n,self.heads,capacity,self.context,self.width,rope_width,self.values,stride,self.scale,address,
+         self.causal_work,head_block,True))[0]
+-    return mark_zero_tail(full[:,:,:rows,:],full,'mla_fused_attn')
++    return mark_zero_tail(_debug_inject_rms(full)[:,:,:rows,:],full,'mla_fused_attn')  # TIER-2a diagnostic (no-op unless ONPU_ATTN_DEBUG_INJECT_RMS)
+ 
+   def softmax(self, scores:Tensor, start:int|UOp) -> Tensor:
+     if not self.fused_softmax or self.heads!=40 or self.context!=512 or self.width!=288 or self.values!=256:

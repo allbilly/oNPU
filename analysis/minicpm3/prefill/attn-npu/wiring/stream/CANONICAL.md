@@ -39,14 +39,17 @@ Unified diffs vs base: `tinygrad_*.diff`, `test_runtime_*.diff` (new files diff 
   `mutated ∩ weight_guards` net for all row-major plans (ABI 8/9/10). Safe for this arm:
   ABI-9 expansion weights are configure-time packed and finite-checked once in
   `RockchipMatmul.__call__`, and neither weight buffer is written by the captured graph;
-  ABI-10 rhs comes from the trusted pack kernels (PACK_CHECK + quality gate compensate).
+  ABI-10 rhs comes from the trusted pack kernels (offline finite tests + post-hoc
+  `np.isfinite(logits)` + quality gate compensate; `ONPU_MLA_NPU_PACK_CHECK` is eager-only and
+  must not be enabled in captured runs because it calls `out.numpy()`, rejected in-graph).
 
-## Mint decision (npu-fuse manifest v3)
+## Mint decision (npu-fuse manifest v4: FINAL, NO-SWAP)
 
 The 12-file minted set pins the frozen measured-build test file `f457bf81…` (8461 B) so the
-mint stays byte-identical to the tree that measured 1289.2 ms. The canonical updated tests
-`fcd7b06a…` above are carried only after the post-window pytest log (`logs/tests.log`) exists
-and the Lead approves the swap; runtime code does not depend on the test file either way.
+mint stays byte-identical to the tree that measured 1289.2/1305.4/1319.7 ms. The canonical
+updated tests `fcd7b06a…` above are DEFERRED and will NOT be swapped in: the Lead froze the
+12 hashes, so a swap would need re-approval + re-audit. The post-window binding log
+(`logs/tests.log`, see Validation status) exists for delivery completeness only.
 Measured clean candidate: TTFT 1289.2 ms (CLEAN-C1 trial 3, 1180 prefill submits), baseline
 1695-1749, RKLLM in-session 1467.5/1524.4.
 
@@ -54,13 +57,12 @@ Measured clean candidate: TTFT 1289.2 ms (CLEAN-C1 trial 3, 1180 prefill submits
 
 - npu-fuse (frozen-tree integration): **20/20 CPU tests pass**, pool dispatch 24/24 calls,
   serial-vs-pool prob byte-identical.
-- stream-diag independent re-run: pending the Lead's "window closed"; exact command:
-  `DEV=CPU ROCKCHIP_TEST=0 OPENBLAS_NUM_THREADS=1 PYTHONPATH=/home/orangepi/tg-exp-mlaproj \
-   /home/orangepi/tinygrad/.venv/bin/python -m pytest -q -n2 \
-   test/runtime/test_rockchip_mla_npu_pack.py test/runtime/test_rockchip_grouped.py \
-   test/runtime/test_rockchip_dynamic.py test/models/test_mla_npu_projection_prefill.py`
-  then `test/runtime/bench_rockchip_mla_npu_pack.py` (serial-only; pool effect is measured
-  in-graph by the hardware arm). Log will be `logs/tests.log`.
+- **Binding validation log**: `logs/tests.log` (script run by the verifier at 18:08 after the
+  window closed, `WINDOW_CLOSED=1`): **41 passed, 5 skipped, 23 subtests passed in 9.88 s,
+  pytest_rc 0**, tree_digest `1849f8c9d3a28f711800244a5c3c3694272daba1f8f8c7a9e5e5c323b25cfb26`,
+  test_sha256 `fcd7b06a...` (16637 B), host pack bench 3.859 ms/layer. The log self-binds the
+  exact command, per-file hashes and rc. Mint is NO-SWAP (Lead decision): frozen
+  `f457bf81...` stays; this log is delivery-completeness evidence only.
 - Hardware (Lead): arm ATTN2-2r TTFT 1543.5 ms, 1180 prefill submits, label sum 1531.098;
   pooled softmax pack 338.3 -> 87.34 ms; clean candidate TTFT 1289.2 ms (CLEAN-C1 trial 3,
   1180 submits; contended preliminary 1310.8 discarded). No numbers above are stream-diag's

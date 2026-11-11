@@ -1,0 +1,32 @@
+--- /home/orangepi/tg-exp-stream/tinygrad/llm/kernels/rockchip_mla_projections.py	2026-11-06 13:41:39.455236834 +0800
++++ /home/orangepi/tg-exp-mlaproj/tinygrad/llm/kernels/rockchip_mla_projections.py	2026-11-10 15:43:44.350732403 +0800
+@@ -2,6 +2,10 @@
+ from __future__ import annotations
+ from typing import Callable
+ from tinygrad import Tensor,dtypes
++from tinygrad.helpers import ContextVar
++
++# Opt-out for the static row-major grouped FP16 ABI (default ON when the NPU MLA path is used).
++ONPU_MLA_NPU_PROJECTION_ROW_MAJOR = ContextVar('ONPU_MLA_NPU_PROJECTION_ROW_MAJOR',1)
+ 
+ 
+ class MLAProjections:
+@@ -59,7 +63,17 @@
+       scale=scales[selected] if scales is not None else None
+       if scale is None:raise RuntimeError('Prepare INT8 MLA scales before capture')
+       result=matmul(dense,prepared,scale,columns,residual=self.precision=='int8_residual')
+-    else:result=grouped_matmul(dense,prepared,columns)
++    else:
++      # The row-major FP16 grouped ABI consumes the activation as a plain contiguous
++      # (groups, rows, depth) buffer and returns a row-major (groups, rows, columns)
++      # buffer: no (k//8,8) payload interleave, no output unpack chain, and one task
++      # per group (rows<=128 for k<=512) so each weight slice streams once. Fall back
++      # to the standard blocked ABI when the geometry is outside the qualified range.
++      result=None
++      if ONPU_MLA_NPU_PROJECTION_ROW_MAJOR and weight.shape[-1]<=512 and columns<=512:
++        try:result=grouped_matmul(dense,prepared,columns,cores=3,row_major=True)
++        except ValueError:result=None
++      if result is None:result=grouped_matmul(dense,prepared,columns)
+     return result.reshape(1,self.heads,capacity,columns)[:,:,:rows]
+ 
+   def query(self,x:Tensor) -> Tensor:return self._run(x,True)

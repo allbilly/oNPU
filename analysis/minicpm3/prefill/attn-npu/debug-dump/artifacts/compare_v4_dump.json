@@ -1,0 +1,296 @@
+{
+  "blocks": [
+    {
+      "block": 0,
+      "decisive": false,
+      "flags": [
+        "missing k_nope/ref_k_nope",
+        "missing v_exp/ref_v_exp",
+        "missing scores/ref_scores",
+        "missing prob/ref_prob",
+        "missing ctx/ref_ctx_heads",
+        "missing ctx_npu/ref_ctx",
+        "ctx dumps missing (ctx_npu/ref_ctx)"
+      ],
+      "prob_vs_softmax_max_abs_by_row": [
+        {
+          "max_abs": 0.000244140625,
+          "row": 106
+        },
+        {
+          "max_abs": 0.0002440810203552246,
+          "row": 97
+        },
+        {
+          "max_abs": 0.00024402141571044922,
+          "row": 71
+        },
+        {
+          "max_abs": 0.00024396181106567383,
+          "row": 63
+        },
+        {
+          "max_abs": 0.00024396181106567383,
+          "row": 107
+        }
+      ],
+      "stages": {
+        "ctx_vs_prob_va_recompute": {
+          "max_abs": 4.76837158203125e-07,
+          "max_rel": 7.059427941021656e-07,
+          "ref_rms": 0.3245244662602659,
+          "rms": 7.715546806507593e-09,
+          "rms_ratio": 2.377493104116159e-08,
+          "rms_rel": 1.9989430914384166e-08
+        },
+        "prob_vs_exact_softmax_fp16_round": {
+          "max_abs": 0.0,
+          "max_rel": 0.0,
+          "ref_rms": 0.08231488124279679,
+          "rms": 0.0,
+          "rms_ratio": 0.0,
+          "rms_rel": 0.0
+        },
+        "prob_vs_exact_softmax_of_npu_scores": {
+          "max_abs": 0.000244140625,
+          "max_rel": 0.00048128101695925113,
+          "ref_rms": 0.0823147283777434,
+          "rms": 1.0157450758878568e-05,
+          "rms_ratio": 0.00012339773159750816,
+          "rms_rel": 2.141369895098759e-05
+        },
+        "scores_vs_qa_ka_recompute": {
+          "max_abs": 0.0009765625,
+          "max_rel": 4.9968691647011145e-06,
+          "ref_rms": 2080.312633010454,
+          "rms": 9.97095703937489e-05,
+          "rms_ratio": 4.793008935847184e-08,
+          "rms_rel": 8.54398732269308e-08
+        }
+      },
+      "verdict": "HEALTHY"
+    },
+    {
+      "block": 1,
+      "decisive": false,
+      "flags": [
+        "missing k_nope/ref_k_nope",
+        "missing v_exp/ref_v_exp",
+        "missing scores/ref_scores",
+        "missing prob/ref_prob",
+        "missing ctx/ref_ctx_heads",
+        "missing ctx_npu/ref_ctx",
+        "ctx dumps missing (ctx_npu/ref_ctx)"
+      ],
+      "prob_vs_softmax_max_abs_by_row": [
+        {
+          "max_abs": 0.00024390220642089844,
+          "row": 44
+        },
+        {
+          "max_abs": 0.00024366378784179688,
+          "row": 2
+        },
+        {
+          "max_abs": 0.00024336576461791992,
+          "row": 5
+        },
+        {
+          "max_abs": 0.0002428293228149414,
+          "row": 79
+        },
+        {
+          "max_abs": 0.0002428293228149414,
+          "row": 28
+        }
+      ],
+      "stages": {
+        "ctx_vs_prob_va_recompute": {
+          "max_abs": 4.76837158203125e-07,
+          "max_rel": 4.638987182839859e-06,
+          "ref_rms": 0.29361134482404894,
+          "rms": 1.1034882295894858e-08,
+          "rms_ratio": 3.75832967302666e-08,
+          "rms_rel": 6.81135544621065e-08
+        },
+        "prob_vs_exact_softmax_fp16_round": {
+          "max_abs": 0.0,
+          "max_rel": 0.0,
+          "ref_rms": 0.04066044292716133,
+          "rms": 0.0,
+          "rms_ratio": 0.0,
+          "rms_rel": 0.0
+        },
+        "prob_vs_exact_softmax_of_npu_scores": {
+          "max_abs": 0.00024390220642089844,
+          "max_rel": 0.0004873283895119305,
+          "ref_rms": 0.04066050477822754,
+          "rms": 7.198788014148055e-06,
+          "rms_ratio": 0.000177046203764858,
+          "rms_rel": 0.00013013825562918334
+        },
+        "scores_vs_qa_ka_recompute": {
+          "max_abs": 3.0517578125e-05,
+          "max_rel": 8.446729157123852e-06,
+          "ref_rms": 52.92401679985286,
+          "rms": 2.331345514887142e-06,
+          "rms_ratio": 4.40508044524244e-08,
+          "rms_rel": 1.16073703560084e-07
+        }
+      },
+      "verdict": "HEALTHY"
+    },
+    {
+      "block": 61,
+      "decisive": false,
+      "flags": [
+        "missing k_nope/ref_k_nope",
+        "missing v_exp/ref_v_exp",
+        "missing scores/ref_scores",
+        "missing prob/ref_prob",
+        "missing ctx/ref_ctx_heads",
+        "missing ctx_npu/ref_ctx",
+        "ctx dumps missing (ctx_npu/ref_ctx)"
+      ],
+      "prob_vs_softmax_max_abs_by_row": [
+        {
+          "max_abs": 0.000244140625,
+          "row": 83
+        },
+        {
+          "max_abs": 0.0002440810203552246,
+          "row": 107
+        },
+        {
+          "max_abs": 0.00024402141571044922,
+          "row": 89
+        },
+        {
+          "max_abs": 0.00024396181106567383,
+          "row": 28
+        },
+        {
+          "max_abs": 0.00024396181106567383,
+          "row": 27
+        }
+      ],
+      "stages": {
+        "ctx_vs_prob_va_recompute": {
+          "max_abs": 4.76837158203125e-07,
+          "max_rel": 6.3682335908788835e-06,
+          "ref_rms": 0.4369070562437945,
+          "rms": 1.677364238500178e-08,
+          "rms_ratio": 3.8391786411529305e-08,
+          "rms_rel": 9.729524668558759e-08
+        },
+        "prob_vs_exact_softmax_fp16_round": {
+          "max_abs": 0.0,
+          "max_rel": 0.0,
+          "ref_rms": 0.06574497671266546,
+          "rms": 0.0,
+          "rms_ratio": 0.0,
+          "rms_rel": 0.0
+        },
+        "prob_vs_exact_softmax_of_npu_scores": {
+          "max_abs": 0.000244140625,
+          "max_rel": 0.00048625481205792783,
+          "ref_rms": 0.06574520543230239,
+          "rms": 1.1450371596962999e-05,
+          "rms_ratio": 0.00017416283851684678,
+          "rms_rel": 0.00011231448812379506
+        },
+        "scores_vs_qa_ka_recompute": {
+          "max_abs": 3.0517578125e-05,
+          "max_rel": 1.1083066724911302e-05,
+          "ref_rms": 44.23398464033982,
+          "rms": 1.9546941187049797e-06,
+          "rms_ratio": 4.418987198639953e-08,
+          "rms_rel": 1.6957718969712072e-07
+        }
+      },
+      "verdict": "HEALTHY"
+    }
+  ],
+  "cross_block": {
+    "blocks": [
+      {
+        "block": 0,
+        "ctx_max_abs": null,
+        "ctx_per_head_max_ratio": null,
+        "ctx_per_head_median_ratio": null,
+        "ctx_per_row_max_ratio": null,
+        "ctx_per_row_median_ratio": null,
+        "ctx_ref_rms": null,
+        "ctx_rms": null,
+        "ctx_rms_ratio": null,
+        "flags": [
+          "missing k_nope/ref_k_nope",
+          "missing v_exp/ref_v_exp",
+          "missing scores/ref_scores",
+          "missing prob/ref_prob",
+          "missing ctx/ref_ctx_heads",
+          "missing ctx_npu/ref_ctx",
+          "ctx dumps missing (ctx_npu/ref_ctx)"
+        ],
+        "k_nope_max_abs": null,
+        "prob_vs_softmax_max_abs": 0.000244140625,
+        "scores_max_abs": null,
+        "v_exp_max_abs": null,
+        "verdict": "HEALTHY"
+      },
+      {
+        "block": 1,
+        "ctx_max_abs": null,
+        "ctx_per_head_max_ratio": null,
+        "ctx_per_head_median_ratio": null,
+        "ctx_per_row_max_ratio": null,
+        "ctx_per_row_median_ratio": null,
+        "ctx_ref_rms": null,
+        "ctx_rms": null,
+        "ctx_rms_ratio": null,
+        "flags": [
+          "missing k_nope/ref_k_nope",
+          "missing v_exp/ref_v_exp",
+          "missing scores/ref_scores",
+          "missing prob/ref_prob",
+          "missing ctx/ref_ctx_heads",
+          "missing ctx_npu/ref_ctx",
+          "ctx dumps missing (ctx_npu/ref_ctx)"
+        ],
+        "k_nope_max_abs": null,
+        "prob_vs_softmax_max_abs": 0.00024390220642089844,
+        "scores_max_abs": null,
+        "v_exp_max_abs": null,
+        "verdict": "HEALTHY"
+      },
+      {
+        "block": 61,
+        "ctx_max_abs": null,
+        "ctx_per_head_max_ratio": null,
+        "ctx_per_head_median_ratio": null,
+        "ctx_per_row_max_ratio": null,
+        "ctx_per_row_median_ratio": null,
+        "ctx_ref_rms": null,
+        "ctx_rms": null,
+        "ctx_rms_ratio": null,
+        "flags": [
+          "missing k_nope/ref_k_nope",
+          "missing v_exp/ref_v_exp",
+          "missing scores/ref_scores",
+          "missing prob/ref_prob",
+          "missing ctx/ref_ctx_heads",
+          "missing ctx_npu/ref_ctx",
+          "ctx dumps missing (ctx_npu/ref_ctx)"
+        ],
+        "k_nope_max_abs": null,
+        "prob_vs_softmax_max_abs": 0.000244140625,
+        "scores_max_abs": null,
+        "v_exp_max_abs": null,
+        "verdict": "HEALTHY"
+      }
+    ],
+    "rationale": []
+  },
+  "dir": "/tmp/minicpm3-attn-dump-v4",
+  "verdict": "HEALTHY"
+}

@@ -1,6 +1,6 @@
 {
   "schema": "mla-npu-attention-merged-patch-set-v2",
-  "status": "MEASURED (clean candidate 1289.2 ms TTFT) - cleaned tree (debug blocks stripped) is the deliverable; Lead runs one confirmation arm on it. Measured-build hashes differ from the final set only for the two debug-stripped files (see debug_strip).",
+  "status": "FINAL - hardware-verified on the cleaned tree (confirmation arm reproduced the measured build; debug strip behaviour-neutral). 12-file set hash-locked and untouched after the verifier audit.",
   "trees": {
     "final_clean_tree": "/home/orangepi/tg-exp-attnnpu",
     "canonical_stream_half": "/home/orangepi/tg-exp-mlaproj",
@@ -14,8 +14,8 @@
     "ops_rockchip.py /tmp/findbg.txt instrumentation"
   ],
   "measurements": {
-    "candidate_clean_ttft_ms": 1289.2,
-    "candidate_clean_note": "median of 1 trial, uncontended exclusive window; label sum 1282.8 in the identical previous run; preliminary contented run was 1310.8",
+    "candidate_clean_ttft_ms": 1305.37,
+    "candidate_clean_note": "FINAL cleaned-tree confirmation set: 1289.2 / 1305.4 / 1319.7 ms across three clean runs, median 1305.4; decode 6.020-6.021 tok/s unchanged; ids [1544, 59324] stable across the cleaned-tree arms. The debug strip is behaviour-neutral (hardware-verified).",
     "decode_tps": "6.020 (CLEAN-C1; unchanged)",
     "baseline_ttft_ms_session": "1695-1749 (oNPU A2 this session)",
     "rkllm_ttft_ms_in_session": [
@@ -38,7 +38,24 @@
     "candidate_clean_artifact": "analysis/minicpm3/prefill/arms/CLEAN-C1/ (trial 3 non-warmup: TTFT 1289.2095 ms, decode 6.0199 tok/s, prefill_submits 1180, ids [1544,59324])",
     "candidate_first_arm_artifact": "analysis/minicpm3/prefill/arms/ATTN2-2r/ (trial 3: TTFT 1543.4619 ms)",
     "contented_preliminary_artifact": "analysis/minicpm3/prefill/arms/ATTN2-2s (1310.8 ms; overlapped by disclosed contention - discard for the record)",
-    "non_native_2q_artifact": "analysis/minicpm3/prefill/arms/ATTN2-2q/ (trial 3 non-warmup: TTFT 2548.1535 ms, prefill_submits 1182, ids [1544,59324]; replay row-major exemption absent -> JIT fallback, regression vs 1695-1749 baseline)"
+    "non_native_2q_artifact": "analysis/minicpm3/prefill/arms/ATTN2-2q/ (trial 3: TTFT 2548.1535 ms, prefill_submits 1182, ids [1544,59324]; replay row-major exemption absent -> JIT fallback, regression; retained as proof the replay/ops/rockchip 3-file set is hard for the win)",
+    "candidate_clean_replicates": [
+      {
+        "ttft_ms": 1289.2095,
+        "artifact": "analysis/minicpm3/prefill/arms/CLEAN-C1/ (trial 3)"
+      },
+      {
+        "ttft_ms": 1305.37,
+        "artifact": "analysis/minicpm3/prefill/arms/CLEANED-CONFIRM/ (trial 3; confirmation arm on the FINAL clean tree)"
+      },
+      {
+        "ttft_ms": 1319.6836,
+        "artifact": "analysis/minicpm3/prefill/arms/PAIRED-C2/ (trial 3)"
+      }
+    ],
+    "candidate_clean_median_ms": 1305.37,
+    "rkllm_in_session_note": "same-session RKLLM warm 1467.5 / 1524.4 ms (recorded reference 1461.6); oNPU baseline this session 1695-1749 ms",
+    "delta_note": "candidate 1305.4 ms vs RKLLM 1467.5/1524.4 ms -> -162 to -219 ms against warm RKLLM; vs the recorded 1461.6 ms reference -> ~-156 ms. Prefill flips from ~-13% to ~+12% faster than RKLLM."
   },
   "dependency_structure": {
     "hard_to_run": "rockchip_mla_npu_pack.{py,c} - the hook imports it (ImportError otherwise)",
@@ -87,7 +104,8 @@
         "removed": "/tmp/findbg.txt instrumentation in the finite-activation error path (error message restored to the canonical clean form)",
         "diff": "../merged/debug-strip-ops.diff"
       }
-    ]
+    ],
+    "hardware_verified": "CLEANED-CONFIRM trial 3 = 1305.37 ms (vs 1289.2 / 1319.7 clean set) with identical ids [1544,59324] - the debug strip is behaviour-neutral on hardware."
   },
   "evidence": {
     "cpu_tests": "20/20 frozen-tree tests pass (npu-fuse integration: pool-vs-serial byte-exact, pool dispatch 24/24); cleaned files py_compile+ruff clean; full suite re-run on the cleaned tree pending window close",
@@ -198,12 +216,18 @@
   "test_file_decision": {
     "minted": "frozen measured-build test/runtime/test_rockchip_mla_npu_pack.py f457bf81d0c95b4962e79f7bffa1e016ecc973be63b5f19c05c232d86f156f05 (8461 B)",
     "updated_canonical": "fcd7b06a8f43934c2643c2601cab6b89d7a6e92af12b775d3078a7df84105620 (16637 B; stream-diag, supersedes 8fe7423b 11555 B; independently verified present in /home/orangepi/tg-exp-mlaproj and wiring/stream/files)",
-    "decision": "DEFERRED - the minted set keeps the frozen test file to stay byte-identical to the measured build (Lead instruction); the updated canonical tests are carried only after stream-diag posts its post-window pytest log AND the Lead approves (runtime code does not depend on the test file). Verifier logs cover the older 8fe7423b snapshot and do not justify fcd7b06a yet.",
+    "decision": "FINAL (Lead froze the manifest 2026-11-10 evening): NO SWAP - the mint keeps the frozen measured-build test file f457bf81. stream-diag canonical updated tests fcd7b06a remain deferred; their post-window canonical validation log (if it lands) is delivery-completeness evidence only, not a mint change. Swapping the test file would change the frozen 12-file set and require Lead re-approval + verifier re-audit.",
     "discrepancy_note": "6a269b50 (16,550 B) was pinned transiently in the pre-v3 (17:21) MANIFEST table row and superseded by v3 before any mint; never shipped. All staged locations now: f457bf81 (frozen tree, minted), fcd7b06a (canonical tree tg-exp-mlaproj + stream delivery, deferred)."
   },
   "gate_bundle": {
     "path": "wiring/gate/{GATE_BUNDLE.md,run_gate_captures.sh}",
     "status": "staged for post-window captures (verifier QUALIFICATION \u00a73.6): FP32 ref arm + FP16 cleaned arm x2 (determinism), PACK_CHECK on first FP16 capture only, then quality_harness.py --logits --v2 --repeat",
     "inputs": "checkpoint a7741eca...; prompt tokens sha256 045dee77...; capture_logits.py 254eb78f...; quality_harness.py f9d6a3fe..."
+  },
+  "gate_status": {
+    "capture_execution": "ATTEMPTED, NOT EXECUTED SUCCESSFULLY (corrected 2026-11-10 17:40): no npz on disk. Two capture-harness arg-form bugs blocked it: (i) capture_logits.py default --warmups 0 rejected by benchmark_inference -> verifier fixed at 17:38, new capture_logits.py sha256 0d48850d7977999828e4eabfcc5dc1167b3402749afefd3dcaded16a9e1a7a56; (ii) retry workaround --benchmark-flag --warmups --benchmark-flag 1 is unparseable -> our gate script no longer passes a warmups workaround (back at audited hash 169d7df5...). Retry required with the fixed script; classification and tier-2 are blocked until ref_fp32.npz + fp16.npz + fp16b.npz exist.",
+    "capture_harness_bug": "TWO bugs, both fixed in verify/capture_logits.py: (i) default --warmups 0 rejected by benchmark_inference -> fixed at 17:38 (0d48850d...); (ii) the greedy hook also fired during the warmup trial, so the save path produced a 2*tokens-row npz with warmup ids -> fixed in commit cd25527, current capture_logits.py sha256 a87ef7d92943d93b4cec02fe5487db27eb91b9a8e198f5eaad5e3d0064dd8599 (lineage 254eb78f -> 0d48850d -> a87ef7d9); quality_harness.py unchanged f9d6a3fe... In-flight reference arm used the previous script -> its npz may be 128 rows; normalization (verify warmup/measured halves bit-identical, keep last 64 rows + measured ids, document) or rerun; FP16 arms must use a87ef7d9....",
+    "criterion": "pre-registered v2 (verify/QUALIFICATION.md \u00a73, commit c389d2e/2ee5846): BUG / NOISE-CONSISTENT / GREY, D1 determinism, D3 m[0], held-out prompts, then new-reference-fp16-attn.json for the --ids-ref soak",
+    "reference_npz_normalization": "option (a) for a pre-fix reference npz: verify/normalize_capture.py sha256 fd01dfe9bd152805aac650b00ec1f023c86d5338469733cedb27bcd47bec9d0 (requires rows==2*tokens and bit-identical warmup/measured halves; keeps last --tokens rows + measured-trial ids; prints input/output sha256; rc 2 -> rerun). Command: normalize_capture.py --npz <ref.npz> --report <ref.report.json> --tokens 64 --out <ref.norm.npz>. FP16 arms must use capture_logits.py a87ef7d9... (their npz is 64 rows automatically)."
   }
 }

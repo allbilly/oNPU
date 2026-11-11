@@ -121,7 +121,7 @@ Roofline at the measured A76 ceiling (2.00 vector-FMLA/cycle, 2.256 GHz, 4 cores
 | kernel | measured now | 100 % roofline | headroom |
 |---|---:|---:|---:|
 | MLA projection (124 calls) | **198.8 ms** (f32w, 78–80 %) | 144.1 | **54.7** |
-| fused attention (62 calls, 62–66 %) | **471.2 ms** | 306.1 | **165.1** |
+| fused attention (62 calls, **33 %**) | **471.2 ms** | **289** (154.3 causal FMA roof + 135 softmax) | **178.6** |
 | **combined** | 670.0 | 450.2 | **219.8** |
 
 | # | lever | mechanism | Δ ms | cumulative oNPU | vs RKLLM 1410.8 | evidence status |
@@ -131,7 +131,7 @@ Roofline at the measured A76 ceiling (2.00 vector-FMLA/cycle, 2.256 GHz, 4 cores
 | 2 | projection → 100 % | theoretical floor (144.1 ms) | −54.7 | 1443.7 | +32.9 | **no kernel on this box has ever hit 100 %** |
 | 3 | attention → 70 % roofline | issue-slot work at fixed 16 accumulators (the only untried family) | **−33.9** | 1464.5 | +53.7 | projected; **10 measured attempts** to move attention past 66 % all failed |
 | 4 | attention → 85 % | + grouped-K weight-stationary tile | −111.1 | 1357.3 | **−53.5 ✅ WIN** | projected; no supporting measurement |
-| 5 | attention → 100 % | hardware floor (306.1 ms) | −165.1 | 1278.6 | −132.2 | not reachable |
+| 5 | attention → 100 % of attainable floor (289 ms) | −178.6 | 1319.8 | −91.0 | not reachable |
 | 6 | SwiGLU pack fusion | fold `E_40960_4` + part of `E_40_128_64_4` into the pack | −20 | 1478.4 | +67.6 | audit pending |
 | 7 | quantize/dequantize structural dedupe | remaining same-input quantizes | −10 | 1468.4 | +57.6 | projected |
 | 8 | copy reduction | 42 ms of copies (vendor spends 248 ms staging, so we hold this ground) | −10 | 1458.4 | +47.6 | projected |
@@ -146,7 +146,7 @@ Roofline at the measured A76 ceiling (2.00 vector-FMLA/cycle, 2.256 GHz, 4 cores
 | attention → 100 %, host rows unchanged | 1498.4 − 29.3 − 165.1 − 40 | 1264.0 | −146.8 | −142.0 |
 
 **So: the host levers alone are NOT enough (−68.3 ms against 87.6 needed).** The win depends on
-attention moving from 62 % to ≥70 % of roofline. Rows 1+3+6+7+8 sum to −103.2 ms and land at
+attention moving 62 % → ≥70 % of its attainable floor. Rows 1+3+6+7+8 sum to −103.2 ms and land at
 **1396 ms**, a **−14.6 ms win against RKLLM's median and −9.8 against its best**. The margin is
 thin enough that the pre-registered WIN rule (median Δ < −20 ms AND sign ≥ 8/9 AND CI UB < 0) would
 **likely still fail** at −14.6 ms; attention at 85 % (row 4, −140.4 total ⇒ ≈1358 ms, −52.8) is the
@@ -154,7 +154,7 @@ first configuration that clears the rule comfortably.
 
 **What this forecast asserts, and what it does not:**
 - It is **arithmetically sufficient**: rows 1/3/6/7/8 sum to −106.5 ms vs the 92 ms needed.
-- It requires **attention to move from 62 % to 70 % of roofline** — the single riskiest assumption,
+- It requires **attention to move from 62 % to 70 % of its attainable floor** — the single riskiest assumption,
   because every measured attempt so far (8-unit blocking, pointer hoist, pv8, vector-max, A55
   cluster, softmax/PV tail skips) returned neutral or negative. There is **no measurement** that
   attention can improve at all, so this is a projection, not a plan with evidence.

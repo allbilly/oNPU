@@ -1,0 +1,14 @@
+--- /home/orangepi/tg-exp-stream/tinygrad/runtime/ops_rockchip.py	2026-11-09 06:44:22.454477998 +0800
++++ /home/orangepi/tg-exp-mlaproj/tinygrad/runtime/ops_rockchip.py	2026-11-10 15:42:47.168157061 +0800
+@@ -325,9 +325,9 @@
+     self.weight_groups=self.groups
+     integer=version==2
+     self.dynamic_weights=version in (7,8)
+-    self.row_major=version==8
++    self.row_major=version in (8,9)
+     limit=(128 if self.k<=2048 else 64) if integer else min(128 if self.row_major else 64,65536//max(1,self.k))
+-    if (marker!=0x47524d4d or version not in (1,2,7,8) or self.cores not in (1,3) or not 1<=self.groups<=128 or not 1<=self.m<=128
++    if (marker!=0x47524d4d or version not in (1,2,7,8,9) or self.cores not in (1,3) or not 1<=self.groups<=128 or not 1<=self.m<=128
+         or not 32<=self.k<=4096 or self.k%32 or not 32<=self.n<=4096 or self.n%32
+         or not 1<=self.tile<=limit):
+       raise ValueError('Unsupported grouped matrix descriptor')

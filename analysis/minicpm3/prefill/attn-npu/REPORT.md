@@ -151,11 +151,15 @@ warm 1467–1524 ms; decode unchanged 6.04 tok/s. Profile (`analysis/minicpm3/pr
 | `CPU:mla_npu_pack_v` / `mla_npu_unpack_context` | 23.84 / 18.68 | |
 | unchanged host (swiglu 76.1, quantize 58.6, dequantize 39.2, int8 FFN 174.8+33.4) | — | |
 
-**CLEAN MEASURED RESULT (Lead, uncontended exclusive window; artifact `arms/CLEAN-C1` trial 3):**
-**candidate pooled build TTFT 1289.2095 ms**, decode **6.0199 tok/s** unchanged, prefill **1180
-submits** (= 932 baseline + 248 attention), label sum **1282.8 ms** (A2 baseline label sum 1738.1).
-Same-session baseline 1695–1749 ms; in-session RKLLM warm **1467.5 / 1524.4 ms** (recorded reference
-1461.6). **Delta vs RKLLM ≈ −172…−178 ms: prefill flips from ~−13 % to ~+12 % faster than RKLLM.**
+**FINAL CLEAN MEASURED RESULT (Lead, uncontended exclusive window; cleaned tree, hardware-confirmed):**
+clean replicate set on the FINAL tree **TTFT 1289.2095 / 1305.3700 / 1319.6836 ms** (median **1305.4**;
+`arms/CLEAN-C1` / `arms/CLEANED-CONFIRM` / `arms/PAIRED-C2`, trial 3), decode **6.020–6.021 tok/s**
+unchanged, prefill **1180 submits** (= 932 baseline + 248 attention), label sum **1282.8 ms** (A2
+baseline label sum 1738.1); ids **[1544, 59324]** stable across the cleaned-tree arms. The
+`CLEANED-CONFIRM` arm (1305.37 ms, identical ids) **hardware-proves the debug strip is
+behaviour-neutral**. Same-session baseline 1695–1749 ms; in-session RKLLM warm **1467.5 / 1524.4 ms**
+(recorded reference 1461.6). **Delta vs RKLLM ≈ −162…−219 ms vs warm RKLLM (≈ −156 ms vs the
+recorded reference): prefill flips from ~−13 % to ~+12 % faster than RKLLM.**
 Profile: softmax pack **338.30 → 87.34 ms** (pool dispatch), grouped expansions 92.42, QK 31.66,
 PV 24.84, copies 79.89 + 63.83. The earlier 1310.8 ms pooled arm (`arms/ATTN2-2s`) was contented by
 disclosed teammate CPU work and is discarded from the record. The first arm (`arms/ATTN2-2r`, no pool)
@@ -166,12 +170,22 @@ serial fallback; CPU tests: pool-vs-serial byte-exact, pool dispatch counted 24/
 **HARD-for-the-win evidence:** without the replay/ops/rockchip 3-file set the arm loses native replay
 and falls back non-native — `arms/ATTN2-2q` trial 3: **TTFT 2548.1535 ms** vs 1695–1749 baseline
 (submits 1182), so the replay row-major exemption is mandatory, not cost-shaping.
-**Final mint:** debug blocks stripped from `ops_rockchip.py` (`/tmp/findbg.txt` instrumentation) and
-`rockchip_mla_npu_attn.py` (`ONPU_ATTN_NPU_DEBUG`, `ONPU_ATTN_NPU_DEBUG_QK` CPU-QK branch); the
-cleaned tree differs from the 1289.2 ms measured build ONLY by those behaviour-neutral removals
-(py_compile + ruff clean; diffs in `wiring/merged/debug-strip-{attn,ops}.diff`), and is pending one
-Lead confirmation arm. Final 12-file hash set: `wiring/merged/MANIFEST.md` (test file minted from the
-frozen measured build; stream-diag's updated canonical tests deferred until its post-window log).
+**FINAL MINT (status FINAL, hardware-verified):** debug blocks stripped from `ops_rockchip.py`
+(`/tmp/findbg.txt` instrumentation) and `rockchip_mla_npu_attn.py` (`ONPU_ATTN_NPU_DEBUG`,
+`ONPU_ATTN_NPU_DEBUG_QK` CPU-QK branch); the cleaned tree differs from the measured build ONLY by
+those behaviour-neutral removals (py_compile + ruff clean; diffs in
+`wiring/merged/debug-strip-{attn,ops}.diff`), confirmed on hardware by the `CLEANED-CONFIRM` arm
+(1305.37 ms, identical ids). **12-file set hash-locked and untouched after the verifier audit
+(`wiring/merged/MANIFEST.md`, status FINAL; runtime files hash-identical to the canonical stream
+half).** The test file is minted from the frozen measured build; stream-diag's updated canonical
+tests are deferred until its post-window log. **Quality-gate captures were ATTEMPTED but NOT YET EXECUTED (corrected
+2026-11-10 17:40 — no npz on disk).** Two capture-harness arg-form bugs blocked them:
+`verify/capture_logits.py` defaulted `--warmups 0`, which benchmark_inference rejects (verifier fixed
+it at 17:38, new script hash `0d48850d…`), and the retry workaround `--benchmark-flag --warmups
+--benchmark-flag 1` is unparseable by argparse (our gate script no longer passes it; back at its
+audited hash `169d7df5…`). The capture must be re-run with the fixed script on the FINAL cleaned tree
+(FP32 reference + FP16 ×2, PACK_CHECK on the first FP16); classification is blocked until the three
+npz exist. The runtime patch set is unaffected and remains FINAL/frozen.
 **Pool fix integrated on top**
 (`mla_npu_pack_prob(..., pool_address=pool.prefill_address)`, 10/10/10/10 heads, EBUSY serial
 fallback; CPU tests: 20 pass including pool-vs-serial byte-exact; pool dispatch counted 24/24 calls):

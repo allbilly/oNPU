@@ -1,0 +1,1 @@
+query (40,128,64->256)     exact4x4-vs-blocked=0 exact4x4-vs-b8=0 blocked-vs-b8=0

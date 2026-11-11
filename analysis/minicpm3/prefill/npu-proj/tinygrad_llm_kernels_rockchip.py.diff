@@ -1,0 +1,100 @@
+--- /home/orangepi/tg-exp-stream/tinygrad/llm/kernels/rockchip.py	2026-11-10 05:42:02.436799409 +0800
++++ /home/orangepi/tg-exp-mlaproj/tinygrad/llm/kernels/rockchip.py	2026-11-10 15:43:43.300746321 +0800
+@@ -14,6 +14,28 @@
+ 
+ 
+ ONPU_CPU_RMS_ALL_ROWS = ContextVar('ONPU_CPU_RMS_ALL_ROWS',0)
++ONPU_MLA_NPU_PROJECTION_PREFILL = ContextVar('ONPU_MLA_NPU_PROJECTION_PREFILL',0)
++
++
++def mla_npu_projection_prefill_requested() -> bool:
++  """Opt-in: run the MLA absorbed projections on the grouped NPU path during PREFILL only.
++
++  Default OFF. Requires the CPU MLA projection hooks (kept for decode) and fp16 grouped
++  precision. With the flag unset every branch below is the historical behavior.
++  """
++  return bool(ONPU_MLA_NPU_PROJECTION_PREFILL)
++
++
++def resolve_mla_projection_phases(cpu_mla_projections:bool,npu_mla_prefill:bool,npu_mla_decode:bool,
++                                  npu_mla_precision:str) -> tuple[bool,bool,bool]:
++  """Resolve (npu_prefill,npu_decode,phase_split); the opt-in is a no-op without CPU hooks."""
++  if not mla_npu_projection_prefill_requested() or not cpu_mla_projections:return npu_mla_prefill,npu_mla_decode,False
++  if npu_mla_decode:raise ValueError('ONPU_MLA_NPU_PROJECTION_PREFILL keeps the decode phase on CPU MLA projections')
++  if npu_mla_precision!='fp16':
++    raise ValueError('ONPU_MLA_NPU_PROJECTION_PREFILL supports fp16 grouped MLA projections only')
++  return True,False,True
++
++
+ # `ONPU_CPU_RMS_ALL_ROWS` only routes a one-token decode norm through the dedicated CPU
+ # kernel when the width is 4096 (ChatGLM). Other models (MiniCPM3: width 2560) fall back
+ # to tinygrad's generic elementwise decomposition at decode, which costs ~5.9 us more per
+@@ -136,15 +158,18 @@
+   sink=UOp.sink(out,lhs,rhs,arg=KernelInfo(f'rockchip_grouped_{groups}_{rows}_{columns}_{depth}_{cores}'+
+     ('_dynamic' if dynamic_weights else '')+('_row' if row_major else '')))
+   info=replace(ProgramInfo.from_sink(sink,Target('ROCKCHIP')),outs=(0,),ins=(1,2))
++  # ABI 9 is the static row-major FP16 variant: identical command body to ABI 8 without the
++  # per-replay dynamic-weight validation (immutable packed weights).
++  version=9 if row_major and not dynamic_weights else 8 if row_major else 7 if dynamic_weights else 1
+   return UOp(Ops.PROGRAM,arg=info,src=(sink,UOp(Ops.LINEAR,src=(out,lhs,rhs)),
+     UOp(Ops.SOURCE,arg=f'Grouped FP16 {groups}x{rows}x{depth}x{columns}'),
+-    UOp(Ops.BINARY,arg=struct.pack('<8I',rows,columns,depth,cores,groups,tile,0x47524d4d,8 if row_major else 7 if dynamic_weights else 1))))
++    UOp(Ops.BINARY,arg=struct.pack('<8I',rows,columns,depth,cores,groups,tile,0x47524d4d,version))))
+ 
+ 
+ def grouped_matmul(x:Tensor,weight:Tensor,columns:int,cores:int=3,*,dynamic_weights:bool=False,row_major:bool=False) -> Tensor:
+   """Run per-group FP16 matrices; dynamic RHS inputs are explicitly validated on every replay."""
+   if type(dynamic_weights) is not bool:raise ValueError('Dynamic grouped weights selection must be a bool')
+-  if type(row_major) is not bool or row_major and not dynamic_weights:raise ValueError('Row-major FP16 requires explicit dynamic weights')
++  if type(row_major) is not bool:raise ValueError('Row-major FP16 selection must be a bool')
+   if (x.device!='CPU' or x.ndim!=3 or not all(isinstance(n,int) and n>0 for n in x.shape)
+       or weight.device!='ROCKCHIP' or weight.dtype is not dtypes.half or weight.ndim!=5 or weight.shape[-2:]!=(16,32)):
+     raise ValueError('Invalid grouped Rockchip operands')
+@@ -518,7 +543,8 @@
+     raise ValueError('CPU MLA decode pooling requires CPU projections and workers')
+   if cpu_mla_pack_once and not (cpu_mla_weights and cpu_mla_projections):
+     raise ValueError('CPU MLA packed preparation requires CPU weights and projections')
+-  if cpu_mla_projections and (npu_mla_prefill or npu_mla_decode):raise ValueError('Choose CPU or NPU MLA projections')
++  if (cpu_mla_projections and (npu_mla_prefill or npu_mla_decode)
++      and not mla_npu_projection_prefill_requested()):raise ValueError('Choose CPU or NPU MLA projections')
+   if type(cpu_experts) is not bool:raise ValueError('CPU expert selection must be a bool')
+   if type(npu_experts) is not bool:raise ValueError('NPU expert selection must be a bool')
+   if npu_experts and (precision!='int8' or prefill!='on' or decode!='on'):
+@@ -526,6 +552,8 @@
+   if type(npu_mla_prefill) is not bool or type(npu_mla_decode) is not bool:raise ValueError('NPU MLA phases must be bools')
+   if npu_mla_precision not in ('fp16','int8','int8_residual'):raise ValueError('Unsupported grouped MLA precision')
+   if npu_mla_projections not in ('both','query','value'):raise ValueError('Unsupported grouped MLA projection selection')
++  npu_mla_prefill,npu_mla_decode,mla_npu_phase_split = resolve_mla_projection_phases(
++    cpu_mla_projections,npu_mla_prefill,npu_mla_decode,npu_mla_precision)
+   if fused_gelu_ffn and precision!='int8':raise ValueError('Fused GELU FFN requires INT8 projections')
+   if precision not in ('fp16','int8'): raise ValueError('Unsupported Rockchip matrix precision')
+   if not 1<=prefill_rows<=256: raise ValueError('Unsupported Rockchip placement query count')
+@@ -563,12 +591,20 @@
+   mla_weights = configure_mla_weights(model,enabled=cpu_mla_weights,materialize=not cpu_mla_pack_once)
+   from tinygrad.llm.kernels.rockchip_mla_attention import configure as configure_mla_attention
+   mla_attention = configure_mla_attention(model,enabled=cpu_mla_attention,pool=pool)
++  if mla_npu_phase_split:
++    from tinygrad.llm.kernels.rockchip_mla_cpu import supported as cpu_mla_supported
++    if not cpu_mla_supported(model):
++      raise ValueError('ONPU_MLA_NPU_PROJECTION_PREFILL requires supported CPU MLA projection tables for the decode phase')
+   from tinygrad.llm.kernels.rockchip_mla_projections import configure as configure_mla_projections
+   mla_projections=configure_mla_projections(model,prefill=npu_mla_prefill,decode=npu_mla_decode,
+                                           precision=npu_mla_precision,projections=npu_mla_projections)
++  if mla_npu_phase_split and not mla_projections:
++    raise ValueError('ONPU_MLA_NPU_PROJECTION_PREFILL could not install grouped NPU MLA projection hooks')
+   from tinygrad.llm.kernels.rockchip_mla_cpu import configure as configure_cpu_mla_projections
+   cpu_mla_projection_blocks=configure_cpu_mla_projections(model,enabled=cpu_mla_projections,
+     pool=pool if cpu_mla_decode_pool or getenv('ONPU_CPU_MLA_PROJECTION_POOL',0) else None,decode_pool=cpu_mla_decode_pool)
++  if mla_npu_phase_split and cpu_mla_projection_blocks!=len(mla_projections):
++    raise ValueError('ONPU_MLA_NPU_PROJECTION_PREFILL requires matching CPU and NPU MLA projection hooks')
+   if cpu_mla_decode_pool and not cpu_mla_projection_blocks:
+     raise ValueError('CPU MLA decode pooling requires supported projection tables')
+   if cpu_mla_pack_once and (not cpu_mla_projection_blocks or mla_weights!=2*cpu_mla_projection_blocks):
+@@ -1033,6 +1069,7 @@
+           'cpu_expert_layers':expert_layers,
+           'npu_expert_blocks':npu_expert_blocks,'npu_expert_packed_weight_bytes':npu_expert_bytes,
+           'npu_mla_projection_blocks':len(mla_projections),'npu_mla_prefill':npu_mla_prefill,'npu_mla_decode':npu_mla_decode,
++          'npu_mla_projection_phase_split':mla_npu_phase_split,
+           'npu_mla_projection_precision':npu_mla_precision if mla_projections else None,
+           'npu_mla_projection_selection':npu_mla_projections if mla_projections else None,
+           'npu_mla_packed_weight_bytes':sum(p.packed_bytes for p in mla_projections),

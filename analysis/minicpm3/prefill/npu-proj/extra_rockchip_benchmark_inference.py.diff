@@ -1,0 +1,13 @@
+--- /home/orangepi/tg-exp-stream/extra/rockchip/benchmark_inference.py	2026-11-08 17:34:07.614065956 +0800
++++ /home/orangepi/tg-exp-mlaproj/extra/rockchip/benchmark_inference.py	2026-11-10 15:37:13.109251892 +0800
+@@ -140,7 +140,9 @@
+   if args.cpu_mla_weights and args.device!='CPU':parser.error('CPU MLA weight preparation requires CPU inference')
+   if args.cpu_mla_attention and args.device!='CPU':parser.error('CPU MLA attention requires CPU inference')
+   if args.cpu_mla_projections and args.device!='CPU':parser.error('CPU MLA projections require CPU inference')
+-  if args.cpu_mla_projections and (args.npu_mla_prefill or args.npu_mla_decode):parser.error('Choose CPU or NPU MLA projections')
++  if (args.cpu_mla_projections and (args.npu_mla_prefill or args.npu_mla_decode)
++      and not __import__('os').environ.get('ONPU_MLA_NPU_PROJECTION_PREFILL')):
++    parser.error('Choose CPU or NPU MLA projections')
+   if (args.npu_mla_prefill or args.npu_mla_decode) and args.device!='CPU':parser.error('Grouped MLA projections require CPU/NPU inference')
+   if args.npu_experts and args.device!='CPU':parser.error('NPU experts require CPU/NPU inference')
+   if args.cpu_gelu and args.device!='CPU':parser.error('CPU GELU requires CPU inference')
