@@ -726,6 +726,22 @@ measured from a saved artifact.
   (blocked 57 %), flag-off compiles to a byte-identical object, cross-tree uint32 equality proven.
   Bundle `analysis/minicpm3/prefill/l1-proj-kpair/`.
 
+### Round 7 (2026-11-11 06:50–08:30): pre-registered soak v4 — DECISIVE LOSE (+91 ms, 6.5 %)
+
+- Pre-registered n=9 ABBA cohort with a per-arm single-owner gate *before* collecting data
+  (`PREFILL_SOAK4_PREREGISTRATION.md`, commit `18f793e` at 06:50:11; first arm 06:50:48).
+- Candidate: `tg-exp-h4` = five bit-exact levers + FFN residual fold + **`ONPU_MLA_PROJ_KPAIR=1`**
+  (MLC projection paired-k kernel: 1903 µs/call vs 2069 off, ABBA −25.0 ms; bit-exact, flag-off
+  object byte-identical).
+- Result: 9/9 pairs accepted, ids 64/64, `owner=0` on every arm. Median Δ **+91.1 ms**, ratio
+  **1.0650**, sign **0/9** (p=0.0039), CI **[+66.6,+92.8]** ⇒ **LOSE** — the first decisive prefill
+  cohort. oNPU now very stable (1499–1505 ms) vs RKLLM 1406–1449.
+- Reproducible lever accounting: kpair **−45 ms** (median 1546.8 → 1500.7); FFN fold only ~−6 ms
+  end-to-end though −43.7 in a single-window A/B ⇒ single-window A/Bs of that size are unreliable.
+- Overall campaign for MiniCPM3 prefill: 1773.2 → **1500.7 ms (−272 ms, −15.3 %)** with 7 bit-exact
+  levers, yet still **+91 ms slower** than RKLLM. Largest remaining measured headroom is the
+  projection kernel (~92 ms to the 2.00-FMLA roofline); attention options are measured negatives.
+
 ## 10. Session 6 (2026-11-10 evening, MiniCPM3 prefill): FP16 attention lever — measured faster, quality NO-GO, closed
 
 **Objective.** Close the last open benchmark phase (MiniCPM3-4B prefill ≈ −13 % vs

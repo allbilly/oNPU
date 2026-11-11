@@ -121,7 +121,21 @@ own prefill moved 1447→1580 ms median between two same-session cohorts), so a 
 the qualification step, not a single-window A/B. Round 2 added the structural q_a/kv_a quantize share
 (`ONPU_PREFILL_QUANT_SHARE`; 124 quantize launches + 124 uploads removed, provably bit-exact,
 hardware effect within noise): `analysis/minicpm3/prefill/bit-exact-b2/`.
-**Paired 55 °C soak v2 — five bit-exact levers (b1+b2+residual-fuse), gap narrowed but NO WIN yet.**
+**Paired 55 °C soak v4 — SEVEN bit-exact levers, pre-registered, DECISIVE: oNPU is 6.5 % SLOWER.**
+Fresh pre-registered 9-pair ABBA cohort (`soak4-prefill-paired-20261111-065048`, registration
+committed before the first arm, single-owner gate logged per arm, every oNPU trial ids 64/64,
+all 9 pairs accepted): oNPU TTFT **1498.9–1504.7 ms** (median **1500.7**, 0.4 % spread) vs local
+RKLLM **1406.0–1449.4 ms** (median **1410.8**). Paired Δ median **+91.1 ms**, ratio **1.0650**,
+sign test **0/9** (exact binomial p = 0.0039), bootstrap 95 % CI **[+66.6, +92.8]** ⇒
+pre-registered verdict **LOSE**. This is the campaign's first decisive prefill cohort: the seven
+bit-exact levers cut oNPU prefill **1773.2 → 1500.7 ms (−272 ms)** but the deficit to RKLLM is now
+**+91 ms and it is not closed**. Evidence: `analysis/minicpm3/prefill/
+soak4-prefill-paired-20261111-065048/` (+ `kpair-hw/`, `ffn-fold/`, `l1-proj-kpair/`).
+Remaining measured headroom: the MLA projection kernel (1903 µs/call vs a 144 ms/124-call roofline
+⇒ ~92 ms) is the only ≥50 ms host lever left; the attention kernel's structural options are
+measured negatives.
+
+**Soak v2 (superseded) — five bit-exact levers, inconclusive.**
 Fresh pre-registered cohort (`soak2-prefill-paired-20261111-014615`, 5 ABBA pairs, all accepted,
 every oNPU trial ids 64/64): oNPU TTFT **1543.2 / 1552.0 / 1552.6 / 1554.2 / 1565.7 ms** (median
 **1552.6**, very stable) vs local RKLLM **1417.0 / 1479.6 / 1529.2 / 1533.3 / 2109.1 ms** (median
