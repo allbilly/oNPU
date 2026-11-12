@@ -128,3 +128,59 @@ to its NPU plans. If **none** appear, the profile simply cannot see the lever's 
 | the lever replaces CPU attention | **refuted by this evidence** |
 | profile can see the hook's own work | **not yet checked** (the decisive follow-up) |
 | what the lever actually does | **still unknown after 8 rounds** |
+
+---
+
+## ROUND 22 FINAL ADDENDUM — the decisive check: the profile cannot see the lever
+
+I listed **all 35 labels** in the FP16 arm's profile. The complete set:
+
+```
+COPY:CPU->ROCKCHIP, COPY:ROCKCHIP->CPU,
+CPU:E, E_1040_4, E_18362_4, E_192_4, E_40_16_2, E_40_16_4, E_592_4, E_640_4,
+    E_80_32_2_4, E_9_16_2, gpt2_argmax, r_192_4, r_640_4_8, r_64_4,
+CPU:rockchip_cpu_mla_projection, rockchip_cpu_mla_pv, rockchip_cpu_mla_qk,
+    rockchip_cpu_mla_softmax, rockchip_cpu_rmsnorm, rockchip_dequantize,
+    rockchip_ffn_down_merge_parts, rockchip_int8_swiglu_pack,
+    rockchip_norm_quantize_decode, rockchip_quantize,
+ROCKCHIP:rockchip_int8_1_12800_2560, 1_24384_2560, 1_2560_2304, 1_2560_2560,
+    1_2560_4096, 1_288_2560, 1_320_2560, 1_3840_768, 1_768_2560
+```
+
+**Not one label corresponds to the FP16 lever's own work.** There is no
+`mla_npu_pack_query`, no `mla_npu_pack_expand_lhs`, no `mla_npu_pack_k/v/prob`, and the only grouped
+NPU labels are the ordinary `int8_1_*` GEMMs with **m=1** (decode-shaped).
+
+**⇒ The profile is INCAPABLE of seeing the lever.** Its pack kernels and grouped-FP16 plans emit no
+profiled labels, so this instrument can show only the *unchanged* CPU/decode work and can say nothing
+about what the lever adds or removes.
+
+## Therefore: this round's "identical profiles" finding is an INSTRUMENT LIMITATION
+
+The correct reading of round 22 is **not** "the lever does nothing" — it is **"this profile cannot observe
+the lever, so identical CPU-side counts are expected and uninformative."** The 427 ms TTFT difference and
+the id difference are both real; the profile simply has no visibility into their cause.
+
+## What this closes and what it opens
+
+| claim from earlier this round | corrected status |
+|---|---|
+| "the lever does not replace CPU attention" | **NOT ESTABLISHED** — the profile cannot see it either way |
+| "`ONPU_ATTN_FP16_NPU` is misnamed" | **NOT ESTABLISHED** — no evidence either way from labels |
+| the 427 ms is not from removing CPU qk | **still true**, but now understood as "the profile can't attribute it", not "the lever doesn't work" |
+| speed win is real | **yes** — measured in unprofiled A/B twice |
+
+## The honest position after 8 rounds on this
+
+**I still do not know what `ONPU_ATTN_FP16_NPU` does mechanically, and every instrument I have tried
+cannot see it.** That is the accurate state, and continuing to build probes is not working.
+
+**The next instrument must profile the hook directly** — add a `Profiler` label inside `MLANPUAttention.__call__`
+(`profile` the `_grouped_fp16` calls and the pack kernels), so the lever's own work becomes visible in the
+same profile as everything else. That is the one thing not yet tried, and it is the only way to attribute
+the 427 ms and the id change to a specific mechanism.
+
+**Alternatively — and this may be the right engineering call after 8 rounds — accept the measured facts,
+ship what is measured, and treat the lever's internal mechanism as a documented unknown** rather than
+spending more rounds on attribution. The measured facts are: **−406…−427 ms faster, ids differ, 4 distinct
+tokens.**
