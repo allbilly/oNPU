@@ -1,6 +1,15 @@
 # MiniCPM3-4B: observations, hypotheses, and test ledger
 
-## November 11 update — **decode WINS, prefill LOSES by 6.5 % (measured, pre-registered)**
+## CORRECTION 2026-11-13 — **decode WINS; prefill WINS 1.0701× with the fp16 build, and the shipped exact-FP32 build trails by +63.2 ms**
+
+The "prefill LOSES by 6.5 %" headline below was written on 2026-11-11 against the **exact-FP32**
+build only. It is superseded: `cohort-224828` (every gate passed) measures oNPU **1304.3 ms** vs
+local RKLLM **1395.7 ms** ⇒ **1.0701× faster**, and decode **6.160 vs 5.923 tok/s** ⇒ **1.0400×**,
+in one window. That win requires `ONPU_ATTN_FP16_NPU=1` (default-OFF) and that build's output
+diverges (**4 distinct ids/64**, period-2, longest run 2) with cause **UNIDENTIFIED**. The shipped
+exact build's deficit (soak-v5 +50.2, soak6 +63.2, spread **+64.7…+183.7 ms** over five
+strict-bucket cohorts) is a statement about **that build**, not about MiniCPM3 prefill as a whole.
+Never quote one without its build.
 
 Decode is qualified: soak-minicpm3-hb-v1 (55 °C cold start, n=3 pairs × 3 trials, 64 output
 tokens, every arm at 55 °C, gate PASS) oNPU **6.0195 tok/s / 166.1 ms** vs local RKLLM

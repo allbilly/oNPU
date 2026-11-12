@@ -136,14 +136,18 @@ not a settled result.
 Anything in this file that says "oNPU is faster than RKLLM" without naming LFM, the phase, the
 attention path and the cohort window is **superseded by this section**.
 
-## MiniCPM3-4B prefill: FP16 attention lever is FASTER but quality NO-GO — lever closed, November 10, 2026 (final)
+## MiniCPM3-4B prefill: FP16 attention lever measured faster on 2026-11-10 — the then-recorded quality NO-GO is SUPERSEDED (historical section)
 
-**STATUS: LEVER CUT — speed measured and reproducible, quality parity FAILS. Not shipped: the
-default-OFF `ONPU_ATTN_FP16_NPU=1` patch set is retained as a documented provable-negative and the
-shipped exact-FP32 attention path is unchanged. No reference, no quality soak was minted.**
-This closes the last open phase of the current benchmark task. MiniCPM3-4B prefill remains
-behind local RKLLM in the shipped configuration; the route from here is the bit-exact host-side
-work listed at the end of this section.
+**STATUS (2026-11-13): this section records the 2026-11-10 verdict and is retained only as the
+measurement trail. Its "inherent systematic FP16-rounding" root cause is SUPERSEDED** by the
+2026-11-12 measurements — fp16-vs-exact **prefill** logits max │Δ│ 0.0064 / top-1 128/128, attention
+pool and 62/62 `cache_k` bit-identical, JIT=0 ids == JIT=1 ids ⇒ the divergence is **post-prefill and
+its cause is UNIDENTIFIED** (`analysis/minicpm3/prefill/ROUND21_PROBE_FAILURES_AND_LESSON.md`).
+The current answer is at the top of this file: **WIN 1.0701× (cohort-224828), build-gated on
+`ONPU_ATTN_FP16_NPU=1`, default-OFF and not shipped.** The lever was never "cut" as useless — it is
+withheld pending an explanation of its output divergence. The shipped exact-FP32 attention path is
+indeed unchanged, and the bit-exact host-side work at the end of this section remains the route for
+that build.
 
 **What was measured (speed, holder only — these are not shipped numbers).** The vendor's actual
 mechanism (proven by register capture: RKLLM runs MLA attention QK+PV as FP16 CNA matmuls on the
