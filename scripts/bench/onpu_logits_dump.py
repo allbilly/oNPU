@@ -13,6 +13,14 @@ from tinygrad.llm.model import Transformer           # noqa: E402
 ids = [int(x) for x in open(TOKENS).read().split()]
 max_ctx = 512
 model, _ = Transformer.from_gguf(CKPT, max_context=max_ctx)
+
+# CRITICAL: the FP16-attention lever is installed by `configure_prefill`, which the benchmark
+# runner calls but this dump did NOT -- so the flag had no effect and two dumps came out
+# bit-identical. Install it here, exactly as benchmark_inference.py does.
+from tinygrad.helpers import getenv                                   # noqa: E402
+from tinygrad.llm.kernels.rockchip_mla_npu_attn import configure_prefill  # noqa: E402
+n_installed = configure_prefill(model)
+print(f'configure_prefill installed hook on {n_installed} MLA block(s)', flush=True)
 t = Tensor(ids + [0]*(max_ctx-len(ids)), dtype=dtypes.int32).reshape(1, max_ctx)
 toks = Tensor(ids, dtype=dtypes.int32).reshape(1, len(ids))
 x = model.token_embd(toks.to(model.token_embd.weight.device)).float()*model.config.embedding_scale
