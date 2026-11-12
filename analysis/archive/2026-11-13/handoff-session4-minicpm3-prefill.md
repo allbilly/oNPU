@@ -1,3 +1,9 @@
+> **ARCHIVED 2026-11-13 — superseded by `~/oNPU/progress.md`.** This was a session-transfer file;
+> its unique content has been merged there (fairness §11, protocol §12, validity gates §13,
+> the rival-trace retraction §14/§15, and the ranked next actions §16). Retained as the
+> measurement/protocol record only. Current status for MiniCPM3 prefill / ChatGLM3 decode /
+> LFM: see `~/oNPU/benchmark.md` (`## READ THIS FIRST` at the top).
+
 # HANDOFF — MiniCPM3-4B prefill gap (2026-11-12 17:0x)
 
 Session moving to a new conversation. This file is the state transfer: what is proven, what is wrong,

@@ -1,3 +1,9 @@
+> **ARCHIVED 2026-11-13 — superseded by `~/oNPU/progress.md`.** This was a session-transfer file;
+> its unique content has been merged there (fairness §11, protocol §12, validity gates §13,
+> the rival-trace retraction §14/§15, and the ranked next actions §16). Retained as the
+> measurement/protocol record only. Current status for MiniCPM3 prefill / ChatGLM3 decode /
+> LFM: see `~/oNPU/benchmark.md` (`## READ THIS FIRST` at the top).
+
 # HANDOFF: make oNPU beat RKLLM on ChatGLM3-6B INT8 decode
 
 Written 2026-11-09. Read this top to bottom before running anything; it contains
