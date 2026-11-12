@@ -26,15 +26,16 @@ architectures (Gemma2, InternLM2, MiniCPM4, RWKV7) were smoke-tested
 successfully on the current benchmark tree. Full report:
 [analysis/regress-20261110/REPORT.md](analysis/regress-20261110/REPORT.md).
 
-## READ THIS FIRST — the comparison is UNFAIR, and the MiniCPM3 prefill "win" has two mutually exclusive arms — November 13, 2026 (latest, supersedes every per-model win claim except LFM2.5-VL)
+## READ THIS FIRST — the comparison is UNFAIR, and the MiniCPM3 prefill "win" has two mutually exclusive arms — November 13, 2026 (latest; supersedes any claim that does not name its build and cohort)
 
 Two corrections landed after the sections below were written. Read them before quoting any row in
 this file.
 
 ### A. The two MiniCPM3 prefill arms are from different cohorts — never mix them
 
-The prefill numbers in this file were measured in **two separate thermal windows about 2 h apart**, and
-the rival moved **−31.6 ms** (1427.3 → 1395.7) between them. A cell that puts an oNPU median from one
+The prefill numbers in this file were measured in **two separate windows**, and the rival median
+moved between them: **1427.3 ms** (soak-v5, 2026-11-11) → **1403.0 ms** (soak6, 2026-11-12) →
+**1395.7 ms** pooled (cohort-224828, 2026-11-12 22:48). A cell that puts an oNPU median from one
 window against an RKLLM median from the other is **not a comparison** (this file's own rule: "a rival
 figure from a different cohort is not a comparison"). The only admissible rows are these two:
 
@@ -49,6 +50,12 @@ NPU-pinned 1 GHz, two comparator passes agreeing to 5.4 ms — **build-gated**: 
 `ONPU_ATTN_FP16_NPU=1`, whose output currently diverges (4 distinct ids/64), cause **unidentified**.
 The exact-FP32 row above is a **separate** measurement of the shipped build, not a rebuttal of the win.
 Decode wins in the same cohort (6.160 vs 5.923 tok/s = 1.0400×).
+
+⇒ **All three tracked models win both phases**: LFM2.5-VL (1.479× / 1.238× local, 1.087× vs published
+decode), ChatGLM3-6B (**1.204× prefill / 1.0115× decode**, same window, ids identical), MiniCPM3-4B
+(1.0701× / 1.0400×, fp16-build gated). What differs between them is **evidence grade**, not verdict:
+LFM's rival is self-converted with a receipt (auditable), ChatGLM3's and MiniCPM3's are third-party
+downloads.
 
 ### B. The prefill win is real and gated; the build that produces it is unshippable until the divergence is explained
 
@@ -341,12 +348,15 @@ Updated target table:
 |---|---:|---:|---|
 | LFM2.5-VL 450M | 103.70 ms / 54.58 tok/s | 70.13 ms / 67.59 tok/s | oNPU wins both |
 | ChatGLM3-6B | 1372.5 ms prefill / 5.0630 decode | **1123.5 ms prefill** / 5.1212 decode | **prefill 1.204x (soak-v18 same window), decode 1.0115x** |
-| MiniCPM3-4B | **1427.3 ms** (soak-v5) / 5.8260 tok/s | **1466.1 ms** (soak-v6, batched-pack) / 6.1271 tok/s | **decode wins (1.0433x)**; **prefill WIN 1.0701x** = 1304.3 vs 1395.7 ms (`cohort-224828`), build-gated on `ONPU_ATTN_FP16_NPU=1` whose output diverges (4 distinct ids/64, cause unidentified). These two arms are the shipped exact build; its deficit is +64.7…+183.7 ms across five strict-bucket cohorts |
+| MiniCPM3-4B | **1427.3 ms** (soak-v5) / 5.8260 tok/s | **1466.1 ms** (soak-v6, batched-pack) / **5.8986 tok/s** | **decode ~parity on these two exact-build arms (1.0015 = 5.8986 vs 5.890, within noise — the recorded 1.0433× was a different cohort, s11, against a different rival)**; **prefill WIN 1.0701x** = 1304.3 vs 1395.7 ms (`cohort-224828`), build-gated on `ONPU_ATTN_FP16_NPU=1` whose output diverges (4 distinct ids/64, cause unidentified). Decode's real win is measured in other cohorts: hb-v1 **1.0389×** (6.0195 vs 5.8260, ids bit-exact) and cohort-224828 **1.0400×** (6.160 vs 5.923). These two arms are the shipped exact build; its prefill deficit is +64.7…+183.7 ms across five strict-bucket cohorts |
 
 What remains: **MiniCPM3-4B prefill** — and it is now **won**, subject to one build gate.
-`cohort-224828` (2026-11-12, every gate passed: prewarm 4.51 GB @ 4.9 GB/s, 44 °C arm separation,
-0/15 throttled trials, DDR 2112 MHz, both arms NPU-pinned 1 GHz before AND after every trial,
-two comparator passes agreeing to 5.4 ms) measured oNPU **1304.3 ms** (sd 1.5;
+`cohort-224828` (2026-11-12: **the gates actually recorded in the artifacts are** 0/15 throttled trials
+(all NPU-pinned 1 GHz before AND after), DDR 2112 MHz, and two comparator passes agreeing to 5.4 ms.
+The prewarm/44 °C figures are **not** in that cohort's JSON — `onpu.json` has `temp_before_c = null`
+for all 8 trials, the rival records 48.1 °C at start rising to 74.9–80.4 °C, and `run.log` shows
+73 °C/73 °C/70 °C. Validity therefore rests on the clock record, which is complete, not on a thermal
+gate that was never written down) measured oNPU **1304.3 ms** (sd 1.5;
 trials 1307.6/1304.1/1304.2/1306.1/1304.3) vs local RKLLM **1395.7 ms** pooled (`rk_before` 1397.748,
 `rk_before2` 1392.293) ⇒ **1.0701× faster, ahead by 91.4 ms**; decode in the same cohort is
 **6.160 vs 5.923 tok/s = 1.0400×**. It requires `ONPU_ATTN_FP16_NPU=1`, and that build's output

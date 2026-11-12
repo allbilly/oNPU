@@ -27,8 +27,8 @@ hot-box rival cohorts — already retracted as contaminated, and they ran the EX
 
 | configuration | measured | source |
 |---|---|---|
-| **exact-FP32 attention (shipped)** | **loses by +64.7 … +98.5 ms** (ratio 0.934–0.956) | 5 clean strict-bucket cohorts, consistent |
-| **FP16 attention (opt-in lever)** | **wins by −87.1 ms** (ratio 1.0665) | 1 cohort, strict bucket, same window |
+| **exact-FP32 attention (shipped)** | **loses by +64.7 … +183.7 ms** (ratio 0.8884–0.9559) | 5 strict-bucket cohorts; the +183.7 `base55-025059` row is in the table below and must not be dropped from the range |
+| **FP16 attention (opt-in lever)** | **wins by −87.1 ms** (cohort median of the 1-GHz subset, ratio 1.0665; raw medians 1319.2 / 1397.7 = **1.0595**, oNPU sd 71.8 ms, rival launched at 56.4 °C, 2/5 trials at 800 MHz) | 1 cohort, strict bucket |
 | FP16 attention, standalone | 1287.9 ms sd 1.5 | different window, corroborates the direction |
 
 **⇒ "oNPU won" is true only for the FP16-attention build. The shipped default build loses by ~65–99 ms
