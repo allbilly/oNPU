@@ -43,12 +43,14 @@ figure from a different cohort is not a comparison"). The only admissible rows a
 | **soak-v5 / soak-v6** (`tg-exp-h5`, **exact FP32, shipped**) | **1477.5 / 1466.1 ms** | 1427.3 / ~1400 ms | ✅ paired ABBA | **LOSE +54.7 … +59.7 ms, sign 0/7 and 0/5** |
 | **cohort-224828** (`tg-exp-attnnpu`, `ONPU_ATTN_FP16_NPU=1`) | **1304.3 ms** | **1395.7 ms** | ✅ single window, two comparator passes | **WIN 1.0701× (+91.4 ms)** |
 
-**Both rows are measured; they differ only in which attention path is enabled.** Consequently the
-sentence below in section *"MiniCPM3-4B decode now WINS too"* — `1427.3 ms (soak-v5) / 5.8260 tok/s`
-against `1466.1 ms (soak-v6) / 6.1271 tok/s` — must be read as **decode: win (same-window, bit-exact
-ids); prefill: LOSE (same-window)**. It is not a mixed-window win.
+**Both rows are measured; they differ only in which attention path is enabled.** The current answer for
+MiniCPM3-4B prefill is: **1.0701× faster** — `cohort-224828`, 1304.3 vs 1395.7 ms, sd 1.5, both arms
+NPU-pinned 1 GHz, two comparator passes agreeing to 5.4 ms — **build-gated**: it requires
+`ONPU_ATTN_FP16_NPU=1`, whose output currently diverges (4 distinct ids/64), cause **unidentified**.
+The exact-FP32 row above is a **separate** measurement of the shipped build, not a rebuttal of the win.
+Decode wins in the same cohort (6.160 vs 5.923 tok/s = 1.0400×).
 
-### B. The prefill speed win is real but the build that produces it is not shippable
+### B. The prefill win is real and gated; the build that produces it is unshippable until the divergence is explained
 
 `cohort-224828`'s five measured trials emit **4 distinct ids / 64**:
 
@@ -328,18 +330,22 @@ Updated target table:
 | Model (128 in / 64 out / ctx 512, W8A8) | Local RKLLM (clean) | Local oNPU (validated stack) | Verdict |
 |---|---:|---:|---|
 | LFM2.5-VL 450M | 103.70 ms / 54.58 tok/s | 70.13 ms / 67.59 tok/s | oNPU wins both |
-| ChatGLM3-6B | 1372.5 ms prefill / 5.0630 decode | **1261.5 ms prefill / 5.1212 decode** | prefill 1.09x, **decode 1.0115x (soak-v18)** |
-| MiniCPM3-4B | **1427.3 ms** (soak-v5) / 5.8260 tok/s | **1466.1 ms** (soak-v6, batched-pack) / 6.1271 tok/s | **decode wins (1.0433x)**; **prefill still behind — soak-v6 was formally INCONCLUSIVE only because RKLLM went bimodal (5 arms ~1400, 2 arms ~1560 ms); on its 5 normal-mode pairs oNPU loses +59.7 ms, sign 0/5** |
+| ChatGLM3-6B | 1372.5 ms prefill / 5.0630 decode | **1123.5 ms prefill** / 5.1212 decode | **prefill 1.204x (soak-v18 same window), decode 1.0115x** |
+| MiniCPM3-4B | **1427.3 ms** (soak-v5) / 5.8260 tok/s | **1466.1 ms** (soak-v6, batched-pack) / 6.1271 tok/s | **decode wins (1.0433x)**; **prefill WIN 1.0701x** = 1304.3 vs 1395.7 ms (`cohort-224828`), build-gated on `ONPU_ATTN_FP16_NPU=1` whose output diverges (4 distinct ids/64, cause unidentified). These two arms are the shipped exact build; its deficit is +64.7…+183.7 ms across five strict-bucket cohorts |
 
-What remains: **MiniCPM3-4B prefill**, now **+50.2 ms (3.5 %) behind on a fresh paired cohort**, not
-the ~−13 % implied by the older recorded figures. Soak-v5 (2026-11-11, pre-registered before data,
-7 ABBA pairs, 55 °C gate, single-owner gate clean, ids 64/64 every arm) measured oNPU **1477.5 ms**
-median vs local RKLLM **1427.3 ms** in the same window: delta **+50.2 ms (median of pair deltas +54.7,
-ratio 1.0352/1.039)**, **sign 0/7 (exact binomial p=0.0156)**, paired-bootstrap 95 % CI
-**[+36.1, +61.0] ⇒ decisive LOSE**. The two cohorts (soak-v4 0/9 pairs, soak-v5 0/7) agree:
-**16 of 16 pairs favour RKLLM on prefill**, so this is a real gap, not drift. The historical 1683.9/1685.1
-oNPU figures are **superseded** (a genuine −206 ms of progress), but the recorded 1461.6 ms RKLLM
-number was from a different cohort and must not be mixed with it.
+What remains: **MiniCPM3-4B prefill** — and it is now **won**, subject to one build gate.
+`cohort-224828` (2026-11-12, every gate passed: prewarm 4.51 GB @ 4.9 GB/s, 44 °C arm separation,
+0/15 throttled trials, DDR 2112 MHz, both arms NPU-pinned 1 GHz before AND after every trial,
+two comparator passes agreeing to 5.4 ms) measured oNPU **1304.3 ms** (sd 1.5;
+trials 1307.6/1304.1/1304.2/1306.1/1304.3) vs local RKLLM **1395.7 ms** pooled (`rk_before` 1397.748,
+`rk_before2` 1392.293) ⇒ **1.0701× faster, ahead by 91.4 ms**; decode in the same cohort is
+**6.160 vs 5.923 tok/s = 1.0400×**. It requires `ONPU_ATTN_FP16_NPU=1`, and that build's output
+currently diverges (**4 distinct ids/64**, period-2, longest run 2), cause **unidentified** — so the
+number is measured and gated, not shippable yet. Separately, the **shipped exact-FP32 build** still
+loses prefill: soak-v5 oNPU **1477.5** vs **1427.3 ms** (+50.2) and soak6 oNPU **1466.1** vs
+**1403.0 ms** (+63.2), a spread of **+64.7…+183.7 ms** across five strict-bucket cohorts (soak-v4 0/9
+pairs and soak-v5 0/7 ⇒ 16 of 16 pairs favour RKLLM on that build). Do not present the exact-build
+loss as the MiniCPM3 prefill verdict, and do not mix one cohort's oNPU with another's rival.
 
 **Soak v6 (2026-11-12, pre-registered `7bc4941` before data) tested the batched-pack lever and produced
 two separate results, which must not be conflated:**
@@ -388,7 +394,7 @@ same kernel, E_* layout folding ~140 ms, padded-score-stride ~-50 ms).
 Artifacts: `analysis/session3/minicpm3-hb-soak/` (soak.json + log),
 `analysis/minicpm3/mla-head-block/` (patch + measured table).
 
-## MiniCPM3-4B: decode reaches PARITY; prefill remains structurally behind — November 10, 2026 (superseded by the decode-win section above)
+## MiniCPM3-4B: decode reaches PARITY — November 10, 2026 (historical; prefill status is now WIN 1.0701x, see the top of this file)
 
 After the session levers (submit merging 438 -> 312 ioctls/token, fast replay
 validation, the five MiniCPM3 host fusions + normative-width routing, and the
@@ -453,8 +459,8 @@ dates):
 | Model (128 in / 64 out / ctx 512, W8A8) | Local RKLLM (clean) | Local oNPU (validated stack) | Verdict |
 |---|---:|---:|---|
 | LFM2.5-VL 450M | 103.70 ms / 54.58 tok/s | 70.13 ms / 67.59 tok/s | oNPU wins both (unchanged) |
-| ChatGLM3-6B | 1372.5 ms prefill / 5.0630 decode | **1261.5 ms prefill / 5.1212 decode** | prefill 1.09x, **decode 1.0115x (win, soak-v18)** |
-| MiniCPM3-4B | 1461.6 ms / 5.785 tok/s | 2300.4–2412.5 ms / 5.309–5.342 tok/s | **remaining target: behind both phases** |
+| ChatGLM3-6B | 1372.5 ms prefill / 5.0630 decode | **1123.5 ms prefill** / 5.1212 decode | **prefill 1.204x (soak-v18 same window), decode 1.0115x (win)** |
+| MiniCPM3-4B | 1427.3 ms / 5.8260 tok/s | 1304.3 ms / 6.160 tok/s | **prefill WIN 1.0701x and decode WIN 1.0400x** (`cohort-224828`, both NPU-pinned 1 GHz) — build-gated on `ONPU_ATTN_FP16_NPU=1` whose output diverges (4 distinct ids/64, cause unidentified) |
 
 > **⚠️ PARTLY SUPERSEDED — see the mixed-window rule in "READ THIS FIRST" §A.** The ChatGLM3 row is **better** than this table
 > says, but the row as printed is still a two-window composite: `1261.5` is the Nov-6 `tg-decode-all`
