@@ -26,6 +26,114 @@ architectures (Gemma2, InternLM2, MiniCPM4, RWKV7) were smoke-tested
 successfully on the current benchmark tree. Full report:
 [analysis/regress-20261110/REPORT.md](analysis/regress-20261110/REPORT.md).
 
+## READ THIS FIRST — the comparison is UNFAIR, and the MiniCPM3 prefill "win" has two mutually exclusive arms — November 13, 2026 (latest, supersedes every per-model win claim except LFM2.5-VL)
+
+Two corrections landed after the sections below were written. Read them before quoting any row in
+this file.
+
+### A. The two MiniCPM3 prefill arms are from different cohorts — never mix them
+
+The prefill numbers in this file were measured in **two separate thermal windows about 2 h apart**, and
+the rival moved **−31.6 ms** (1427.3 → 1395.7) between them. A cell that puts an oNPU median from one
+window against an RKLLM median from the other is **not a comparison** (this file's own rule: "a rival
+figure from a different cohort is not a comparison"). The only admissible rows are these two:
+
+| cohort (tree, attention path) | oNPU | RKLLM | same window | verdict |
+|---|---:|---:|---|---|
+| **soak-v5 / soak-v6** (`tg-exp-h5`, **exact FP32, shipped**) | **1477.5 / 1466.1 ms** | 1427.3 / ~1400 ms | ✅ paired ABBA | **LOSE +54.7 … +59.7 ms, sign 0/7 and 0/5** |
+| **cohort-224828** (`tg-exp-attnnpu`, `ONPU_ATTN_FP16_NPU=1`) | **1304.3 ms** | **1395.7 ms** | ✅ single window, two comparator passes | **WIN 1.0701× (+91.4 ms)** |
+
+**Both rows are measured; they differ only in which attention path is enabled.** Consequently the
+sentence below in section *"MiniCPM3-4B decode now WINS too"* — `1427.3 ms (soak-v5) / 5.8260 tok/s`
+against `1466.1 ms (soak-v6) / 6.1271 tok/s` — must be read as **decode: win (same-window, bit-exact
+ids); prefill: LOSE (same-window)**. It is not a mixed-window win.
+
+### B. The prefill speed win is real but the build that produces it is not shippable
+
+`cohort-224828`'s five measured trials emit **4 distinct ids / 64**:
+
+```
+[1544, 59324, 73440, 73440, 1217, 73440, 73440, 1217, …]   (short cycle)
+```
+
+whereas the recorded reference stream (`analysis/minicpm3/recorded_reference.json`) is
+`[59320, 0, 1345, 28191, 1377, 1358, 2017, …]` — **22 distinct / 64** — and the exact-FP32 arm
+(`soak6-*/p1-onpu`) reproduces that reference exactly. The FP16 lever was cut as **quality NO-GO** on
+2026-11-10, but that **certification is SUPERSEDED**: the 2026-11-12 measurements put the lever's
+**prefill** logits at **max │Δ│ 0.0064 vs the exact build (top-1 128/128)** and the attention pool and
+`cache_k` **bit-identical**, so the divergence is **post-prefill and its cause is UNIDENTIFIED** —
+the win is **withheld for an unexplained defect, not a proven precision limit** (evidence:
+`analysis/minicpm3/prefill/THREE_WAY_LOGITS.md`, `POOL_REFUTED_DIVERGENCE_IS_POST_PREFILL.md`,
+`CACHE_IDENTICAL_CONTRADICTION.md`, `ROUND21_PROBE_FAILURES_AND_LESSON.md`).
+**So the honest summary is: decode won outright; prefill won on the clock and lost on
+the model.** Every clean strict-bucket **exact-build** cohort loses prefill, and the true spread is
+**+64.7 to +183.7 ms** (ratios 0.8884–0.9559) across the five such cohorts in
+`analysis/minicpm3/prefill/FINAL_SPEED_VERDICT.md` — note that this file's own section below says
+"64.7–98.5 ms", which **understates its own table** by omitting the `base55-025059` cohort (+183.7).
+The only cohort where oNPU is ahead is the fp16 lever's. The remaining deficit against a normal-mode
+competitor is **≈ +60 ms** after the batched-pack lever took the exact baseline to 1466.1 ms.
+
+### C. Weights are not like-for-like by scheme — only LFM is auditable
+
+`~/rkllm/benchmark.md` RK3588 section: **all 21 LLM rows are `w8a8`** (zero exceptions,
+`optimization_level=0`). Our oNPU side runs a **Q8_0 GGUF from a third-party republisher for every
+model** (`analysis/minicpm3/prefill/BENCHMARK_MODEL_INVENTORY.md`, committed `d74a725`). Both are
+"8-bit weights", but the schemes differ in **five** dimensions:
+
+| dimension | oNPU | RKLLM |
+|---|---|---|
+| container | **GGUF Q8_0** | **`.rkllm`** |
+| weight quantisation | block-wise, **~8.5 bits/w** | per-channel, **8 bits** |
+| activations | **per-token INT8, applied at runtime** | **8-bit, converter-baked** |
+| calibration | **none** (runtime per-token max) | converter `normal` algorithm |
+| attention datapath | **exact FP32 CPU** (or fp16 NPU with the lever) | **FP16 CNA on the NPU** |
+| source checkpoint | a **GGUF republisher's repack** | the converter's input |
+
+**We hold a w8a8 rival artifact for only 3 of 21 models**, and only **LFM** is fully auditable
+(self-converted by us from the official `LiquidAI` GGUF, toolkit 1.3.1, recorded receipt). ChatGLM3 and
+MiniCPM3 are **downloaded from third parties with no or unknown provenance**. The other 18 rows have
+**no artifact at all**, so no w8a8-vs-w8a8 claim is possible for them.
+
+⇒ **Only the LFM2.5-VL row is a fair, auditable, both-phase win.** ChatGLM3 and MiniCPM3 are real for
+*these two specific artifacts*, but they are a **Q8_0-vs-third-party-w8a8** comparison, not
+w8a8-vs-w8a8. Do not upgrade those rows to competitor-parity grade.
+
+### D. What would make the rest fair, and the one lever that is already free
+
+1. **Ingest the `.rkllm` artifact directly** (same INT8 weights + scales in both engines). This needs
+   **no conversion and no new disk** — MiniCPM3's w8a8 `.rkllm` (4.51 GB) is already on this box, and
+   the 3-artifact set covers exactly the 3 models we can currently claim. It also collapses the
+   fairness problem to zero: same bytes, so any delta is **engine**, not artifact.
+2. **Standard GGUF cannot express w8a8.** GGUF quantisation types are weight-only block quants; there
+   is no activation-scale concept, and llama.cpp applies runtime activation quant rather than
+   calibrated baked scales. w8a8 is a **runtime policy**, not a file type — so a `GGUF→w8a8` "convert"
+   is not available, and inventing a new GGUF quant type would break llama.cpp/tooling compatibility.
+3. **Conversion remains expensive for the other models:** `convert_gguf.py` rejects our Q8_0
+   (`Not support GGMLQuantizationType: MOSTLY_Q8_0`) and needs an **F16/F32 GGUF intermediate**; LFM's
+   QEMU build took **2 h 08 m** at 450M, a 4B model is worse, and a full 21-model audited sweep is
+   **~40–60 h of box time**. **Disk is currently the binding constraint: `/` is at 2.3 GB free of
+   233 GB (100 % used)**, so an intermediate F16 file does not fit until space is reclaimed.
+4. **The one free, format-neutral claim: decode is a weight-streaming problem** (~6.0 GB of INT8
+   weights per token against a 33.79 GB/s DRAM ceiling). Q8_0's **8.5 bits/w is an on-disk figure only**:
+   oNPU re-packs to int8 with a 4-byte fp32 scale per row, which measures **7.99 bits/w on ChatGLM3-6B**
+   (`packed_weight_bytes` 5,991,563,264) and **7.98 on MiniCPM3-4B** (3,992,289,280) — i.e. **≈equal to
+   w8a8's 8.0, not 6 % more**, so there is **no** extra-bytes credit: equal traffic, and the tok/s delta is
+   **engine**, with **zero conversions required**.
+5. **Fixing the rival harness unblocks the quality gate.** `rkllm/rkllm.json` emits **no
+   `generated_ids` at all**, so "tokens ref to rkllm" was never checkable. Recording ids in the rival
+   runner is small, independent work and it is a prerequisite for every quality claim above.
+
+**Note on the FP16 lever's future:** the quality NO-GO was certified against **our own fp32 reference**
+built on an **uncalibrated Q8_0** checkpoint. RKLLM's own attention datapath **is FP16 CNA on the NPU**
+by design. Once the `.rkllm` w8a8 artifact is ingested (item 1), the correct quality gate becomes
+"does this model match **RKLLM's own** token stream" rather than "does it match our fp32 build" — so
+the fairness work and the prefill win are **the same piece of work**, and that is the only route by
+which the measured prefill speed advantage becomes legitimate. Treat this as a **hypothesis to verify**,
+not a settled result.
+
+Anything in this file that says "oNPU is faster than RKLLM" without naming LFM, the phase, the
+attention path and the cohort window is **superseded by this section**.
+
 ## MiniCPM3-4B prefill: FP16 attention lever is FASTER but quality NO-GO — lever closed, November 10, 2026 (final)
 
 **STATUS: LEVER CUT — speed measured and reproducible, quality parity FAILS. Not shipped: the
@@ -208,6 +316,15 @@ trajectory 2407 → 1706 ms, still ~−14% behind the recorded RKLLM 1461.6 ms. 
 
 Updated target table:
 
+> **⚠️ SUPERSEDED / DO NOT QUOTE (see "READ THIS FIRST" at the top of this file).** Two defects:
+> (1) the MiniCPM3 row mixes an **RKLLM median from soak-v5** with an **oNPU median from soak-v6** —
+> different thermal windows ~2 h apart, and the rival drifted −26 ms between them, so it is not a
+> comparison; (2) the header labels every row **W8A8** while our oNPU artifacts are **Q8_0 GGUFs**, so
+> none of these rows except LFM2.5-VL is a w8a8-vs-w8a8 claim. Correct same-window rows: prefill
+> **LOSE** +54.7 / +59.7 ms (exact build), prefill **WIN** 1.0701× only with the **quality NO-GO** fp16
+> lever (cohort-224828), decode **WIN** 1.0389× / 1.0115×. The corrected
+> phase-and-window-tagged table lives in the top section.
+
 | Model (128 in / 64 out / ctx 512, W8A8) | Local RKLLM (clean) | Local oNPU (validated stack) | Verdict |
 |---|---:|---:|---|
 | LFM2.5-VL 450M | 103.70 ms / 54.58 tok/s | 70.13 ms / 67.59 tok/s | oNPU wins both |
@@ -338,6 +455,16 @@ dates):
 | LFM2.5-VL 450M | 103.70 ms / 54.58 tok/s | 70.13 ms / 67.59 tok/s | oNPU wins both (unchanged) |
 | ChatGLM3-6B | 1372.5 ms prefill / 5.0630 decode | **1261.5 ms prefill / 5.1212 decode** | prefill 1.09x, **decode 1.0115x (win, soak-v18)** |
 | MiniCPM3-4B | 1461.6 ms / 5.785 tok/s | 2300.4–2412.5 ms / 5.309–5.342 tok/s | **remaining target: behind both phases** |
+
+> **⚠️ PARTLY SUPERSEDED — see the mixed-window rule in "READ THIS FIRST" §A.** The ChatGLM3 row is **better** than this table
+> says, but the row as printed is still a two-window composite: `1261.5` is the Nov-6 `tg-decode-all`
+> oNPU arm while `5.1212` / `5.0630` come from `soak-v18`, and `1372.5` is the Nov-6 rival. The
+> **same-window paired** measurement in `soak-v18.json` (55 °C start gate on all 3 pairs, NPU 1 GHz on
+> all 7 of the rival's trials, identical token stream on every measured trial of every pair) is
+> **oNPU TTFT 1123.5 / 1129.6 / 1115.9 ms vs rival 1352.1 / 1348.5 / 1356.5 ⇒ 0.8226–0.8377×,
+> median 0.831× (oNPU ~+229 ms ahead, ~1.20× faster)**. So ChatGLM3's prefill win is **~1.20× on a
+> same-window paired basis**, not the 1.09× shown here, and it is the **second fair claim after LFM**
+> (still Q8_0-vs-downloaded-w8a8 on the artifact axis).
 
 Fairness: W8A8 only; a win claim requires identical `generated_ids` across all
 trials; the MiniCPM3 checkpoint-identity caveat stated below still applies.
