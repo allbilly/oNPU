@@ -1,0 +1,15 @@
+{
+  "model": "Qwen3-VL",
+  "size": "2B",
+  "source_model": "Qwen/Qwen3-VL-2B-Instruct",
+  "repo": "Qwen/Qwen3-VL-2B-Instruct-GGUF",
+  "revision": "52d6c8ffea26cc873ac5ad116f8631268d7eb503",
+  "filename": "Qwen3VL-2B-Instruct-Q8_0.gguf",
+  "expected_sha256": "1e8db19207c8ce0733ddd78c2eff8a9e22c27c82f4443df94c25792ed8fe04f2",
+  "expected_bytes": 1834427424,
+  "checkpoint": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3-VL-2B/Qwen3VL-2B-Instruct-Q8_0.gguf",
+  "complete": true,
+  "connections": 4,
+  "downloaded_bytes": 1834427424,
+  "sha256": "1e8db19207c8ce0733ddd78c2eff8a9e22c27c82f4443df94c25792ed8fe04f2"
+}

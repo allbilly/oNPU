@@ -1,0 +1,15 @@
+{
+  "model": "DeepSeekOCR",
+  "size": "3B(A570M)",
+  "source_model": "deepseek-ai/DeepSeek-OCR",
+  "repo": "ggml-org/DeepSeek-OCR-GGUF",
+  "revision": "7086620c3e417c744eb30dd3090fd053c6bb2e5e",
+  "filename": "DeepSeek-OCR-Q8_0.gguf",
+  "expected_sha256": "81ede3e256230707dccf7fa052570c3a939d57db99de655f43cbb1a830d14d92",
+  "expected_bytes": 3126139712,
+  "checkpoint": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/DeepSeekOCR-3B(A570M)/DeepSeek-OCR-Q8_0.gguf",
+  "complete": true,
+  "connections": 4,
+  "downloaded_bytes": 3126139712,
+  "sha256": "81ede3e256230707dccf7fa052570c3a939d57db99de655f43cbb1a830d14d92"
+}

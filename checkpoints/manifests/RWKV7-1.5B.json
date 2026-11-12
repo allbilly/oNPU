@@ -1,0 +1,15 @@
+{
+  "model": "RWKV7",
+  "size": "1.5B",
+  "source_model": "RWKV/RWKV7-Goose-World3-1.5B-HF",
+  "repo": "mradermacher/RWKV7-Goose-World3-1.5B-HF-GGUF",
+  "revision": "31e13c6a05957eac3798b245268403192d484c0a",
+  "filename": "RWKV7-Goose-World3-1.5B-HF.Q8_0.gguf",
+  "expected_sha256": "dfad28509a04d6ea719f441834fa33b1f53ef5471e927a7bcae847894ff07d1c",
+  "expected_bytes": 1693647168,
+  "checkpoint": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/RWKV7-1.5B/RWKV7-Goose-World3-1.5B-HF.Q8_0.gguf",
+  "complete": true,
+  "connections": 4,
+  "downloaded_bytes": 1693647168,
+  "sha256": "dfad28509a04d6ea719f441834fa33b1f53ef5471e927a7bcae847894ff07d1c"
+}

@@ -1,0 +1,15 @@
+{
+  "model": "Gemma4",
+  "size": "E2B",
+  "source_model": "google/gemma-4-E2B-it",
+  "repo": "bartowski/google_gemma-4-E2B-it-GGUF",
+  "revision": "81012ba3538e061d5ee003f11f25335b17f82e2d",
+  "filename": "google_gemma-4-E2B-it-Q8_0.gguf",
+  "expected_sha256": "bb145c0e8c2ede3b6992b881f7eefe6b33275eeb9998f450b5c72f4eb1d78732",
+  "expected_bytes": 4967497184,
+  "checkpoint": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Gemma4-E2B/google_gemma-4-E2B-it-Q8_0.gguf",
+  "complete": true,
+  "connections": 4,
+  "downloaded_bytes": 4967497184,
+  "sha256": "bb145c0e8c2ede3b6992b881f7eefe6b33275eeb9998f450b5c72f4eb1d78732"
+}

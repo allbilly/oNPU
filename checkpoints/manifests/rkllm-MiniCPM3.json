@@ -1,0 +1,9 @@
+{
+  "complete": true,
+  "path": "/home/orangepi/vlm-bench/rkllm-target-reproduction-20261106/artifacts/MiniCPM3-4B_RK3588_w8a8.rkllm",
+  "bytes": 4510237828,
+  "sha256": "3815a59593df7aebda90f86844caf2fd625d9d0e996e35aa31fd74790d10b130",
+  "source": "HanzoHuang/MiniCPM3-4B-RKLLM",
+  "file": "RK3588/MiniCPM3-4B_RK3588_w8a8.rkllm",
+  "note": "third-party toolkit 1.3.0 RK3588 w8a8 export; optimization_level not stated"
+}

@@ -1,0 +1,14 @@
+{
+  "model": "Qwen3.5",
+  "size": "0.8B",
+  "source_model": "Qwen/Qwen3.5-0.8B",
+  "repo": "unsloth/Qwen3.5-0.8B-GGUF",
+  "revision": "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+  "filename": "Qwen3.5-0.8B-Q8_0.gguf",
+  "expected_sha256": "0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c",
+  "expected_bytes": 811843840,
+  "checkpoint": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3.5-0.8B/Qwen3.5-0.8B-Q8_0.gguf",
+  "complete": true,
+  "downloaded_bytes": 811843840,
+  "sha256": "0ad885ffd4bb022fc4f0d33a3308fa108ef8613159d3b3a67e23abca056b7a6c"
+}

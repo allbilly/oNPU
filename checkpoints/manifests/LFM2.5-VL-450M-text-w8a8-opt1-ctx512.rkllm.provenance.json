@@ -1,0 +1,27 @@
+{
+  "input": "/models",
+  "input_files": {
+    "LICENSE": "4d28ca14dedc0b3d0fcc2b3339f0e79931faa33874f3d24f522183a8fc70068c",
+    "chat_template.jinja": "309e586e2eda3d7f2db1e2a045bfb07f4c83798b23f7ac587954426302d508e9",
+    "config.json": "650701389fdb3b64148a1e0f72c33691a90dc9a8aea62668ad292734ece2debc",
+    "generation_config.json": "40d17f9ec64c97e8fd5400540960b6a9761ed6d6acc0b1ab6a6656055e4755b3",
+    "model.safetensors": "969cc4801110cf960047415a348c37afcc4fd9dedcae051ab7f987f68bbbdfcf",
+    "tokenizer.json": "f3910942aa907c48b0cc20ec426ee38bfa8dcda8feecf035ced981918cb30f14",
+    "tokenizer_config.json": "aed83606e95db808fc4d5312bf117605360e770bfef5a6028c348c3981ce143a"
+  },
+  "output": "/out/artifacts/LFM2.5-VL-450M-text-w8a8-opt1-ctx512.rkllm",
+  "toolkit_version": "1.3.1",
+  "do_quantization": true,
+  "quantized_dtype": "w8a8",
+  "quantized_algorithm": "normal",
+  "optimization_level": 1,
+  "target_platform": "rk3588",
+  "num_npu_core": 3,
+  "max_context": 512,
+  "dataset": "/out/data_quant_1.json",
+  "started": 1793973458.202854,
+  "complete": true,
+  "output_sha256": "4bde3cfcc090710dd4322d4a46bbd739440fc711857d0432a1fb31729856081f",
+  "output_bytes": 500308324,
+  "finished": 1793989762.9348152
+}

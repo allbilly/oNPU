@@ -1,0 +1,15 @@
+{
+  "model": "ChatGLM3",
+  "size": "6B",
+  "source_model": "THUDM/chatglm3-6b",
+  "repo": "mradermacher/chatglm3-6b-GGUF",
+  "revision": "b79a62fe07eb5135732d341cd8cce1777e4a7788",
+  "filename": "chatglm3-6b.Q8_0.gguf",
+  "expected_sha256": "ff3a1fdb079623ce66db88c005d7cc4c03aa0640e01cac5418cdaa2e9271973b",
+  "expected_bytes": 6636363616,
+  "checkpoint": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/ChatGLM3-6B/chatglm3-6b.Q8_0.gguf",
+  "complete": true,
+  "connections": 4,
+  "downloaded_bytes": 6636363616,
+  "sha256": "ff3a1fdb079623ce66db88c005d7cc4c03aa0640e01cac5418cdaa2e9271973b"
+}

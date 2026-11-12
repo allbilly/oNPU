@@ -1,0 +1,16 @@
+{
+  "complete": true,
+  "repo": "rasyosef/Qwen3.5-2B-DFlash2",
+  "revision": "c9aefeb3bccf819f3575521801d95b3ace87f8e7",
+  "sha256": "a9f6d56744e3a23ea50eaf20fe2115832ae5364ad607a416a48f96b8800fbb8e",
+  "bytes": 708494328,
+  "config_sha256": "f290e9af60a11850b747015ae437da91706405a180d85d95c736ee6ad3c6420d",
+  "tensors": 66,
+  "parameters": 354243584,
+  "dtypes": [
+    "BF16"
+  ],
+  "weights": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/DFlash2-Qwen3.5-2B/model.safetensors",
+  "header": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/DFlash2-Qwen3.5-2B/safetensors-header.json",
+  "remote_code_executed": false
+}

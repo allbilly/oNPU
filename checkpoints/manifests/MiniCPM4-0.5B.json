@@ -1,0 +1,14 @@
+{
+  "model": "MiniCPM4",
+  "size": "0.5B",
+  "source_model": "openbmb/MiniCPM4-0.5B",
+  "repo": "mradermacher/MiniCPM4-0.5B-GGUF",
+  "revision": "232b2c20f1350b2dc667684f88c0737d7a070c2f",
+  "filename": "MiniCPM4-0.5B.Q8_0.gguf",
+  "expected_sha256": "d69653113b3559808359cdac50644c54f7aa18bd31204c69310dc8a22725548f",
+  "expected_bytes": 462829184,
+  "checkpoint": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/MiniCPM4-0.5B/MiniCPM4-0.5B.Q8_0.gguf",
+  "complete": true,
+  "downloaded_bytes": 462829184,
+  "sha256": "d69653113b3559808359cdac50644c54f7aa18bd31204c69310dc8a22725548f"
+}

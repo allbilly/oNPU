@@ -1,0 +1,15 @@
+{
+  "model": "Spark-X2.5",
+  "size": "1.7B",
+  "source_model": "XHToken/Spark-X2.5-1.7B",
+  "repo": "XHToken/Spark-X2.5-1.7B-GGUF",
+  "revision": "1f7fa33b1245c14730da39e125714ad3a327901b",
+  "filename": "Spark-X2.5-1.7B-Q8_0.gguf",
+  "expected_sha256": "cd77c03185a834bb1162a4b7713520be5838058bfc54873645beff470bb24442",
+  "expected_bytes": 1820112704,
+  "checkpoint": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Spark-X2.5-1.7B/Spark-X2.5-1.7B-Q8_0.gguf",
+  "complete": true,
+  "connections": 4,
+  "downloaded_bytes": 1820112704,
+  "sha256": "cd77c03185a834bb1162a4b7713520be5838058bfc54873645beff470bb24442"
+}

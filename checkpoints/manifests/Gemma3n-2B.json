@@ -1,0 +1,15 @@
+{
+  "model": "Gemma3n",
+  "size": "2B",
+  "source_model": "google/gemma-3n-E2B-it",
+  "repo": "bartowski/google_gemma-3n-E2B-it-GGUF",
+  "revision": "5653037844acaa15cd8bb04a062cc33def399738",
+  "filename": "google_gemma-3n-E2B-it-Q8_0.gguf",
+  "expected_sha256": "7cdd95b247bc16eba3c5d2eca52ad3573ea7817a2bd15c03be84bb96dba2ae98",
+  "expected_bytes": 4788112480,
+  "checkpoint": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Gemma3n-2B/google_gemma-3n-E2B-it-Q8_0.gguf",
+  "complete": true,
+  "connections": 4,
+  "downloaded_bytes": 4788112480,
+  "sha256": "7cdd95b247bc16eba3c5d2eca52ad3573ea7817a2bd15c03be84bb96dba2ae98"
+}

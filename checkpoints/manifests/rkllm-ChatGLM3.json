@@ -1,0 +1,9 @@
+{
+  "complete": true,
+  "path": "/home/orangepi/vlm-bench/rkllm-target-reproduction-20261106/artifacts/chatglm3-6b-rk3588-w8a8-opt0.rkllm",
+  "bytes": 6533268804,
+  "sha256": "33eca8fe307a22762116ac52ed769d2c70bb44ce3e169860650503b5f95c35ba",
+  "source": "c01zaut/chatglm3-6b-rk3588-1.1.4",
+  "file": "chatglm3-6b-rk3588-w8a8-opt-0-hybrid-ratio-0.0.rkllm",
+  "note": "w8a8 opt-0, declared RKLLM 1.1.4 compatibility; 1.3.1 acceptance untested"
+}

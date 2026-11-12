@@ -1,0 +1,15 @@
+{
+  "model": "Phi3",
+  "size": "3.8B",
+  "source_model": "microsoft/Phi-3-mini-4k-instruct",
+  "repo": "bartowski/Phi-3-mini-4k-instruct-GGUF",
+  "revision": "e1447f6da0be91f91683c5d19f938d4f51122d88",
+  "filename": "Phi-3-mini-4k-instruct-Q8_0.gguf",
+  "expected_sha256": "0ac8ee48aeebf7d1b354691fd1e29e91c32ad88bbad10ad45ac880dcd4372a47",
+  "expected_bytes": 4061221376,
+  "checkpoint": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Phi3-3.8B/Phi-3-mini-4k-instruct-Q8_0.gguf",
+  "complete": true,
+  "connections": 4,
+  "downloaded_bytes": 4061221376,
+  "sha256": "0ac8ee48aeebf7d1b354691fd1e29e91c32ad88bbad10ad45ac880dcd4372a47"
+}

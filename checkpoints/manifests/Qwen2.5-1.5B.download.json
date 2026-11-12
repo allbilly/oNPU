@@ -1,0 +1,13 @@
+{
+  "model": "Qwen2.5",
+  "size": "1.5B",
+  "source_model": "Qwen/Qwen2.5-1.5B-Instruct",
+  "gguf_repo": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+  "revision": "91cad51170dc346986eccefdc2dd33a9da36ead9",
+  "filename": "qwen2.5-1.5b-instruct-q8_0.gguf",
+  "expected_sha256": "d7efb072e7724d25048a4fda0a3e10b04bdef5d06b1403a1c93bd9f1240a63c8",
+  "expected_bytes": 1894532128,
+  "checkpoint": "/home/orangepi/vlm-bench/baseline-20261021/qwen2.5-1.5b-instruct-q8_0.gguf",
+  "complete": true,
+  "sha256": "d7efb072e7724d25048a4fda0a3e10b04bdef5d06b1403a1c93bd9f1240a63c8"
+}

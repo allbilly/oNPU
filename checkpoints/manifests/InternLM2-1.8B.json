@@ -1,0 +1,14 @@
+{
+  "model": "InternLM2",
+  "size": "1.8B",
+  "source_model": "internlm/internlm2-chat-1_8b",
+  "repo": "mradermacher/internlm2-chat-1_8b-GGUF",
+  "revision": "32bfd162be034fefac94374bcb7df6618c0fd697",
+  "filename": "internlm2-chat-1_8b.Q8_0.gguf",
+  "expected_sha256": "97e3d100a75859d751809e543efa50b2d5db1a9ae27df0469f8ee30a1bf131db",
+  "expected_bytes": 2009613632,
+  "checkpoint": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/InternLM2-1.8B/internlm2-chat-1_8b.Q8_0.gguf",
+  "complete": true,
+  "downloaded_bytes": 2009613632,
+  "sha256": "97e3d100a75859d751809e543efa50b2d5db1a9ae27df0469f8ee30a1bf131db"
+}
