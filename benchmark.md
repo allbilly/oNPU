@@ -40,7 +40,7 @@ figure from a different cohort is not a comparison"). The only admissible rows a
 
 | cohort (tree, attention path) | oNPU | RKLLM | same window | verdict |
 |---|---:|---:|---|---|
-| **soak-v5 / soak-v6** (`tg-exp-h5`, **exact FP32, shipped**) | **1477.5 / 1466.1 ms** | 1427.3 / ~1400 ms | ✅ paired ABBA | **LOSE +54.7 … +59.7 ms, sign 0/7 and 0/5** |
+| **soak-v5 / soak-v6** (`tg-exp-h5`, **exact FP32, shipped**) | **1477.5 / 1466.1 ms** | 1427.3 / ~1400 ms | ✅ paired ABBA | **LOSE. soak-v5: oNPU ahead 0/7 pairs. soak6: 2/7 ahead (those 2 pairs have a bimodal hot rival at 1548.6/1570.9 ms); on its 5 normal-mode pairs oNPU loses 0/5** |
 | **cohort-224828** (`tg-exp-attnnpu`, `ONPU_ATTN_FP16_NPU=1`) | **1304.3 ms** | **1395.7 ms** | ✅ single window, two comparator passes | **WIN 1.0701× (+91.4 ms)** |
 
 **Both rows are measured; they differ only in which attention path is enabled.** The current answer for
@@ -96,9 +96,10 @@ model** (`analysis/minicpm3/prefill/BENCHMARK_MODEL_INVENTORY.md`, committed `d7
 MiniCPM3 are **downloaded from third parties with no or unknown provenance**. The other 18 rows have
 **no artifact at all**, so no w8a8-vs-w8a8 claim is possible for them.
 
-⇒ **Only the LFM2.5-VL row is a fair, auditable, both-phase win.** ChatGLM3 and MiniCPM3 are real for
-*these two specific artifacts*, but they are a **Q8_0-vs-third-party-w8a8** comparison, not
-w8a8-vs-w8a8. Do not upgrade those rows to competitor-parity grade.
+⇒ **Only the LFM2.5-VL row is *auditable*** (we built its rival ourselves, so its provenance is
+checkable). All three of LFM, ChatGLM3 and MiniCPM3 are real same-window, both-phase wins **for these
+specific artifacts**; what differs is evidence grade, not the result. None of them is a
+w8a8-vs-w8a8 claim — do not upgrade those rows to competitor-parity grade.
 
 ### D. What would make the rest fair, and the one lever that is already free
 
@@ -168,7 +169,12 @@ coherent English prose on the same prompt. `r2_wikitext` reproduces the identica
 and run (prompt-independent), and the reference prompt shows the same failure mode. Both engines
 start from the same tokens, so the divergence is the engine's numerical path, not the prompt.
 
-**Root cause: inherent systematic FP16-rounding accumulation — no wiring/plan bug remains.** The
+**Root cause recorded on 2026-11-10 as "inherent systematic FP16-rounding accumulation — no
+wiring/plan bug remains". That verdict is SUPERSEDED (see the top of this file): the 2026-11-12
+measurements put fp16-vs-exact **prefill** logits at max │Δ│ 0.0064 / top-1 128/128 with the
+attention pool and 62/62 `cache_k` bit-identical, so the divergence is **post-prefill** and its
+cause is **UNIDENTIFIED**. The evidence chain below is retained as the 2026-11-10 measurement
+record, not as the current explanation.** The
 complete evidence chain (three independent reproductions; artifacts listed below):
 - device plans/packs are correct on real data: QK `scores == qa @ deblock(ka)^T` rel 1e-7..6e-7,
   softmax pack bit-identical to the shipped order (2.44e-4 vs float32 exact), PV `ctx == prob @
@@ -464,7 +470,7 @@ dates):
 |---|---:|---:|---|
 | LFM2.5-VL 450M | 103.70 ms / 54.58 tok/s | 70.13 ms / 67.59 tok/s | oNPU wins both (unchanged) |
 | ChatGLM3-6B | 1372.5 ms prefill / 5.0630 decode | **1123.5 ms prefill** / 5.1212 decode | **prefill 1.204x (soak-v18 same window), decode 1.0115x (win)** |
-| MiniCPM3-4B | 1427.3 ms / 5.8260 tok/s | 1304.3 ms / 6.160 tok/s | **prefill WIN 1.0701x and decode WIN 1.0400x** (`cohort-224828`, both NPU-pinned 1 GHz) — build-gated on `ONPU_ATTN_FP16_NPU=1` whose output diverges (4 distinct ids/64, cause unidentified) |
+| MiniCPM3-4B | 1395.7 ms / 5.923 tok/s | 1304.3 ms / 6.160 tok/s | **prefill WIN 1.0701x and decode WIN 1.0400x** (`cohort-224828`, both NPU-pinned 1 GHz) — build-gated on `ONPU_ATTN_FP16_NPU=1` whose output diverges (4 distinct ids/64, cause unidentified). Both columns are the **same window**; the shipped exact build is a separate row in "READ THIS FIRST" §A |
 
 > **⚠️ PARTLY SUPERSEDED — see the mixed-window rule in "READ THIS FIRST" §A.** The ChatGLM3 row is **better** than this table
 > says, but the row as printed is still a two-window composite: `1261.5` is the Nov-6 `tg-decode-all`

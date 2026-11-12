@@ -18,8 +18,10 @@ The API provides OpenAI-compatible chat completions at `/v1/chat/completions`. S
 
 See [benchmark.md](benchmark.md) for the RK3588 model comparison, measured local baselines, and remaining qualification work.
 Per-model evidence ledgers: [chatglm.md](chatglm.md) (ChatGLM3-6B, decode wins bit-exactly) and
-[minicpm3.md](minicpm3.md) (MiniCPM3-4B, decode wins / prefill measured 6.5% behind with the full
-CPU+NPU decomposition for both engines).
+[minicpm3.md](minicpm3.md) (MiniCPM3-4B: decode wins, and prefill wins **1.0701×** (`cohort-224828`,
+1304.3 vs 1395.7 ms) **with the default-OFF `ONPU_ATTN_FP16_NPU=1` build**, whose output currently
+diverges (4 distinct ids/64) with an unidentified cause; the shipped exact-FP32 build trails prefill
+by **+63.2 ms**, and the full CPU+NPU decomposition for both engines is in that ledger).
 
 ## GPU-first serving and optional NPU assistance
 
