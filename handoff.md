@@ -6,6 +6,85 @@ supersedes the prefill framing** in that file and in `AGENTS.md`.
 
 ---
 
+## 0.0 **READ THIS FIRST — the comparison is UNFAIR in a way that invalidates most win claims**
+
+This supersedes any per-model "we beat RKLLM" statement in this file, `progress.md`, `benchmark.md`
+and `AGENTS.md`, **except for LFM2.5-VL**.
+
+### What the official table actually claims
+
+`~/rkllm/benchmark.md`, RK3588 section: **all 21 LLM rows are `w8a8`** (zero exceptions), with
+`optimization_level=0` and max CPU/NPU clocks. File-wide dtype counts: `w8a8` 51, `w4a16` 25,
+`w4a16_g128` 23 — the `w4a16` blocks are a **separate quantisation for the same models** (e.g. MiniCPM3
+w8a8 = 1408.49 ms / 5.94 tok/s vs w4a16 = 2536.68 / 4.87). **The only FP16 mention in the entire file is
+the multimodal img/audio encoders on RKNN — no LLM row is FP16.**
+
+### What we actually run on the oNPU side
+
+**A Q8_0 GGUF from a third-party republisher, for every single model.** Full table with sources is in
+`analysis/minicpm3/prefill/BENCHMARK_MODEL_INVENTORY.md` (committed `d74a725`).
+
+### The five-way mismatch
+
+| dimension | oNPU | RKLLM |
+|---|---|---|
+| container format | **GGUF Q8_0** | **`.rkllm`** |
+| weight quantisation | block-wise, **~8.5 bits/weight** | per-channel, **8 bits** |
+| activation quantisation | **per-token INT8, applied at runtime** | **8-bit, baked in by the converter** |
+| calibration | **none** (runtime per-token max) | converter `normal` algorithm with a dataset |
+| attention datapath | **exact FP32 on CPU** (or fp16 NPU with the lever) | **FP16 CNA on the NPU** |
+| source checkpoint | a **GGUF republisher's repack** | the converter's input |
+
+**Both are "8-bit weights", but they are not the same scheme and not the same source. That is why token
+streams differ, and why the comparison is not like-for-like.**
+
+### Coverage — we hold a w8a8 rival for **3 of 21** models
+
+| model | oNPU side | RKLLM side | auditable? |
+|---|---|---|---|
+| **LFM2.5-VL 450M** | `LiquidAI` **official** GGUF → Q8_0 | **SELF-CONVERTED by us**: toolkit 1.3.1, w8a8, `normal`, `opt0`, ctx512, receipt on disk | ✅ **YES — the only one** |
+| **ChatGLM3-6B** | `mradermacher` Q8_0 | **DOWNLOADED**, no `.provenance.json`, only a `.sha256` | ⚠️ **NO** |
+| **MiniCPM3-4B** | `mradermacher` Q8_0 | **DOWNLOADED** `HanzoHuang/…`, toolkit 1.3.0, **`optimization_level` unstated** | ⚠️ **NO** |
+| other 18 rows | `mradermacher`/`bartowski`/`unsloth`/`XHToken`/`ggml-org` Q8_0 (17 have a checkpoint; Qwen2/Qwen3/TinyLLAMA/Qwen2.5 have none; TeleChat2 is **F16**) | **we have no artifact at all** | ❌ **impossible** |
+
+**Rule for reading anything from this campaign:** a per-model speed claim compares a **Q8_0 runtime
+repack** against a **w8a8 artifact of unknown provenance**. Only **LFM** is a like-for-like w8a8
+comparison. Do not present the others as w8a8-vs-w8a8 parity.
+
+### What the MiniCPM3 numbers therefore mean
+
+`cohort-224828` (every gate passed) measured **prefill 1.0701× and decode 1.0400×** for *these two
+artifacts*. **That is a real measurement of the two things on this box — it is not a claim that oNPU's
+w8a8 beats RKLLM's w8a8**, because we never ran our own w8a8.
+
+### How to fix the fairness (and why it is expensive)
+
+`convert_gguf.py` **cannot ingest a quantised GGUF** — it rejected ours with
+`ERROR: Not support GGMLQuantizationType: MOSTLY_Q8_0!` (`load_gguf failed: -1`, 118 s into the load
+phase; this was *not* an OOM). It needs **F16/F32 input**, so each audited conversion is:
+
+```
+HF weights (7.6 GB pytorch_model.bin is present) → F16 GGUF → w8a8 .rkllm
+```
+
+- **LFM's QEMU build took 2 h 08 m** for a 450M model.
+- MiniCPM3 (4B) previously **OOM-killed at exit 137** from the HF bin; mitigations now identified but
+  untried: `--memory=6g --memory-swap=10g`, `OMP_NUM_THREADS=2`, F16-GGUF intermediate, idle box.
+- **A full 21-model audited sweep ≈ 40–60 h of box time** — not a single session.
+
+**Cheapest auditable wins, in order:**
+
+1. **MiniCPM3**: HF → F16 GGUF → w8a8. Makes the only *deficit-phase* model genuinely comparable.
+2. **ChatGLM3**: same route. Currently a download of unknown provenance.
+3. Where an **official** GGUF exists (LFM ✅ done, Qwen3-VL available), prefer it.
+
+### Prerequisites for the conversion are ALL verified present
+
+HF weights 7.6 GB ✅ · converter image `qwen3-rkllm-converter:1.3.1-local` (2.74 GB) ✅ · Docker working ✅
+· working recipe `run_lfm_convert.sh` (`--platform=linux/amd64 --entrypoint=/qemu` + python3.10) ✅
+· 14.5 GB RAM free + 7.8 GB zram ✅. **Docker supplies the QEMU emulation, so the absent host
+`qemu-x86_64` is irrelevant.**
+
 ## 0. The question the user just asked, and the answer
 
 > *"why can't we just replay the dumped CPU and NPU work and replay them on oNPU and be on par with
