@@ -271,6 +271,35 @@ For TinyLLAMA, the newer focused recipe is 358.06 tok/s, not the old 235.05 swee
 
 See [Gemma4 and DeepSeek qualification](gemma4-deepseek.md) for the current API cohorts, the shared-worker improvement, independent text-quality references, BOS-oracle correction, resumed-reference provenance and rejected experiments. This later evidence supersedes earlier pending status for these two context-512 text workloads; it does not qualify full OCR or model-maximum contexts.
 
+## CORRECTION (2026-11-12): the "W8A8 only" fairness rule is RETRACTED as a *prescription*
+
+The phrase below ("Matched local comparison, W8A8 only") described a **historical cohort's
+configuration**; it must not be read as a rule. As a rule it was **self-authored, had no competitor
+analogue, and closed the only measured-winning lever.** Verified replacement:
+
+- **w8a8 is the model FORMAT** in the official RKLLM benchmark table (`~/rkllm/benchmark.md`: every LLM
+  row is w8a8 at `optimization_level=0`; the sole FP16 mention is the img/audio encoders).
+- **RKLLM's attention datapath is FP16 CNA on the NPU** (captured programs, `0x1034 = 192 = 2*96`).
+  Format and datapath are different layers; both are true.
+- **The rival emits no token ids** (`rkllm/rkllm.json` has no `generated_ids`), so "identical
+  `generated_ids` vs RKLLM" was **never checkable**. "Bit-exact" = identical to **our own recorded
+  reference** (`analysis/minicpm3/recorded_reference.json`, sha `69d2b997…`).
+- Compare **timing** against RKLLM. Compare **quality** by coherence and logit distance.
+
+**Verified final cohort `cohort-224828` (2026-11-12 22:48, every gate passed — prewarm 4.9 GB/s, 44 °C
+before each arm, 0/15 trials below 1 GHz, both comparator medians within 5.5 ms):**
+
+| phase | oNPU | RKLLM | ratio |
+|---|---:|---:|---:|
+| prefill (TTFT) | **1304.3 ms** (sd 1.5) | **1395.7 ms** (sd 8.4) | **1.0701×** |
+| decode | **6.160 tok/s** | **5.923 tok/s** | **1.0400×** |
+
+**Caveat, stated in the same breath:** that prefill win requires `ONPU_ATTN_FP16_NPU=1` (default-OFF), and
+that build emits **4 distinct tokens/64**. The shipped exact-FP32 build **loses** prefill by
+**64.7–98.5 ms** across five cohorts. Measurements on this box must also respect a hard constraint:
+**15 GB RAM vs oNPU-arm 9.4 GB RSS + 4.51 GB `.rkllm`** ⇒ a rival pass *after* the oNPU arm is
+cold-cache invalid, so comparator passes must run **before** it.
+
 ## November 8: ChatGLM3-6B decode, five bit-exact wins (−10.57% → −3.80%)
 
 Matched local comparison, W8A8 only, 55 °C cold-start, 3 interleaved pairs × 5 trials, `taskset -c 4-7`, clocks pinned via `~/oNPU/scripts/prepare_clocks_rk3588.sh`. Reference runs: `~/vlm-bench/rkllm-target-reproduction-20261106/runs/soak-v{3,4,5}-20261108-v1/`.
