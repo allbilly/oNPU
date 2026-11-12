@@ -19,7 +19,19 @@ model, _ = Transformer.from_gguf(CKPT, max_context=max_ctx)
 # bit-identical. Install it here, exactly as benchmark_inference.py does.
 from tinygrad.helpers import getenv                                   # noqa: E402
 from tinygrad.llm.kernels.rockchip_mla_npu_attn import configure_prefill  # noqa: E402
-n_installed = configure_prefill(model)
+# The ARM installs the hook via rockchip_mla_attention.configure(..., pool=pool), where pool comes
+# from rockchip_pool.attention_pool(). The dump previously passed NO pool, and an exact-arm vs dump
+# agreement test showed the dump reproduces the EXACT path even with the flag on -- so the pool is
+# the prime suspect. Build a real pool here unless ONPU_DUMP_NO_POOL=1.
+pool = None
+if not int(os.environ.get('ONPU_DUMP_NO_POOL', '0')):
+    try:
+        from tinygrad.llm.kernels.rockchip_pool import attention_pool
+        pool = attention_pool()
+        print(f'attention_pool created: prefill_address={getattr(pool, "prefill_address", None)}', flush=True)
+    except Exception as exc:
+        print(f'attention_pool unavailable: {type(exc).__name__}: {exc}', flush=True)
+n_installed = configure_prefill(model, pool=pool)
 print(f'configure_prefill installed hook on {n_installed} MLA block(s)', flush=True)
 t = Tensor(ids + [0]*(max_ctx-len(ids)), dtype=dtypes.int32).reshape(1, max_ctx)
 toks = Tensor(ids, dtype=dtypes.int32).reshape(1, len(ids))
