@@ -27,20 +27,34 @@ The capture `~/oNPU/analysis/minicpm3/rkllm-regs/` contains real, replayable NPU
 what they are: 62 layers × 2 chunks × 40 heads × (QK + PV), each a 2-task chain
 `[DPU 69-word staging] → [CNA FP16 matmul 108-word]`, **250.2 ms + 18.6 ms lm_head = 269 ms** of `dom1`.
 
-### Why replay still does not reach parity
+### CORRECTION (2026-11-12 17:15) — the bar as previously stated in this file was WRONG
 
-| # | blocker | detail |
-|---|---|---|
-| 1 | **The dumped math is FP16** | QK/PV are FP16 CNA matmuls (weight stride `192 = 2*96` proves FP16, not int8). The project bar is **identical `generated_ids`** on a **W8A8** basis. Replaying them changes the attention numeric basis — this is exactly the CUT `ONPU_ATTN_FP16_NPU` lever, already measured at **−157.1 ms** but **quality FAIL** (4 distinct ids/128, max run 123, period-1 attractor vs RKLLM's coherent 36). `DOM1_HELPERS.md` line 120 states this as **NOT bit-exact**. |
-| 2 | **Device addresses are baked in** | The PC words embed absolute device offsets (e.g. `0xeff6a000`, `0xefe9e000` — the three per-core ~15–16 MB scratch sets). A replay must re-place those BOs at the identical addresses, which the driver may not honour across a fresh process. Static: `sign-extended address-like operands` decode as scratch bases, not relocatable handles. |
-| 3 | **It replays the vendor's *placement*, not ours** | Replaying the vendor's programs gives us the vendor's device time (269 ms for attention) **and** the vendor's host plumbing (12,890 submits × ~50.8 µs ≈ 655 ms). That is the rival's shape, not a win — it is literally "be RKLLM". |
-| 4 | **Our host work would still stand** | If we replay FP16 attention on the NPU, we delete our 461 ms CPU attention but **add** device time and keep our 195 ms projection + 81 ms pack + 102 ms `E_*`. Net ≈ parity at best, and only after accepting FP16. |
+The paragraph above originally said replay is blocked by "the W8A8 bit-exact bar against RKLLM". **That
+framing was wrong on two counts**, both now verified in `PROVENANCE_AUDIT.md`:
 
-**So: replay is feasible mechanically and blocked *by policy*, not by tooling.** If the user accepts an
-FP16 attention basis, replay/parity becomes reachable *quickly* — that is the honest statement of the
-trade. Under W8A8-bit-exact it is a non-starter. **This is a user decision, not an engineering one.**
+1. **We never compare against RKLLM's token ids, and we CANNOT.** `recorded_reference.json`
+   (sha `69d2b997…`) pins `clean_cohort.dir = runs/clean-minicpm-onpu-20261106` — **an oNPU run**. And
+   RKLLM's report (`rkllm/rkllm.json`) has **no `generated_ids` anywhere** (`has generated_ids: False`);
+   `measured[0]` fields are `prefill_ms / decode_tps / first_token_ms / clocks` — **timing only**.
+   ⇒ **"bit-exact" means *identical to our own recorded oNPU reference* (reproducibility), NOT parity
+   with the competitor.**
+2. **The rival is not uniformly W8A8 — it is MIXED precision.** Its **dom1 attention is FP16 CNA**
+   (`[DPU staging] → [CNA FP16 matmul]`, weight stride `0x1034 = 192 = 2*96` ⇒ 2 B/element), while its
+   **dom0 GEMMs are int8 A16/C4** (SDK recipe decoded in `DISPATCH.md` §5). LFM's artifact *does* prove
+   `quantized_dtype: w8a8` via `provenance.json`; **MiniCPM3's W8A8 label is filename-only — there is no
+   provenance.json for it** and that must be checked before being asserted again.
 
----
+**What replay is actually blocked by:** replaying the dumped FP16 attention would move *our own* numbers
+away from *our own* exact-FP32 reference — that is the real bar, and it is a policy choice. It is **not**
+barred by any comparison to RKLLM, because no such comparison has ever existed.
+
+**Consequence for strategy:** replaying the vendor's FP16 attention would put oNPU on the **same numeric
+basis as the rival** (which is arguably *fairer*, not a violation). The user's replay idea is therefore
+**more defensible than this file first stated**. The one thing that genuinely killed the all-FP16 lever is
+the *quality evidence* — 4 distinct ids/128, max run 123, period-1 attractor vs the rival's coherent
+36 — and that stands on its own, without the false W8A8 rationale.
+
+#### Why replay still does not *automatically* reach parity
 
 ## 1. What is measured and valid
 
