@@ -20,8 +20,9 @@ WIN=(ONPU_MLA_CAUSAL_WORK=1 ONPU_MLA_FUSED_SOFTMAX=1 ONPU_INT8_DECODE_NARROW_CBU
   ONPU_MLA_PROJ_KPAIR=1 ONPU_MLA_PROJ_F32W=1 ONPU_SWIGLU_BATCHED_PACK=1 ONPU_SWIGLU_CHANNEL_SCRATCH=1
   ONPU_CPU_TOKEN_INPUTS=1 ONPU_FFN_PACKED_UPLOAD=1 ONPU_REPLAY_BORROW_BATCH=1 ONPU_REPLAY_BORROW_OUTPUTS=1
   ONPU_REPLAY_NATIVE_FROM=1 ONPU_REPLAY_NATIVE_FROM_LARGE=1 ONPU_ZERO_PAD_VIEWS=1)
-arm(){ local f=$1 flag=$2
- ( cd "$TREE"; env "${WIN[@]}" "ONPU_ATTN_FP16_NPU=$flag" DEV=CPU HALF=1 JIT=1 CAPTURING=1 PARALLEL=8 CC=clang \
+arm(){ local f=$1 flag=$2 jit=${3:-1}
+ local PROF_ENV="ONPU_REPLAY_PROFILE=1 ONPU_REPLAY_PROFILE_OUT=$OUT/profile_$f.jsonl ONPU_REPLAY_DUMP_DTYPES=$OUT/dt_$f.jsonl"
+ ( cd "$TREE"; env "${WIN[@]}" "ONPU_ATTN_FP16_NPU=$flag" $PROF_ENV DEV=CPU HALF=1 JIT=$jit CAPTURING=1 PARALLEL=8 CC=clang \
    PYTHONPATH="$TREE" taskset -c 4-7 "$PY" -m extra.rockchip.benchmark_inference --checkpoint "$CKPT" \
    --input "$TOKENS" --device CPU --precision int8 --prefill on --decode on --context 512 --tokens 64 \
    --warmups 3 --runs 1 --chunk-size 128 --tile-columns 24384 --fuse-projections --cpu-attention \
@@ -32,6 +33,6 @@ arm(){ local f=$1 flag=$2
    --report "$OUT/$f.json" > "$OUT/$f.log" 2>&1 ) || echo "ARMFAIL $f"
  echo "$f done ($(date +%H:%M:%S))"; }
 echo "=== AB_IDS START $(date -Is) OUT=$OUT" | tee "$OUT/run.log"
-arm exact 0
-arm fp16  1
+arm exact 0 1
+arm fp16  1 1
 echo "=== AB_IDS DONE $(date -Is)" | tee -a "$OUT/run.log"
