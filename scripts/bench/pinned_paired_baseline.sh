@@ -19,11 +19,14 @@ WIN=(ONPU_MLA_CAUSAL_WORK=1 ONPU_MLA_FUSED_SOFTMAX=1 ONPU_CPU_MLA_PROJECTION_POO
   ONPU_CPU_TOKEN_INPUTS=1 ONPU_FFN_PACKED_UPLOAD=1 ONPU_REPLAY_BORROW_BATCH=1 ONPU_REPLAY_BORROW_OUTPUTS=1
   ONPU_REPLAY_NATIVE_FROM=1 ONPU_REPLAY_NATIVE_FROM_LARGE=1 ONPU_ZERO_PAD_VIEWS=1)
 T(){ cat /sys/class/thermal/thermal_zone0/temp; }
+cool(){ local i=0 t; while :; do t=$(( $(T)/1000 )); [ "$t" -le "${COOL:-45}" ] && return 0; [ $i -ge 1200 ] && { echo "COOL TIMEOUT at ${t}C"; return 1; }; sleep 15; i=$((i+15)); done; }
 gate(){ local t=$(( $(T)/1000 )); [ "$t" -le 60 ] || { echo "TEMP GATE FAIL ${t}C"; return 1; }
   [ "$(cat /sys/class/devfreq/dmc/cur_freq)" = 2112000000 ] || { echo "DDR NOT PINNED"; return 1; }
   [ "$(cat /sys/class/devfreq/fdab0000.npu/cur_freq)" = 1000000000 ] || { echo "NPU NOT PINNED"; return 1; }
   [ "$(cat /sys/devices/system/cpu/cpufreq/policy6/scaling_cur_freq)" = 2256000 ] || { echo "CPU6 NOT MAX"; return 1; }
   echo "  gate OK: ${t}C ddr=$(cat /sys/class/devfreq/dmc/cur_freq) npu=1GHz cpu6=2.256"; }
+# THROTTLE-AWARE: a 55C start throttles the NPU to 800MHz inside one pass (55->79C), so start at
+# COOL (default 45C) and let every measured trial finish at 1GHz; actual temps are reported.
 echo "=== PINNED PAIRED START $(date -Is) OUT=$OUT" | tee "$OUT/run.log"
 gate || exit 9
 run_rk(){ local f=$1; cat "$RKMODEL" > /dev/null
@@ -31,8 +34,10 @@ run_rk(){ local f=$1; cat "$RKMODEL" > /dev/null
     --model "$RKMODEL" --tokens "$TOKENS" --new-tokens 64 --warmups 3 --runs 5 \
     --runner official --report "$OUT/rkllm/$f.json" > "$OUT/rkllm/$f.log" 2>&1 ) || echo "RK FAIL $f"
   echo "  rkllm $f done temp $(( $(T)/1000 ))C ddr=$(cat /sys/class/devfreq/dmc/cur_freq)" | tee -a "$OUT/run.log"; }
-gate && run_rk rkllm; gate && run_rk rkllm2; gate && run_rk rkllm3
-gate || exit 9
+gate && run_rk rkllm
+cool && gate && run_rk rkllm2
+cool && gate && run_rk rkllm3
+cool && gate || exit 9
 ( cd "$TREE"; env "${WIN[@]}" ONPU_REPLAY_PROFILE=1 ONPU_REPLAY_PROFILE_OUT="$OUT/onpu/profile.jsonl" \
   DEV=CPU HALF=1 JIT=1 CAPTURING=1 PARALLEL=8 CC=clang PYTHONPATH="$TREE" taskset -c 4-7 \
   "$PY" -m extra.rockchip.benchmark_inference --checkpoint "$CKPT" --input "$TOKENS" \
@@ -44,4 +49,22 @@ gate || exit 9
   --cpu-mla-projections --cpu-mla-pack-once --cpu-mla-decode-pool --report "$OUT/onpu/onpu.json" \
   > "$OUT/onpu/onpu.log" 2>&1 ) || echo ONPUFAIL
 echo "  onpu done temp $(( $(T)/1000 ))C" | tee -a "$OUT/run.log"
+# POST-ARM VALIDITY: an arm is void if any measured trial ran at NPU 800 MHz or above 84 C.
+python3 - "$OUT" <<'PY2'
+import json,glob,sys,os
+out=sys.argv[1]; bad=[]
+for f in glob.glob(f'{out}/rkllm/*.json'):
+    d=json.load(open(f))
+    for t in d.get('measured',[]):
+        if t['clocks']['npu_hz']!=1000000000 or t['clocks']['temperature_millidegrees']/1000>84:
+            bad.append((os.path.basename(f),round(t['first_token_ms'],1),t['clocks']['npu_hz']/1e9,round(t['clocks']['temperature_millidegrees']/1000)))
+onp=f'{out}/onpu/onpu.json'
+if os.path.exists(onp):
+    d=json.load(open(onp))
+    for t in [x for x in d.get('trials',[]) if not x.get('warmup')]:
+        if t['clocks_after'].get('/sys/class/devfreq/fdab0000.npu/cur_freq') not in (None,'1000000000'):
+            bad.append(('onpu',round(t['first_token_ms'],1),t['clocks_after'].get('/sys/class/devfreq/fdab0000.npu/cur_freq'),None))
+print('  POST-ARM GATE:', 'PASS' if not bad else f'FAIL - {len(bad)} invalid trials')
+for b in bad[:8]: print('    ',b)
+PY2
 echo "=== DONE $(date -Is) OUT=$OUT" | tee -a "$OUT/run.log"
