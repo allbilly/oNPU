@@ -985,7 +985,7 @@ temperature while its paired arm starts at it, the `>2 °C` start-gap gate rejec
 | tree | role | source directory has `.git`? | frozen snapshot in `~/tinygrad` |
 |---|---|---|---|
 | `/home/orangepi/tinygrad` | Git repo and current active branch `oNPU` | **yes** | active worktree left untouched |
-| `/home/orangepi/tg-decode-all` | **every measurement runs from here** | **no** | `codex/freeze-tg-decode-all-20261113` (`518ea2db`) |
+| `/home/orangepi/tg-decode-all` | **every measurement runs from here** | **no** | `codex/freeze-tg-decode-all-20261113` (`1107c67b`) |
 | `/home/orangepi/tg-exp-attnnpu` | opt-in FP16 NPU-attention experiment | **no** | `codex/freeze-tg-exp-attnnpu-20261113` (`47783ca7`) |
 | `/home/orangepi/tg-exp-h5` | prefill-margin experiment set | **no** | `codex/freeze-tg-exp-h5-20261113` (`bad06095`) |
 

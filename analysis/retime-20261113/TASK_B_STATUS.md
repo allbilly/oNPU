@@ -6,7 +6,7 @@ value-rowmajor+row-fold ~−35, quant reuse ~−11, vs a **+63.2 ms** deficit)".
 was found, because the honest outcome is **blocked on a tree merge, not on a missing lever**. The
 three source snapshots are now committed locally in `~/tinygrad` as `codex/freeze-tg-exp-attnnpu-20261113`
 (`47783ca7`), `codex/freeze-tg-exp-h5-20261113` (`bad06095`), and
-`codex/freeze-tg-decode-all-20261113` (`518ea2db`). They are not pushed yet, and no tree was merged.
+`codex/freeze-tg-decode-all-20261113` (`1107c67b`). They are not pushed yet, and no tree was merged.
 
 ---
 

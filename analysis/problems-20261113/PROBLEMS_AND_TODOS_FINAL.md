@@ -11,8 +11,8 @@ claim; P1 = blocks the next measurement; P2 = publish-grade gap; P3 = hygiene.**
 |---|---|---|---|---|
 | **A1** | The FP16-attention source snapshot is locally committed as `codex/freeze-tg-exp-attnnpu-20261113` (`47783ca7`, parent `3a1b2e1c`). Its 12-file hardware manifest verifies **12/12**. This preserves the build, not a quality endorsement; divergence remains unresolved and the flag stays default-OFF | Original `tg-exp-attnnpu` still has no `.git`; commit tree matches **2,251** source files (excluding its replaced provenance note) | Push the freeze branch to the tinygrad remote | user: authenticate push |
 | **A2** | The prefill-margin snapshot is locally committed as `codex/freeze-tg-exp-h5-20261113` (`bad06095`, parent `3a1b2e1c`); it contains all five margin levers and the four pack-function signatures | Original `tg-exp-h5` still has no `.git`; commit tree matches **2,248** source files | Push the freeze branch to the tinygrad remote | user: authenticate push |
-| **A3** | The benchmark snapshot is locally committed as `codex/freeze-tg-decode-all-20261113` (`518ea2db`, parent `3a1b2e1c`); the source's 14 provenance fingerprints verified **14/14** | Original `tg-decode-all` still has no `.git`; commit tree matches **2,225** source files | Push the freeze branch to the tinygrad remote | user: authenticate push |
-| **A4** | Remote backup remains blocked by authentication. The three freeze branches and existing local commits in both repos are still local-only | Both repos have commits ahead of their remotes; earlier `git push` failed: `could not read Username` | Authenticate, then push the three freeze refs; push the existing branches separately | **you** |
+| **A3** | The benchmark snapshot is locally committed as `codex/freeze-tg-decode-all-20261113` (`1107c67b`, parent `3a1b2e1c`); the source's 14 provenance fingerprints verified **14/14** | Original `tg-decode-all` still has no `.git`; oversized conversation dumps are excluded from the branch tree and remain untouched in the source directory | Push the freeze branch to the tinygrad remote | user: authenticate push |
+| **A4** | The first push was rejected because the decode snapshot contained two conversation dumps over GitHub's 100 MB limit. The branch tip is now filtered; all three refs have **no reachable blob ≥100 MB**. Push from this agent shell then failed because it lacks GitHub credentials | `git rev-list --objects` + `git cat-file`: no oversized blobs reachable; `git ls-remote`: none of the three refs exist remotely | Retry the explicit three-ref push from your authenticated terminal; do not use `git push --all` | **you** |
 | **A5** | The code is now protected from accidental edits by local Git commits, but remains on the same SD card until pushed | Verified refs exist locally; no push attempted | Push A1–A3 before cleanup or another hardware campaign | **you** |
 
 ---
@@ -69,7 +69,7 @@ claim; P1 = blocks the next measurement; P2 = publish-grade gap; P3 = hygiene.**
 | `make check` / `make test` / `make bench` — tier 0 = 9/9 PASS, tier 1 = 38 tests PASS | `7bf6490` |
 | llama.cpp CPU quality bar for **13 models** (PPL fingerprint, deterministic) | `82348a1`, `7107209` |
 | **3 stale rows retimed, all faster**: Qwen2 0.5B 1.54×/1.18×, Qwen2.5 1.5B 1.33×/1.07×, TinyLLAMA 1.28×/1.11× | `cc3de39` |
-| Three source snapshots frozen as local Git branches; active `oNPU` worktree was not changed | `tinygrad` refs `47783ca7`, `bad06095`, `518ea2db`; active branch remains `oNPU` with the same 114 dirty paths |
+| Three source snapshots frozen as local Git branches; active `oNPU` worktree was not changed | `tinygrad` refs `47783ca7`, `bad06095`, `1107c67b`; active branch remains `oNPU` with the same 114 dirty paths |
 
 ---
 
