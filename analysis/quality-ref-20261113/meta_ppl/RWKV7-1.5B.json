@@ -1,0 +1,21 @@
+{
+ "cmd": [
+  "/home/orangepi/rkllama/ggml-org_llama.cpp/build/bin/llama-perplexity",
+  "-m",
+  "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/RWKV7-1.5B/RWKV7-Goose-World3-1.5B-HF.Q8_0.gguf",
+  "-f",
+  "/home/orangepi/vlm-bench/fix-context-wikitext2-test.txt",
+  "-c",
+  "512",
+  "--chunks",
+  "4",
+  "-t",
+  "4",
+  "--seed",
+  "42",
+  "--no-warmup"
+ ],
+ "exit": 0,
+ "wall_s": 177.98,
+ "peak_rss_mb": 3271.4
+}

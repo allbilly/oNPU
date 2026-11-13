@@ -1,0 +1,23 @@
+{
+ "cmd": [
+  "/home/orangepi/rkllama/ggml-org_llama.cpp/build/bin/llama-perplexity",
+  "-m",
+  "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Spark-X2.5-1.7B/Spark-X2.5-1.7B-Q8_0.gguf",
+  "-f",
+  "/home/orangepi/vlm-bench/fix-context-wikitext2-test.txt",
+  "-c",
+  "512",
+  "--chunks",
+  "4",
+  "-b",
+  "512",
+  "-t",
+  "4",
+  "--seed",
+  "42",
+  "--no-warmup"
+ ],
+ "exit": 0,
+ "wall_s": 45.1,
+ "peak_rss_mb": 3824.9
+}

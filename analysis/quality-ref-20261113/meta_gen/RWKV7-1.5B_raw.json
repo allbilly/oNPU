@@ -1,0 +1,20 @@
+{
+ "cmd": [
+  "/home/orangepi/rkllama/ggml-org_llama.cpp/build/bin/llama-completion",
+  "-m",
+  "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/RWKV7-1.5B/RWKV7-Goose-World3-1.5B-HF.Q8_0.gguf",
+  "-p",
+  "The capital of France is",
+  "-n",
+  "16",
+  "--temp",
+  "0",
+  "-t",
+  "4",
+  "--no-warmup",
+  "-no-cnv"
+ ],
+ "exit": 0,
+ "wall_s": 30.45,
+ "peak_rss_mb": 3013.1
+}

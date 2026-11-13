@@ -1,0 +1,613 @@
+[
+ {
+  "model": "Qwen2-0.5B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/Qwen2-0.5B-Instruct-Q8_0.gguf",
+  "arch_dir": "/home/orangepi/vlm-bench/baseline-20261021",
+  "ppl": 14.2899,
+  "sd": 0.93495,
+  "per_chunk": [
+   [
+    1,
+    7.0265
+   ],
+   [
+    2,
+    9.6938
+   ],
+   [
+    3,
+    11.3308
+   ],
+   [
+    4,
+    12.3605
+   ],
+   [
+    5,
+    12.9382
+   ],
+   [
+    6,
+    13.7911
+   ],
+   [
+    7,
+    13.8201
+   ],
+   [
+    8,
+    14.2899
+   ]
+  ],
+  "chunks": 8,
+  "ctx": 512,
+  "exit": 0,
+  "wall_s": 29.7,
+  "peak_rss_mb": 2004.6,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_ppl8/Qwen2-0.5B.log"
+ },
+ {
+  "model": "LFM2.5-VL-450M",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/LFM2.5-VL-450M/LFM2.5-VL-450M-Q8_0.gguf",
+  "arch_dir": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/LFM2.5-VL-450M",
+  "ppl": 36.2898,
+  "sd": 2.72533,
+  "per_chunk": [
+   [
+    1,
+    16.8191
+   ],
+   [
+    2,
+    25.9289
+   ],
+   [
+    3,
+    30.058
+   ],
+   [
+    4,
+    31.2448
+   ],
+   [
+    5,
+    33.8824
+   ],
+   [
+    6,
+    35.3479
+   ],
+   [
+    7,
+    35.4456
+   ],
+   [
+    8,
+    36.2898
+   ]
+  ],
+  "chunks": 8,
+  "ctx": 512,
+  "exit": 0,
+  "wall_s": 20.58,
+  "peak_rss_mb": 1177.4,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_ppl8/LFM2.5-VL-450M.log"
+ },
+ {
+  "model": "MiniCPM4-0.5B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/MiniCPM4-0.5B/MiniCPM4-0.5B.Q8_0.gguf",
+  "arch_dir": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/MiniCPM4-0.5B",
+  "ppl": 19.5836,
+  "sd": 1.34435,
+  "per_chunk": [
+   [
+    1,
+    10.1673
+   ],
+   [
+    2,
+    12.935
+   ],
+   [
+    3,
+    15.2611
+   ],
+   [
+    4,
+    17.0326
+   ],
+   [
+    5,
+    18.8642
+   ],
+   [
+    6,
+    18.7227
+   ],
+   [
+    7,
+    19.2194
+   ],
+   [
+    8,
+    19.5836
+   ]
+  ],
+  "chunks": 8,
+  "ctx": 512,
+  "exit": 0,
+  "wall_s": 28.41,
+  "peak_rss_mb": 1378.4,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_ppl8/MiniCPM4-0.5B.log"
+ },
+ {
+  "model": "Qwen3-0.6B",
+  "gguf": "/home/orangepi/oNPU/.data/models/72717a59205944dc-Qwen3-0.6B-Q8_0.gguf",
+  "arch_dir": "/home/orangepi/oNPU/.data/models",
+  "ppl": 19.1053,
+  "sd": 1.42022,
+  "per_chunk": [
+   [
+    1,
+    9.8198
+   ],
+   [
+    2,
+    13.9835
+   ],
+   [
+    3,
+    15.9048
+   ],
+   [
+    4,
+    17.6587
+   ],
+   [
+    5,
+    18.2431
+   ],
+   [
+    6,
+    18.6817
+   ],
+   [
+    7,
+    19.0524
+   ],
+   [
+    8,
+    19.1053
+   ]
+  ],
+  "chunks": 8,
+  "ctx": 512,
+  "exit": 0,
+  "wall_s": 42.7,
+  "peak_rss_mb": 2408.3,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_ppl8/Qwen3-0.6B.log"
+ },
+ {
+  "model": "Qwen3.5-0.8B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3.5-0.8B/Qwen3.5-0.8B-Q8_0.gguf",
+  "arch_dir": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3.5-0.8B",
+  "ppl": 16.5392,
+  "sd": 1.1242,
+  "per_chunk": [
+   [
+    1,
+    7.6686
+   ],
+   [
+    2,
+    11.4107
+   ],
+   [
+    3,
+    12.9789
+   ],
+   [
+    4,
+    15.0161
+   ],
+   [
+    5,
+    15.6688
+   ],
+   [
+    6,
+    16.3619
+   ],
+   [
+    7,
+    16.452
+   ],
+   [
+    8,
+    16.5392
+   ]
+  ],
+  "chunks": 8,
+  "ctx": 512,
+  "exit": 0,
+  "wall_s": 56.73,
+  "peak_rss_mb": 3208.9,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_ppl8/Qwen3.5-0.8B.log"
+ },
+ {
+  "model": "TinyLLAMA-1.1B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/tinyllama-1.1b-chat-v1.0.Q8_0.gguf",
+  "arch_dir": "/home/orangepi/vlm-bench/baseline-20261021",
+  "ppl": 17.7939,
+  "sd": 1.30092,
+  "per_chunk": [
+   [
+    1,
+    8.4204
+   ],
+   [
+    2,
+    11.6077
+   ],
+   [
+    3,
+    13.3724
+   ],
+   [
+    4,
+    16.706
+   ],
+   [
+    5,
+    18.4159
+   ],
+   [
+    6,
+    18.1965
+   ],
+   [
+    7,
+    17.9163
+   ],
+   [
+    8,
+    17.7939
+   ]
+  ],
+  "chunks": 8,
+  "ctx": 512,
+  "exit": 0,
+  "wall_s": 81.88,
+  "peak_rss_mb": 2417.7,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_ppl8/TinyLLAMA-1.1B.log"
+ },
+ {
+  "model": "Qwen2.5-1.5B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/qwen2.5-1.5b-instruct-q8_0.gguf",
+  "arch_dir": "/home/orangepi/vlm-bench/baseline-20261021",
+  "ppl": 10.2465,
+  "sd": 0.61453,
+  "per_chunk": [
+   [
+    1,
+    5.6641
+   ],
+   [
+    2,
+    7.9248
+   ],
+   [
+    3,
+    8.7194
+   ],
+   [
+    4,
+    9.3966
+   ],
+   [
+    5,
+    9.5588
+   ],
+   [
+    6,
+    9.9597
+   ],
+   [
+    7,
+    10.1463
+   ],
+   [
+    8,
+    10.2465
+   ]
+  ],
+  "chunks": 8,
+  "ctx": 512,
+  "exit": 0,
+  "wall_s": 136.9,
+  "peak_rss_mb": 3967.8,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_ppl8/Qwen2.5-1.5B.log"
+ },
+ {
+  "model": "RWKV7-1.5B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/RWKV7-1.5B/RWKV7-Goose-World3-1.5B-HF.Q8_0.gguf",
+  "arch_dir": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/RWKV7-1.5B",
+  "ppl": 8.6912,
+  "sd": 0.48234,
+  "per_chunk": [
+   [
+    1,
+    5.7111
+   ],
+   [
+    2,
+    7.2852
+   ],
+   [
+    3,
+    7.707
+   ],
+   [
+    4,
+    7.6714
+   ],
+   [
+    5,
+    8.0462
+   ],
+   [
+    6,
+    8.4311
+   ],
+   [
+    7,
+    8.5175
+   ],
+   [
+    8,
+    8.6912
+   ]
+  ],
+  "chunks": 8,
+  "ctx": 512,
+  "exit": 0,
+  "wall_s": 237.83,
+  "peak_rss_mb": 3343.3,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_ppl8/RWKV7-1.5B.log"
+ },
+ {
+  "model": "Spark-X2.5-1.7B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Spark-X2.5-1.7B/Spark-X2.5-1.7B-Q8_0.gguf",
+  "arch_dir": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Spark-X2.5-1.7B",
+  "ppl": 89.8015,
+  "sd": 8.68665,
+  "per_chunk": [
+   [
+    1,
+    17.2999
+   ],
+   [
+    2,
+    36.8781
+   ],
+   [
+    3,
+    48.6375
+   ],
+   [
+    4,
+    64.6753
+   ],
+   [
+    5,
+    71.1944
+   ],
+   [
+    6,
+    94.7499
+   ],
+   [
+    7,
+    100.9061
+   ],
+   [
+    8,
+    89.8015
+   ]
+  ],
+  "chunks": 8,
+  "ctx": 512,
+  "exit": 0,
+  "wall_s": 151.73,
+  "peak_rss_mb": 4419.3,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_ppl8/Spark-X2.5-1.7B.log"
+ },
+ {
+  "model": "InternLM2-1.8B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/InternLM2-1.8B/internlm2-chat-1_8b.Q8_0.gguf",
+  "arch_dir": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/InternLM2-1.8B",
+  "ppl": 10.6839,
+  "sd": 0.61583,
+  "per_chunk": [
+   [
+    1,
+    6.0754
+   ],
+   [
+    2,
+    7.9494
+   ],
+   [
+    3,
+    8.591
+   ],
+   [
+    4,
+    9.0088
+   ],
+   [
+    5,
+    9.5838
+   ],
+   [
+    6,
+    10.2181
+   ],
+   [
+    7,
+    10.3889
+   ],
+   [
+    8,
+    10.6839
+   ]
+  ],
+  "chunks": 8,
+  "ctx": 512,
+  "exit": 0,
+  "wall_s": 150.56,
+  "peak_rss_mb": 4071.0,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_ppl8/InternLM2-1.8B.log"
+ },
+ {
+  "model": "Qwen3-VL-2B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3-VL-2B/Qwen3VL-2B-Instruct-Q8_0.gguf",
+  "arch_dir": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3-VL-2B",
+  "ppl": 11.9597,
+  "sd": 0.8011,
+  "per_chunk": [
+   [
+    1,
+    6.7959
+   ],
+   [
+    2,
+    9.3643
+   ],
+   [
+    3,
+    9.9799
+   ],
+   [
+    4,
+    10.9918
+   ],
+   [
+    5,
+    11.1482
+   ],
+   [
+    6,
+    11.6111
+   ],
+   [
+    7,
+    11.7989
+   ],
+   [
+    8,
+    11.9597
+   ]
+  ],
+  "chunks": 8,
+  "ctx": 512,
+  "exit": 0,
+  "wall_s": 136.51,
+  "peak_rss_mb": 4736.8,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_ppl8/Qwen3-VL-2B.log"
+ },
+ {
+  "model": "Qwen3.5-2B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3.5-2B/Qwen3.5-2B-Q8_0.gguf",
+  "arch_dir": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3.5-2B",
+  "ppl": 11.8741,
+  "sd": 0.74361,
+  "per_chunk": [
+   [
+    1,
+    6.4436
+   ],
+   [
+    2,
+    8.6309
+   ],
+   [
+    3,
+    9.8013
+   ],
+   [
+    4,
+    11.0977
+   ],
+   [
+    5,
+    11.3801
+   ],
+   [
+    6,
+    11.8341
+   ],
+   [
+    7,
+    11.8238
+   ],
+   [
+    8,
+    11.8741
+   ]
+  ],
+  "chunks": 8,
+  "ctx": 512,
+  "exit": 0,
+  "wall_s": 157.6,
+  "peak_rss_mb": 5505.6,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_ppl8/Qwen3.5-2B.log"
+ },
+ {
+  "model": "Gemma2-2B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Gemma2-2B/gemma-2-2b-it-Q8_0.gguf",
+  "arch_dir": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Gemma2-2B",
+  "ppl": 12.329,
+  "sd": 0.83216,
+  "per_chunk": [
+   [
+    1,
+    5.9833
+   ],
+   [
+    2,
+    8.2759
+   ],
+   [
+    3,
+    8.8346
+   ],
+   [
+    4,
+    10.4047
+   ],
+   [
+    5,
+    10.4564
+   ],
+   [
+    6,
+    11.2851
+   ],
+   [
+    7,
+    12.1658
+   ],
+   [
+    8,
+    12.329
+   ]
+  ],
+  "chunks": 8,
+  "ctx": 512,
+  "exit": 0,
+  "wall_s": 253.36,
+  "peak_rss_mb": 7093.0,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_ppl8/Gemma2-2B.log"
+ }
+]

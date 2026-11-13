@@ -1,0 +1,54 @@
+[
+ {
+  "model": "LFM2.5-VL-450M",
+  "tokens": 306191
+ },
+ {
+  "model": "MiniCPM4-0.5B",
+  "tokens": 337198
+ },
+ {
+  "model": "Qwen2-0.5B",
+  "tokens": 309010
+ },
+ {
+  "model": "Qwen3-0.6B",
+  "tokens": 309010
+ },
+ {
+  "model": "Qwen3.5-0.8B",
+  "tokens": 308708
+ },
+ {
+  "model": "TinyLLAMA-1.1B",
+  "tokens": 343120
+ },
+ {
+  "model": "Qwen2.5-1.5B",
+  "tokens": 309010
+ },
+ {
+  "model": "RWKV7-1.5B",
+  "tokens": 297949
+ },
+ {
+  "model": "Spark-X2.5-1.7B",
+  "tokens": 317585
+ },
+ {
+  "model": "InternLM2-1.8B",
+  "tokens": 307642
+ },
+ {
+  "model": "Qwen3-VL-2B",
+  "tokens": 309010
+ },
+ {
+  "model": "Qwen3.5-2B",
+  "tokens": 308708
+ },
+ {
+  "model": "Gemma2-2B",
+  "tokens": 308032
+ }
+]

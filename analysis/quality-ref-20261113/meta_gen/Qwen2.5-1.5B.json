@@ -1,0 +1,20 @@
+{
+ "cmd": [
+  "/home/orangepi/rkllama/ggml-org_llama.cpp/build/bin/llama-completion",
+  "-m",
+  "/home/orangepi/vlm-bench/baseline-20261021/qwen2.5-1.5b-instruct-q8_0.gguf",
+  "-p",
+  "The capital of France is",
+  "-n",
+  "24",
+  "--temp",
+  "0",
+  "-t",
+  "4",
+  "--no-warmup",
+  "--no-conversation"
+ ],
+ "exit": -11,
+ "wall_s": 0.02,
+ "peak_rss_mb": 8.7
+}

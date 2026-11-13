@@ -1,0 +1,21 @@
+{
+ "cmd": [
+  "/home/orangepi/rkllama/ggml-org_llama.cpp/build/bin/llama-perplexity",
+  "-m",
+  "/home/orangepi/vlm-bench/baseline-20261021/tinyllama-1.1b-chat-v1.0.Q8_0.gguf",
+  "-f",
+  "/home/orangepi/vlm-bench/fix-context-wikitext2-test.txt",
+  "-c",
+  "512",
+  "--ppl-stride",
+  "512",
+  "--chunks",
+  "1",
+  "-t",
+  "4",
+  "--no-warmup"
+ ],
+ "exit": 0,
+ "wall_s": 3.14,
+ "peak_rss_mb": 2270.5
+}

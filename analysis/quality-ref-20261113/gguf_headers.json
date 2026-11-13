@@ -1,0 +1,170 @@
+[
+ {
+  "model": "Qwen2-0.5B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/Qwen2-0.5B-Instruct-Q8_0.gguf",
+  "size_mb": 531.1,
+  "arch": "qwen2",
+  "n_tensors": 290,
+  "n_kv": 28
+ },
+ {
+  "model": "LFM2.5-VL-450M",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/LFM2.5-VL-450M/LFM2.5-VL-450M-Q8_0.gguf",
+  "size_mb": 379.2,
+  "arch": "lfm2",
+  "n_tensors": 148,
+  "n_kv": 42
+ },
+ {
+  "model": "MiniCPM4-0.5B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/MiniCPM4-0.5B/MiniCPM4-0.5B.Q8_0.gguf",
+  "size_mb": 462.8,
+  "arch": "minicpm",
+  "n_tensors": 220,
+  "n_kv": 43
+ },
+ {
+  "model": "Qwen3-0.6B",
+  "path": "/home/orangepi/oNPU/.data/models/72717a59205944dc-Qwen3-0.6B-Q8_0.gguf",
+  "size_mb": 639.4,
+  "arch": "qwen3",
+  "n_tensors": 310,
+  "n_kv": 31
+ },
+ {
+  "model": "Qwen3.5-0.8B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3.5-0.8B/Qwen3.5-0.8B-Q8_0.gguf",
+  "size_mb": 811.8,
+  "arch": "qwen35",
+  "n_tensors": 320,
+  "n_kv": 49
+ },
+ {
+  "model": "TinyLLAMA-1.1B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/tinyllama-1.1b-chat-v1.0.Q8_0.gguf",
+  "size_mb": 1170.8,
+  "arch": "llama",
+  "n_tensors": 201,
+  "n_kv": 26
+ },
+ {
+  "model": "Qwen2.5-1.5B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/qwen2.5-1.5b-instruct-q8_0.gguf",
+  "size_mb": 1894.5,
+  "arch": "qwen2",
+  "n_tensors": 339,
+  "n_kv": 29
+ },
+ {
+  "model": "RWKV7-1.5B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/RWKV7-1.5B/RWKV7-Goose-World3-1.5B-HF.Q8_0.gguf",
+  "size_mb": 1693.6,
+  "arch": "rwkv7",
+  "n_tensors": 678,
+  "n_kv": 43
+ },
+ {
+  "model": "Spark-X2.5-1.7B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Spark-X2.5-1.7B/Spark-X2.5-1.7B-Q8_0.gguf",
+  "size_mb": 1820.1,
+  "arch": "spark2_5",
+  "n_tensors": 226,
+  "n_kv": 40
+ },
+ {
+  "model": "InternLM2-1.8B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/InternLM2-1.8B/internlm2-chat-1_8b.Q8_0.gguf",
+  "size_mb": 2009.6,
+  "arch": "internlm2",
+  "n_tensors": 219,
+  "n_kv": 40
+ },
+ {
+  "model": "Qwen3-VL-2B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3-VL-2B/Qwen3VL-2B-Instruct-Q8_0.gguf",
+  "size_mb": 1834.4,
+  "arch": "qwen3vl",
+  "n_tensors": 310,
+  "n_kv": 35
+ },
+ {
+  "model": "Qwen3.5-2B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3.5-2B/Qwen3.5-2B-Q8_0.gguf",
+  "size_mb": 2012.0,
+  "arch": "qwen35",
+  "n_tensors": 320,
+  "n_kv": 49
+ },
+ {
+  "model": "Gemma2-2B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Gemma2-2B/gemma-2-2b-it-Q8_0.gguf",
+  "size_mb": 2784.5,
+  "arch": "gemma2",
+  "n_tensors": 288,
+  "n_kv": 42
+ },
+ {
+  "model": "DeepSeekOCR-3B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/DeepSeekOCR-3B(A570M)/DeepSeek-OCR-Q8_0.gguf",
+  "size_mb": 3126.1,
+  "arch": "deepseek2-ocr",
+  "n_tensors": 155,
+  "n_kv": 41
+ },
+ {
+  "model": "TeleChat2-3B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/TeleChat2-3B/TeleChat2-3B-f16.gguf",
+  "size_mb": 6144.2,
+  "arch": "telechat2",
+  "n_tensors": 267,
+  "n_kv": 35
+ },
+ {
+  "model": "Phi3-3.8B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Phi3-3.8B/Phi-3-mini-4k-instruct-Q8_0.gguf",
+  "size_mb": 4061.2,
+  "arch": "phi3",
+  "n_tensors": 195,
+  "n_kv": 31
+ },
+ {
+  "model": "MiniCPM3-4B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/MiniCPM3-4B/MiniCPM3-4B.Q8_0.gguf",
+  "size_mb": 4331.4,
+  "arch": "minicpm3",
+  "n_tensors": 748,
+  "n_kv": 45
+ },
+ {
+  "model": "Qwen3.5-4B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3.5-4B/Qwen3.5-4B-Q8_0.gguf",
+  "size_mb": 4482.4,
+  "arch": "qwen35",
+  "n_tensors": 426,
+  "n_kv": 49
+ },
+ {
+  "model": "Gemma3n-2B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Gemma3n-2B/google_gemma-3n-E2B-it-Q8_0.gguf",
+  "size_mb": 4788.1,
+  "arch": "gemma3n",
+  "n_tensors": 727,
+  "n_kv": 52
+ },
+ {
+  "model": "Gemma4-E2B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Gemma4-E2B/google_gemma-4-E2B-it-Q8_0.gguf",
+  "size_mb": 4967.5,
+  "arch": "gemma4",
+  "n_tensors": 601,
+  "n_kv": 52
+ },
+ {
+  "model": "ChatGLM3-6B",
+  "path": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/ChatGLM3-6B/chatglm3-6b.Q8_0.gguf",
+  "size_mb": 6636.4,
+  "arch": "chatglm",
+  "n_tensors": 199,
+  "n_kv": 38
+ }
+]

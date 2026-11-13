@@ -1,0 +1,106 @@
+[
+ {
+  "model": "LFM2.5-VL-450M",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/LFM2.5-VL-450M/LFM2.5-VL-450M-Q8_0.gguf",
+  "exit": 0,
+  "wall_s": 7.96,
+  "peak_rss_mb": 2257.7,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_gen/LFM2.5-VL-450M_raw.log"
+ },
+ {
+  "model": "MiniCPM4-0.5B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/MiniCPM4-0.5B/MiniCPM4-0.5B.Q8_0.gguf",
+  "exit": 0,
+  "wall_s": 9.01,
+  "peak_rss_mb": 1289.7,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_gen/MiniCPM4-0.5B_raw.log"
+ },
+ {
+  "model": "Qwen2-0.5B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/Qwen2-0.5B-Instruct-Q8_0.gguf",
+  "exit": 0,
+  "wall_s": 10.73,
+  "peak_rss_mb": 1451.1,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_gen/Qwen2-0.5B_raw.log"
+ },
+ {
+  "model": "Qwen3-0.6B",
+  "gguf": "/home/orangepi/oNPU/.data/models/72717a59205944dc-Qwen3-0.6B-Q8_0.gguf",
+  "exit": 0,
+  "wall_s": 13.99,
+  "peak_rss_mb": 5751.3,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_gen/Qwen3-0.6B_raw.log"
+ },
+ {
+  "model": "Qwen3.5-0.8B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3.5-0.8B/Qwen3.5-0.8B-Q8_0.gguf",
+  "exit": 0,
+  "wall_s": 17.33,
+  "peak_rss_mb": 4740.9,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_gen/Qwen3.5-0.8B_raw.log"
+ },
+ {
+  "model": "TinyLLAMA-1.1B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/tinyllama-1.1b-chat-v1.0.Q8_0.gguf",
+  "exit": 0,
+  "wall_s": 21.83,
+  "peak_rss_mb": 2185.3,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_gen/TinyLLAMA-1.1B_raw.log"
+ },
+ {
+  "model": "Qwen2.5-1.5B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/qwen2.5-1.5b-instruct-q8_0.gguf",
+  "exit": 0,
+  "wall_s": 34.2,
+  "peak_rss_mb": 4090.8,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_gen/Qwen2.5-1.5B_raw.log"
+ },
+ {
+  "model": "RWKV7-1.5B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/RWKV7-1.5B/RWKV7-Goose-World3-1.5B-HF.Q8_0.gguf",
+  "exit": 0,
+  "wall_s": 30.45,
+  "peak_rss_mb": 3013.1,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_gen/RWKV7-1.5B_raw.log"
+ },
+ {
+  "model": "Spark-X2.5-1.7B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Spark-X2.5-1.7B/Spark-X2.5-1.7B-Q8_0.gguf",
+  "exit": 0,
+  "wall_s": 44.62,
+  "peak_rss_mb": 13125.9,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_gen/Spark-X2.5-1.7B_raw.log"
+ },
+ {
+  "model": "InternLM2-1.8B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/InternLM2-1.8B/internlm2-chat-1_8b.Q8_0.gguf",
+  "exit": 0,
+  "wall_s": 45.89,
+  "peak_rss_mb": 6533.8,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_gen/InternLM2-1.8B_raw.log"
+ },
+ {
+  "model": "Qwen3-VL-2B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3-VL-2B/Qwen3VL-2B-Instruct-Q8_0.gguf",
+  "exit": 0,
+  "wall_s": 46.53,
+  "peak_rss_mb": 13204.1,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_gen/Qwen3-VL-2B_raw.log"
+ },
+ {
+  "model": "Qwen3.5-2B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3.5-2B/Qwen3.5-2B-Q8_0.gguf",
+  "exit": 0,
+  "wall_s": 42.96,
+  "peak_rss_mb": 7030.2,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_gen/Qwen3.5-2B_raw.log"
+ },
+ {
+  "model": "Gemma2-2B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Gemma2-2B/gemma-2-2b-it-Q8_0.gguf",
+  "exit": 0,
+  "wall_s": 49.22,
+  "peak_rss_mb": 6013.0,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_gen/Gemma2-2B_raw.log"
+ }
+]

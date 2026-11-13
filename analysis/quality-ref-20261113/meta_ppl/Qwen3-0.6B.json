@@ -1,0 +1,21 @@
+{
+ "cmd": [
+  "/home/orangepi/rkllama/ggml-org_llama.cpp/build/bin/llama-perplexity",
+  "-m",
+  "/home/orangepi/oNPU/.data/models/72717a59205944dc-Qwen3-0.6B-Q8_0.gguf",
+  "-f",
+  "/home/orangepi/vlm-bench/fix-context-wikitext2-test.txt",
+  "-c",
+  "512",
+  "--chunks",
+  "4",
+  "-t",
+  "4",
+  "--seed",
+  "42",
+  "--no-warmup"
+ ],
+ "exit": 0,
+ "wall_s": 28.66,
+ "peak_rss_mb": 2410.4
+}

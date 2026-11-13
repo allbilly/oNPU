@@ -1,0 +1,17 @@
+{
+ "cmd": [
+  "/home/orangepi/rkllama/ggml-org_llama.cpp/build/bin/llama-perplexity",
+  "-m",
+  "/home/orangepi/oNPU/analysis/quality-ref-20261113/meta_gguf/Gemma2-2B.gguf",
+  "-p",
+  "1",
+  "-n",
+  "1",
+  "-t",
+  "4",
+  "--no-warmup"
+ ],
+ "exit": 1,
+ "wall_s": 0.02,
+ "peak_rss_mb": 12.8
+}

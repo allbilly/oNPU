@@ -1,0 +1,7 @@
+=== C2048_Spark-X2.5-1.7B
+{"cmd": ["/home/orangepi/rkllama/ggml-org_llama.cpp/build/bin/llama-perplexity", "-m", "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Spark-X2.5-1.7B/Spark-X2.5-1.7B-Q8_0.gguf", "-f", "/home/orangepi/vlm-bench/fix-context-wikitext2-test.txt", "-c", "2048", "--chunks", "4", "-t", "4", "--seed", "42", "--no-warmup"], "exit": 0, "wall_s": 242.61, "peak_rss_mb": 4380.9}
+{"tag": "C2048_Spark-X2.5-1.7B", "ppl": 37.3956, "sd": 2.1792, "per_chunk": [[1, 31.1954], [2, 38.453], [3, 38.5759], [4, 37.3956]], "wall_s": 242.61, "rss_mb": 4380.9, "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_ppl/C2048_Spark-X2.5-1.7B.log"}
+=== C2048_Qwen3.5-2B
+{"cmd": ["/home/orangepi/rkllama/ggml-org_llama.cpp/build/bin/llama-perplexity", "-m", "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3.5-2B/Qwen3.5-2B-Q8_0.gguf", "-f", "/home/orangepi/vlm-bench/fix-context-wikitext2-test.txt", "-c", "2048", "--chunks", "4", "-t", "4", "--seed", "42", "--no-warmup"], "exit": 0, "wall_s": 295.42, "peak_rss_mb": 5453.3}
+{"tag": "C2048_Qwen3.5-2B", "ppl": 10.6029, "sd": 0.45714, "per_chunk": [[1, 8.6959], [2, 9.9277], [3, 10.5963], [4, 10.6029]], "wall_s": 295.42, "rss_mb": 5453.3, "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_ppl/C2048_Qwen3.5-2B.log"}
+CTX DONE

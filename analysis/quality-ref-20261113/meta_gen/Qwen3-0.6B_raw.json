@@ -1,0 +1,20 @@
+{
+ "cmd": [
+  "/home/orangepi/rkllama/ggml-org_llama.cpp/build/bin/llama-completion",
+  "-m",
+  "/home/orangepi/oNPU/.data/models/72717a59205944dc-Qwen3-0.6B-Q8_0.gguf",
+  "-p",
+  "The capital of France is",
+  "-n",
+  "16",
+  "--temp",
+  "0",
+  "-t",
+  "4",
+  "--no-warmup",
+  "-no-cnv"
+ ],
+ "exit": 0,
+ "wall_s": 13.99,
+ "peak_rss_mb": 5751.3
+}

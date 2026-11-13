@@ -1,0 +1,191 @@
+[
+ {
+  "model": "Qwen2-0.5B",
+  "arch": "qwen2",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: qwen2.attention.layer_norm_rms_epsilon",
+  "exit": 1,
+  "wall_s": 0.03,
+  "peak_rss_mb": 12.7
+ },
+ {
+  "model": "LFM2.5-VL-450M",
+  "arch": "lfm2",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: lfm2.shortconv.l_cache",
+  "exit": 1,
+  "wall_s": 0.03,
+  "peak_rss_mb": 12.8
+ },
+ {
+  "model": "MiniCPM4-0.5B",
+  "arch": "minicpm",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: minicpm.attention.layer_norm_rms_epsilon",
+  "exit": 1,
+  "wall_s": 0.03,
+  "peak_rss_mb": 12.8
+ },
+ {
+  "model": "Qwen3-0.6B",
+  "arch": "qwen3",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: qwen3.attention.layer_norm_rms_epsilon",
+  "exit": 1,
+  "wall_s": 0.03,
+  "peak_rss_mb": 12.8
+ },
+ {
+  "model": "Qwen3.5-0.8B",
+  "arch": "qwen35",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: qwen35.attention.layer_norm_rms_epsilon",
+  "exit": 1,
+  "wall_s": 0.03,
+  "peak_rss_mb": 12.8
+ },
+ {
+  "model": "TinyLLAMA-1.1B",
+  "arch": "llama",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: llama.attention.layer_norm_rms_epsilon",
+  "exit": 1,
+  "wall_s": 0.03,
+  "peak_rss_mb": 12.7
+ },
+ {
+  "model": "Qwen2.5-1.5B",
+  "arch": "qwen2",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: qwen2.attention.layer_norm_rms_epsilon",
+  "exit": 1,
+  "wall_s": 0.03,
+  "peak_rss_mb": 12.8
+ },
+ {
+  "model": "RWKV7-1.5B",
+  "arch": "rwkv7",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: rwkv7.wkv.head_size",
+  "exit": 1,
+  "wall_s": 0.03,
+  "peak_rss_mb": 12.7
+ },
+ {
+  "model": "Spark-X2.5-1.7B",
+  "arch": "spark2_5",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: spark2_5.attention.layer_norm_rms_epsilon",
+  "exit": 1,
+  "wall_s": 0.03,
+  "peak_rss_mb": 12.7
+ },
+ {
+  "model": "InternLM2-1.8B",
+  "arch": "internlm2",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: internlm2.attention.layer_norm_rms_epsilon",
+  "exit": 1,
+  "wall_s": 0.04,
+  "peak_rss_mb": 12.8
+ },
+ {
+  "model": "Qwen3-VL-2B",
+  "arch": "qwen3vl",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: qwen3vl.rope.dimension_sections",
+  "exit": 1,
+  "wall_s": 0.02,
+  "peak_rss_mb": 12.7
+ },
+ {
+  "model": "Qwen3.5-2B",
+  "arch": "qwen35",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: qwen35.attention.layer_norm_rms_epsilon",
+  "exit": 1,
+  "wall_s": 0.03,
+  "peak_rss_mb": 12.8
+ },
+ {
+  "model": "Gemma2-2B",
+  "arch": "gemma2",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: gemma2.attention.layer_norm_rms_epsilon",
+  "exit": 1,
+  "wall_s": 0.02,
+  "peak_rss_mb": 12.8
+ },
+ {
+  "model": "DeepSeekOCR-3B",
+  "arch": "deepseek2-ocr",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: deepseek2-ocr.attention.layer_norm_rms_epsilon",
+  "exit": 1,
+  "wall_s": 0.03,
+  "peak_rss_mb": 12.8
+ },
+ {
+  "model": "TeleChat2-3B",
+  "arch": "telechat2",
+  "result": "UNSUPPORTED-ARCH",
+  "evidence": "llama_model_load: error loading model: unknown model architecture: 'telechat2'",
+  "exit": 1,
+  "wall_s": 0.01,
+  "peak_rss_mb": 12.6
+ },
+ {
+  "model": "Phi3-3.8B",
+  "arch": "phi3",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: phi3.attention.layer_norm_rms_epsilon",
+  "exit": 1,
+  "wall_s": 0.03,
+  "peak_rss_mb": 12.7
+ },
+ {
+  "model": "MiniCPM3-4B",
+  "arch": "minicpm3",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: minicpm3.attention.layer_norm_rms_epsilon",
+  "exit": 1,
+  "wall_s": 0.03,
+  "peak_rss_mb": 12.7
+ },
+ {
+  "model": "Qwen3.5-4B",
+  "arch": "qwen35",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: qwen35.attention.layer_norm_rms_epsilon",
+  "exit": 1,
+  "wall_s": 0.03,
+  "peak_rss_mb": 12.8
+ },
+ {
+  "model": "Gemma3n-2B",
+  "arch": "gemma3n",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: gemma3n.attention.sliding_window",
+  "exit": 1,
+  "wall_s": 0.01,
+  "peak_rss_mb": 12.7
+ },
+ {
+  "model": "Gemma4-E2B",
+  "arch": "gemma4",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: array key not found in model: gemma4.attention.sliding_window_pattern",
+  "exit": 1,
+  "wall_s": 0.03,
+  "peak_rss_mb": 12.8
+ },
+ {
+  "model": "ChatGLM3-6B",
+  "arch": "chatglm",
+  "result": "ARCH-NAME-KNOWN",
+  "evidence": "llama_model_load: error loading model: error loading model hyperparameters: key not found in model: chatglm.attention.layer_norm_rms_epsilon",
+  "exit": 1,
+  "wall_s": 0.01,
+  "peak_rss_mb": 12.7
+ }
+]

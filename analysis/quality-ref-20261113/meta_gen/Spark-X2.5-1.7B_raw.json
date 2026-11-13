@@ -1,0 +1,20 @@
+{
+ "cmd": [
+  "/home/orangepi/rkllama/ggml-org_llama.cpp/build/bin/llama-completion",
+  "-m",
+  "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Spark-X2.5-1.7B/Spark-X2.5-1.7B-Q8_0.gguf",
+  "-p",
+  "The capital of France is",
+  "-n",
+  "16",
+  "--temp",
+  "0",
+  "-t",
+  "4",
+  "--no-warmup",
+  "-no-cnv"
+ ],
+ "exit": 0,
+ "wall_s": 44.62,
+ "peak_rss_mb": 13125.9
+}

@@ -1,0 +1,17 @@
+{
+ "cmd": [
+  "/home/orangepi/rkllama/ggml-org_llama.cpp/build/bin/llama-perplexity",
+  "-m",
+  "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3-VL-2B/Qwen3VL-2B-Instruct-Q8_0.gguf",
+  "-p",
+  "1",
+  "-n",
+  "1",
+  "-t",
+  "4",
+  "--no-warmup"
+ ],
+ "exit": 0,
+ "wall_s": 76.03,
+ "peak_rss_mb": 3766.4
+}

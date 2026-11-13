@@ -1,0 +1,198 @@
+[
+ {
+  "tag": "C32_Qwen3.5-0.8B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3.5-0.8B/Qwen3.5-0.8B-Q8_0.gguf",
+  "data": "/home/orangepi/vlm-bench/fix-context-wikitext2-test.txt",
+  "ppl": 14.4715,
+  "sd": 0.4844,
+  "per_chunk": [
+   [
+    1,
+    7.6686
+   ],
+   [
+    2,
+    11.4107
+   ],
+   [
+    3,
+    12.9789
+   ],
+   [
+    4,
+    15.0161
+   ],
+   [
+    5,
+    15.6688
+   ],
+   [
+    6,
+    16.3619
+   ],
+   [
+    7,
+    16.452
+   ],
+   [
+    8,
+    16.5392
+   ],
+   [
+    9,
+    17.502
+   ],
+   [
+    10,
+    17.9431
+   ],
+   [
+    11,
+    18.1738
+   ],
+   [
+    12,
+    17.6215
+   ],
+   [
+    13,
+    17.5736
+   ],
+   [
+    14,
+    17.808
+   ],
+   [
+    15,
+    17.5279
+   ],
+   [
+    16,
+    18.3092
+   ],
+   [
+    17,
+    17.2486
+   ],
+   [
+    18,
+    17.2822
+   ],
+   [
+    19,
+    18.229
+   ],
+   [
+    20,
+    17.7677
+   ],
+   [
+    21,
+    17.5853
+   ],
+   [
+    22,
+    16.9501
+   ],
+   [
+    23,
+    16.6635
+   ],
+   [
+    24,
+    16.0084
+   ],
+   [
+    25,
+    15.4113
+   ],
+   [
+    26,
+    15.1613
+   ],
+   [
+    27,
+    14.784
+   ],
+   [
+    28,
+    14.8237
+   ],
+   [
+    29,
+    14.5821
+   ],
+   [
+    30,
+    14.341
+   ],
+   [
+    31,
+    14.3948
+   ],
+   [
+    32,
+    14.4715
+   ]
+  ],
+  "wall_s": 204.21,
+  "rss_mb": 3211.1,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_ppl/C32_Qwen3.5-0.8B.log"
+ },
+ {
+  "tag": "ROT_Spark-X2.5-1.7B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Spark-X2.5-1.7B/Spark-X2.5-1.7B-Q8_0.gguf",
+  "data": "/home/orangepi/oNPU/analysis/quality-ref-20261113/wikitext_offset400k.txt",
+  "ppl": 205.1848,
+  "sd": 30.46133,
+  "per_chunk": [
+   [
+    1,
+    453.0173
+   ],
+   [
+    2,
+    177.4567
+   ],
+   [
+    3,
+    177.14
+   ],
+   [
+    4,
+    205.1848
+   ]
+  ],
+  "wall_s": 66.75,
+  "rss_mb": 4420.7,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_ppl/ROT_Spark-X2.5-1.7B.log"
+ },
+ {
+  "tag": "ROT_Qwen3.5-2B",
+  "gguf": "/home/orangepi/vlm-bench/baseline-20261021/checkpoints/Qwen3.5-2B/Qwen3.5-2B-Q8_0.gguf",
+  "data": "/home/orangepi/oNPU/analysis/quality-ref-20261113/wikitext_offset400k.txt",
+  "ppl": 16.3317,
+  "sd": 1.47548,
+  "per_chunk": [
+   [
+    1,
+    18.0437
+   ],
+   [
+    2,
+    13.5837
+   ],
+   [
+    3,
+    14.6346
+   ],
+   [
+    4,
+    16.3317
+   ]
+  ],
+  "wall_s": 86.52,
+  "rss_mb": 5507.4,
+  "log": "/home/orangepi/oNPU/analysis/quality-ref-20261113/logs_ppl/ROT_Qwen3.5-2B.log"
+ }
+]
