@@ -1,9 +1,12 @@
 # Task B — MiniCPM3 shipped-build prefill margin: status and what actually blocks it
 
-**Date 2026-11-13.** Task B was "close MiniCPM3's shipped-build prefill deficit by landing the
+**Updated 2026-11-13.** Task B was "close MiniCPM3's shipped-build prefill deficit by landing the
 measured bit-exact margin (row-paired attention −95 ms, `E_*` ~−55, cast fold ~−39,
 value-rowmajor+row-fold ~−35, quant reuse ~−11, vs a **+63.2 ms** deficit)". This file records what
-was found, because the honest outcome is **blocked on a tree merge, not on a missing lever**.
+was found, because the honest outcome is **blocked on a tree merge, not on a missing lever**. The
+three source snapshots are now committed locally in `~/tinygrad` as `codex/freeze-tg-exp-attnnpu-20261113`
+(`47783ca7`), `codex/freeze-tg-exp-h5-20261113` (`bad06095`), and
+`codex/freeze-tg-decode-all-20261113` (`518ea2db`). They are not pushed yet, and no tree was merged.
 
 ---
 
@@ -20,8 +23,9 @@ signature fix in `rockchip_gelu_ffn.py`:
 | `tg-exp-attnnpu` (the fp16 win tree) | **0 / 5** | ❌ | ✅ |
 
 ⇒ **No single tree has both the prefill-margin levers and the fp16 attention path.** That is the
-real blocker: the two halves of the MiniCPM3 story were developed in different worktrees and never
-merged.
+real blocker: the two halves of the MiniCPM3 story were developed in different worktrees and remain
+unmerged. Their exact source snapshots are now preserved in the local branches listed above; the
+plain source directories remain unchanged and still have no `.git` themselves.
 
 ## 2. The precise bug that stops a retime on the benchmark tree
 
@@ -78,6 +82,7 @@ f.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB);print('FREE')"   # BlockingIOError ⇒ bu
 
 | step | why |
 |---|---|
+| **push the three freeze branches to the remote** | local commits still share the SD-card failure risk |
 | **merge the five prefill-margin levers into `tg-exp-attnnpu`** (or merge the fp16 path into `tg-exp-h5`) | no single tree has both halves |
 | carry `grouped=`/`decode_pool=` on all four pack functions in whichever tree becomes canonical | otherwise MiniCPM4/Gemma2/erf-GELU models cannot load |
 | keep the `onpu/mla.py` label census satisfied | the guard exists to stop unverified MLA paths running silently |

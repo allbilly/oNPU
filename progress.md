@@ -980,20 +980,24 @@ no benchmark) *and* two comparator passes to prove reproducibility; this is what
 temperature while its paired arm starts at it, the `>2 °C` start-gap gate rejects the pair
 (soak-v17 pair 1 was lost this way). Run one short warm-up benchmark first.
 
-### 12.2 The two trees
+### 12.2 Benchmark tree and frozen source snapshots
 
-| tree | role | git? |
-|---|---|---|
-| `/home/orangepi/tinygrad` | the repo | **yes** |
-| `/home/orangepi/tg-decode-all` | **every measurement runs from here** | **NO `.git`** |
+| tree | role | source directory has `.git`? | frozen snapshot in `~/tinygrad` |
+|---|---|---|---|
+| `/home/orangepi/tinygrad` | Git repo and current active branch `oNPU` | **yes** | active worktree left untouched |
+| `/home/orangepi/tg-decode-all` | **every measurement runs from here** | **no** | `codex/freeze-tg-decode-all-20261113` (`518ea2db`) |
+| `/home/orangepi/tg-exp-attnnpu` | opt-in FP16 NPU-attention experiment | **no** | `codex/freeze-tg-exp-attnnpu-20261113` (`47783ca7`) |
+| `/home/orangepi/tg-exp-h5` | prefill-margin experiment set | **no** | `codex/freeze-tg-exp-h5-20261113` (`bad06095`) |
 
 `TREE` in `run_soak_coldstart.py`, `run_decode_arms.py` and `count_npu_submits.py` all
 point at the benchmark tree, and the benchmark is launched with `PYTHONPATH=<that tree>`.
-**A destructive edit there is unrecoverable** — never `git checkout`/`stash`/`clean` in
-it, never bulk-overwrite it, and copy any file out before experimenting. The authoritative
-snapshots of the diverged files live in `~/oNPU/patches/tg-decode-all-*/` (full files plus
-a `PROVENANCE.txt` of sha256s). The benchmark tree and `/tmp` **are not** the same
-lifetime: the tree is durable, `/tmp` is not.
+The source directories remain plain, no-`.git` snapshots and should still not be edited
+destructively. Their current source states are now preserved by the three local branches above;
+the active benchmark tree and source directories were not modified by the freeze. The FP16
+candidate's 12-file manifest verified 12/12. The freeze branches are **local only** and must be
+pushed for off-card protection. Two large `codex-session-*.md` conversation dumps were excluded
+from the code snapshots and remain untouched in their original directories. The benchmark tree
+and `/tmp` **are not** the same lifetime: the tree is durable, `/tmp` is not.
 
 ### 12.3 `/tmp` is tmpfs — do not keep work there
 

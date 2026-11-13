@@ -1,19 +1,19 @@
-# Problems and TODO — complete, verified 2026-11-13 (end of session)
+# Problems and TODO — verified 2026-11-13 (updated after source freeze)
 
 Every "state" line below came from a command run just now. **Priority: P0 = you lose work or a published
 claim; P1 = blocks the next measurement; P2 = publish-grade gap; P3 = hygiene.**
 
 ---
 
-## A. P0 — LOSE-WORK RISK (the only category that must be fixed today)
+## A. P0 — LOSE-WORK RISK (locally mitigated; remote push still required)
 
 | # | problem | verified state | fix | who |
 |---|---|---|---|---|
-| **A1** | **The winning code is not committed anywhere.** `tg-exp-attnnpu` (the tree that produced MiniCPM3 **1304.3 ms / 1.0701×**) has **no `.git`**. `git log --all -S'ONPU_ATTN_FP16_NPU'` across `~/tinygrad` returns **nothing** — the lever has never been on any branch | `ls .git` → NONE; 769 MB | Freeze it: create a branch in `~/tinygrad` and commit that tree's `tinygrad/` diff, or `git init` the tree. Verify against `analysis/minicpm3/prefill/attn-npu/wiring/merged/MANIFEST.md` — `rockchip_mla_npu_attn.py` currently hashes `dce81c87e9b7…` and **matches** | **me** (needs your go-ahead for tree surgery) |
-| **A2** | **The 5 prefill-margin levers are also uncommitted.** `tg-exp-h5` (all 5 levers + the `grouped=` signature fix on all four pack functions) has **no `.git`**; 558 MB | `ls .git` → NONE | same freeze as A1, into the same branch (or a companion branch) | me |
-| **A3** | **The benchmark tree is uncommitted.** `tg-decode-all` (0/5 levers, the tree every retimed number came from) has **no `.git`**; 768 MB | `ls .git` → NONE | freeze | me |
-| **A4** | **Push fails.** 372 commits in `~/oNPU` are local-only; 7 in `~/tinygrad` on `oNPU` | `## main...origin/main [ahead 372]`; `git push` → `could not read Username` | `git push origin main` (oNPU) and `git push origin oNPU` (tinygrad) | **you** (1 command each) |
-| **A5** | If the SD card dies, the applied-fix branch `tg-exp-attnnpu` is unrecoverable — only its *hashes* survive in the manifest | — | A1/A2/A3 + A4 together are the complete insurance | — |
+| **A1** | The FP16-attention source snapshot is locally committed as `codex/freeze-tg-exp-attnnpu-20261113` (`47783ca7`, parent `3a1b2e1c`). Its 12-file hardware manifest verifies **12/12**. This preserves the build, not a quality endorsement; divergence remains unresolved and the flag stays default-OFF | Original `tg-exp-attnnpu` still has no `.git`; commit tree matches **2,251** source files (excluding its replaced provenance note) | Push the freeze branch to the tinygrad remote | user: authenticate push |
+| **A2** | The prefill-margin snapshot is locally committed as `codex/freeze-tg-exp-h5-20261113` (`bad06095`, parent `3a1b2e1c`); it contains all five margin levers and the four pack-function signatures | Original `tg-exp-h5` still has no `.git`; commit tree matches **2,248** source files | Push the freeze branch to the tinygrad remote | user: authenticate push |
+| **A3** | The benchmark snapshot is locally committed as `codex/freeze-tg-decode-all-20261113` (`518ea2db`, parent `3a1b2e1c`); the source's 14 provenance fingerprints verified **14/14** | Original `tg-decode-all` still has no `.git`; commit tree matches **2,225** source files | Push the freeze branch to the tinygrad remote | user: authenticate push |
+| **A4** | Remote backup remains blocked by authentication. These three freeze branches, 7 pre-existing `tinygrad/oNPU` commits, and the previously reported 372 `oNPU` commits are still local-only | Earlier `git push` failed: `could not read Username` | Authenticate, then push the three freeze refs; push the existing branches separately | **you** |
+| **A5** | The code is now protected from accidental edits by local Git commits, but remains on the same SD card until pushed | Verified refs exist locally; no push attempted | Push A1–A3 before cleanup or another hardware campaign | **you** |
 
 ---
 
@@ -69,15 +69,16 @@ claim; P1 = blocks the next measurement; P2 = publish-grade gap; P3 = hygiene.**
 | `make check` / `make test` / `make bench` — tier 0 = 9/9 PASS, tier 1 = 38 tests PASS | `7bf6490` |
 | llama.cpp CPU quality bar for **13 models** (PPL fingerprint, deterministic) | `82348a1`, `7107209` |
 | **3 stale rows retimed, all faster**: Qwen2 0.5B 1.54×/1.18×, Qwen2.5 1.5B 1.33×/1.07×, TinyLLAMA 1.28×/1.11× | `cc3de39` |
+| Three source snapshots frozen as local Git branches; active `oNPU` worktree was not changed | `tinygrad` refs `47783ca7`, `bad06095`, `518ea2db`; active branch remains `oNPU` with the same 114 dirty paths |
 
 ---
 
 ## F. RANKED TODO
 
-**Today — the insurance (A1–A4)**
-1. **A1/A2/A3** freeze `tg-exp-attnnpu`, `tg-exp-h5`, `tg-decode-all` into committed branches (needs your go-ahead)
-2. **A4** `git push origin main` (oNPU) + `git push origin oNPU` (tinygrad) — your 1 command each
-3. **B3** `sudo ~/oNPU/scripts/prepare_clocks_rk3588.sh` — your password
+**First — remote insurance**
+1. Push the three local freeze branches to `tinygrad` (command in §G); they are committed locally but not on the remote
+2. Separately push the existing `oNPU` branches if desired; those pushes also need GitHub authentication
+3. **B3** `sudo ~/oNPU/scripts/prepare_clocks_rk3588.sh` before the next hardware benchmark
 
 **Then — unblock, in order**
 4. **B2 → B1** carry the 4 pack-function signatures, then merge the 5 levers into the attn tree; CPU goldens first
@@ -95,9 +96,10 @@ claim; P1 = blocks the next measurement; P2 = publish-grade gap; P3 = hygiene.**
 
 ---
 
-## G. WHAT ONLY YOU CAN DO — three commands, nothing else
+## G. WHAT ONLY YOU CAN DO — remote authentication and root access
 
 ```bash
+cd ~/tinygrad    && git push origin codex/freeze-tg-exp-attnnpu-20261113 codex/freeze-tg-exp-h5-20261113 codex/freeze-tg-decode-all-20261113
 cd ~/oNPU        && git push origin main      # 372 commits, currently one SD-card away from gone
 cd ~/tinygrad    && git push origin oNPU      # 7 commits
 sudo ~/oNPU/scripts/prepare_clocks_rk3588.sh  # CPU6 min_freq 408000 -> 2256000
