@@ -11,7 +11,7 @@ rather than assumed. This script:
 
 Usage: retime_api_exact.py <gguf> <outdir> [--target 128] [--tokens 64] [--url ...]
 """
-import argparse, json, statistics, sys, time, urllib.request
+import argparse, json, pathlib, statistics, sys, time, urllib.request
 
 SENTENCE = ("The Rockchip RK3588 system on chip combines an ARM Mali GPU with a neural "
             "processing unit, which lets a single board computer run language models locally "
@@ -52,10 +52,11 @@ def main():
   ap.add_argument("--target", type=int, default=128)
   ap.add_argument("--tokens", type=int, default=64)
   ap.add_argument("--repeats", type=int, default=3)
-  ap.add_argument("--url", default="http://127.0.0.1:8095")
+  ap.add_argument("--url", default="http://127.0.0.1:8096")
   ap.add_argument("--ctx", type=int, default=512)
   a = ap.parse_args()
   base = a.url.rstrip("/")
+  pathlib.Path(a.outdir).mkdir(parents=True, exist_ok=True)
 
   m = req(f"{base}/api/models/import", {"path": a.gguf})
   print(f"imported {m['id']} arch={m['architecture']} quant={m['quantization']} params={m.get('parameters')}")

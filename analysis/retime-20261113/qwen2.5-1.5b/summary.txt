@@ -1,0 +1,1 @@
+prompt_tokens=123 completion=64 ttft_ms=283.500 decode_tps=17.830 prefill_proxy=340.800 device=CPU+ROCKCHIP
