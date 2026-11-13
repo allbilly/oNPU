@@ -1,0 +1,4 @@
+run1: prompt_tokens=43 cached=0 completion=64 ttft=73.7ms first=73.6 tps=47.68 prefill_tps=583.5 npu_subs=8128
+run2: prompt_tokens=40 cached=15 completion=64 ttft=42.9ms first=42.8 tps=50.22 prefill_tps=582.9 npu_subs=8128
+run3: prompt_tokens=42 cached=15 completion=64 ttft=43.0ms first=42.9 tps=50.25 prefill_tps=627.8 npu_subs=8128
+device: CPU+ROCKCHIP mode: ordinary
