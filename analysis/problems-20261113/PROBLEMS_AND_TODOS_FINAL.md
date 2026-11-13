@@ -12,7 +12,7 @@ claim; P1 = blocks the next measurement; P2 = publish-grade gap; P3 = hygiene.**
 | **A1** | The FP16-attention source snapshot is locally committed as `codex/freeze-tg-exp-attnnpu-20261113` (`47783ca7`, parent `3a1b2e1c`). Its 12-file hardware manifest verifies **12/12**. This preserves the build, not a quality endorsement; divergence remains unresolved and the flag stays default-OFF | Original `tg-exp-attnnpu` still has no `.git`; commit tree matches **2,251** source files (excluding its replaced provenance note) | Push the freeze branch to the tinygrad remote | user: authenticate push |
 | **A2** | The prefill-margin snapshot is locally committed as `codex/freeze-tg-exp-h5-20261113` (`bad06095`, parent `3a1b2e1c`); it contains all five margin levers and the four pack-function signatures | Original `tg-exp-h5` still has no `.git`; commit tree matches **2,248** source files | Push the freeze branch to the tinygrad remote | user: authenticate push |
 | **A3** | The benchmark snapshot is locally committed as `codex/freeze-tg-decode-all-20261113` (`518ea2db`, parent `3a1b2e1c`); the source's 14 provenance fingerprints verified **14/14** | Original `tg-decode-all` still has no `.git`; commit tree matches **2,225** source files | Push the freeze branch to the tinygrad remote | user: authenticate push |
-| **A4** | Remote backup remains blocked by authentication. These three freeze branches, 7 pre-existing `tinygrad/oNPU` commits, and **374 `oNPU` commits** are still local-only | `oNPU` reports `main...origin/main [ahead 374]`; earlier `git push` failed: `could not read Username` | Authenticate, then push the three freeze refs; push the existing branches separately | **you** |
+| **A4** | Remote backup remains blocked by authentication. The three freeze branches and existing local commits in both repos are still local-only | Both repos have commits ahead of their remotes; earlier `git push` failed: `could not read Username` | Authenticate, then push the three freeze refs; push the existing branches separately | **you** |
 | **A5** | The code is now protected from accidental edits by local Git commits, but remains on the same SD card until pushed | Verified refs exist locally; no push attempted | Push A1–A3 before cleanup or another hardware campaign | **you** |
 
 ---
@@ -100,7 +100,7 @@ claim; P1 = blocks the next measurement; P2 = publish-grade gap; P3 = hygiene.**
 
 ```bash
 cd ~/tinygrad    && git push origin codex/freeze-tg-exp-attnnpu-20261113 codex/freeze-tg-exp-h5-20261113 codex/freeze-tg-decode-all-20261113
-cd ~/oNPU        && git push origin main      # 374 local commits
+cd ~/oNPU        && git push origin main      # push local oNPU main commits
 cd ~/tinygrad    && git push origin oNPU      # 7 commits
 sudo ~/oNPU/scripts/prepare_clocks_rk3588.sh  # CPU6 min_freq 408000 -> 2256000
 cd ~/oNPU        && make check                 # 2 s, proves the doc numbers still match the artifacts
