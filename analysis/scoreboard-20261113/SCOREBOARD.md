@@ -125,7 +125,8 @@ Speed without quality is not a replacement. Per-row honest state:
 
 | state | models | meaning |
 |---|---|---|
-| **independently quality-qualified** | **0** | no row has an independent quality sign-off |
+| **independently quality-qualified** | **0** | no row has an independent sign-off that oNPU's OWN output is good |
+| **has a same-file quality bar** | **13** | a deterministic llama.cpp-CPU perplexity fingerprint exists for the same GGUF — see `analysis/publish-20261113/QUALITY_REFERENCE.md`. A bar is not a verdict |
 | functional smoke passed | 4 | Gemma2, InternLM2, MiniCPM4, RWKV7 (regress-20261110, 8 tokens) |
 | known quality screen **failed** | 1 | **MiniCPM3** legacy logit-distance gate failed |
 | output divergence **unexplained** | 1 | MiniCPM3 **fp16-lever build only** — 4 distinct ids/64, period-2, cause **UNIDENTIFIED**; the shipped exact build reproduces the 22-distinct reference exactly |
