@@ -7,3 +7,10 @@ test-results/
 *.log
 build/
 dist/
+
+# App data dirs (sqlite stores + downloaded models), one per experiment tree.
+.data-*/
+
+# Logit dumps: 90-190 MB each and regenerable via scripts/bench/onpu_logits_dump.py.
+analysis/minicpm3/prefill/onpu_logits_*
+analysis/minicpm3/prefill/rkllm_logits_*
