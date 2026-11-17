@@ -1,17 +1,1043 @@
-# oNPU performance plan
+# oNPU GGUF-first design and release plan
 
-## Future work: make the fast path the default (plan)
+**Updated 2026-11-17 · Immediate priority: finish the H5 MiniCPM3 gate (source-pinned CPU
+qualification, backend identity, warmed MLA census, exact outputs, then unprofiled timing) before
+any further stale-row retimes.** The 14 formal `STALE-Nov4` rows remain stale; none has a qualified
+full-row replacement. The H5 candidate's corrected per-JIT census now passes: `/api/status` reports
+`state=ready`, `backend_path=/home/orangepi/tg-minicpm3-candidate`,
+`selected_profile=ROCKCHIP`, `actual_device=CPU+ROCKCHIP`, `context=512`, and
+`mla_native_execution` for all four JITs (prefill: pack 62, projection 124, fused_attn 62,
+query_head_entry 62, softmax/QK/PV 0; rollout: pack 62, projection 124, softmax/QK/PV 62,
+fused_attn 0; 124 selected-pool projection calls per JIT). The exact-output/timing run completed
+with `timing_validity=PASS` (64 `generated_ids` per measured trial, matching the recorded
+reference; NPU finish bucket 1 GHz): decode median **5.7897 tok/s**, TTFT median **15,472.98 ms**
+with a **42.75×** max/min spread, ready temperature **67.461 °C**, quality not assessed. The
+candidate therefore has a correctness pass but no qualified prefill win, and its decode median is
+below the shipped exact build's 5.90 tok/s; the MiniCPM3 row stays stale. Two earlier timing
+attempts were blocked before the child by startup temperatures of 62.846 °C and 60.076 °C against
+the 60 °C gate (the pre-gate source hashing adds about 5 °C). Evidence is in
+`analysis/release-20261115/r2-lfm-20261116/h5-native-qualification-20261117/` and
+`h5-timing-20261117*/`. The initial quick published-RKLLM comparison
+is recorded in `analysis/release-20261115/r2-lfm-20261116/QUICK_SCREEN_PUBLISHED_COMPARISON_20261116.md`.
+Six direct 1-warmup/3-measured retimes have completed for MiniCPM4, TinyLlama, InternLM2, Gemma2,
+Gemma3n, and Qwen3-VL;
+their decode evidence is refreshed, but each TTFT-proxy spread remains unresolved, so none replaces
+its full official row. Quality remains unassessed. The current model count and evidence tags are
+owned by `analysis/scoreboard-20261113/SCOREBOARD.md`. Separate 1-warm-up/3-measured siblings were
+implemented and offline-validated for four rows that had cold-only evidence: Qwen3.5 0.8B and
+Qwen3.5 2B/4B plus Spark-X2.5. They enforce a 52–55 °C post-ready boundary before warm-up and require native
+prefill/decode replay. The Qwen3.5 0.8B warmed retime attempt ended `BLOCKED` before warm-up:
+the 52–55 °C gate timed out after 7,202.6 seconds with zero samples in-band (maximum 51.769 °C),
+zero warm-ups, and zero measured trials. Cleanup cleared the hardware lock and DRM ownership.
+The source-pinned Qwen3.5 2B 1+3 retime completed with native prefill/decode and matching measured
+IDs: median decode **14.3259 tok/s**, TTFT-proxy median **3,572.561 ms**, max/min **11.038×**;
+measured temperatures were 64.692–70.230 °C and clocks matched. TTFT remains unresolved, quality
+was not assessed, and the official row stays stale. The source-pinned Qwen3.5 4B 1+3 retime also
+completed with native prefill/decode and matching measured IDs: median decode **6.3555 tok/s**,
+TTFT-proxy median **9,335.780 ms**, max/min **15.804×**; measured temperatures were 69.307–76.692 °C
+and clocks matched. Its TTFT remains unresolved and quality was not assessed, so the full official
+row stays stale. The source-pinned Spark-X2.5 warmed retime completed with native prefill/decode and
+matching measured IDs: median decode **15.8878 tok/s**, TTFT-proxy median **2,548.263 ms**, max/min
+**17.592×**; measured temperatures were 63.769–68.384 °C and clocks matched. TTFT remains unresolved
+and quality was not assessed, so its full official row stays stale. The warmed retime queue is
+complete; see the execution record in
+`analysis/release-20261115/r2-lfm-20261116/stale-row-retime-execution-plan-20261116.md`.
+MiniCPM3's source-pinned shipped exact-FP32 run completed the required one-warm-up/three-trial
+protocol: median decode **5.7264 tok/s**, median TTFT **14,979.047 ms**, max/min **33.628×**.
+ChatGLM3's separately source-pinned candidate completed the same protocol: median decode
+**5.0963 tok/s**, median TTFT **5,717.990 ms**, max/min **15.788×**. It uses the same recipe and
+workload as soak-v18 but its clean source differs in 11/307 mapped files; do not compare those
+decode rates as a same-source result. Both rows' output IDs matched their retained references, but
+quality was not assessed. Trial clocks matched for both; MiniCPM3 measured-boundary temperatures
+were 62.846–71.153 °C and ChatGLM3's were 63.769–70.230 °C, observations only with no causal
+attribution. Qwen3 0.6B is blocked because no source-pinned Q8 recipe is available. Qwen2.5's
+exact-protocol result is verified for reuse. RWKV7 and TeleChat2 are blocked before timing after
+their retry budgets were used. Phi3's original receipt remains `FAILED`/`FAIL`; a corrected offline
+validator passes against its retained report. Gemma3n's corrected single retry is measured; both
+TeleChat2 attempts produced zero trials. Do not retry LFM, Phi3, RWKV7, or TeleChat2 without
+separate authorization.
+The historical ChatGLM3 soak still lacks its outer-runner hash. The fresh candidate is pinned at
+`tg-commit` HEAD `1b2a5db332e1198b3ace8c7559a19c7d73717dfb`, with 296/307 historical backend file
+hashes matching and 11 differing; it is not a byte-identical soak-v18 replay.
+Qwen3-VL's source-pinned text-only candidate completed the required 1-warm-up/3-trial screen:
+median decode **16.2546 tok/s**, median TTFT **2,879.698 ms**, max/min **12.597×**. Measured output
+IDs matched across trials; quality was not assessed. NPU 1 GHz, DDR 2112 MHz, CPU4/6 2256 MHz
+matched at measured boundaries; measured-trial boundary temperature observations spanned
+**68.384–73.923 °C**, without causal attribution. Its profile's `ONPU_HOST_POOL_WFE=0` was overridden
+to `1`. The first attempt produced zero trials because the runner gate required an unrequested
+fused-SwiGLU decode path; the corrected gate validated against the actual ready event and the retry
+completed.
+DeepSeekOCR's source-pinned text-only candidate completed one warm-up and three measured requests:
+median decode **38.1739 tok/s**, median TTFT **2,580.489 ms**, max/min **10.297×**. All measured output
+IDs matched across trials; quality was not assessed. The ready path initialized all **11 NPU expert
+blocks** with **2,422,210,560 packed bytes**, and native prefill/decode executed. Trial clocks
+matched at NPU 1 GHz, DDR 2112 MHz, CPU4/6 2256 MHz; measured-boundary temperatures were
+**65.615–70.230 °C**, observations only. Decode intervals were derived using the backend's 63-token
+divisor for each 64-ID output; `timing_review.json` records the calculation. The retained zero-warm-up
+observations for Qwen3.5 0.8B/2B/4B and Spark-X2.5 remain historical cold-only samples without native
+prefill replay; the Spark request also began below its accepted temperature band. Distinct 1+3 warmed
+runners for all four passed offline source/profile/protocol validation. The 0.8B attempt was blocked
+before warm-up by its temperature gate. The 2B, 4B, and Spark-X2.5 direct retimes completed with
+decode medians 14.3259, 6.3555, and 15.8878 tok/s and TTFT-proxy spreads 11.038×, 15.804×, and
+17.592×. All three full rows remain stale. Gemma4's selected
+Nov-5 API cohort is unchanged; its separate cold observation is not a replacement. See the stale-row
+evidence matrix and serial execution plan for the current artifact-level status. The formal stale
+count remains 14. Do not repeat the old zero-warm-up paths or treat them as warmed comparisons.
+The first direct stale-row retime is now complete for MiniCPM4: its source-pinned 1-warmup/3-measured
+run passed the workload/path checks (128/64, native prefill/decode), with decode median **57.8397
+tok/s** and TTFT-proxy median **1611.156 ms** across **102.540/1611.156/1919.467 ms**. The 18.719×
+TTFT spread, inactive requested shared-host-pool (fallback used), and measured trial temperatures
+62.846–65.615 °C leave its full row unresolved; no thermal cause is inferred. Details are in the
+timing inventory, evidence matrix, and `candidate-retime-20261117-minicpm4/`. The formal stale count
+remains 14 because this run does not qualify the TTFT cell.
+The second serial retime, TinyLlama, also completed its source-pinned 1+3 workload with native
+prefill/decode and matching measured IDs: decode median **26.7379 tok/s**, TTFT-proxy median
+**1652.862 ms** with a **10.591×** max/min range. Requested shared-host-pool was inactive; actual
+measured-trial temperature boundaries were **66.538–69.307 °C**. The run passed its completion/path
+checks, but TTFT remains unresolved and the formal full row stays stale; no thermal cause is inferred.
+See the same inventory/evidence matrix and `candidate-retime-20261117-tinyllama/`.
+The third serial retime, InternLM2, completed the same source-pinned 1+3 128/64 workload with
+native prefill/decode and matching measured IDs: decode median **16.7351 tok/s**, TTFT-proxy median
+**2029.191 ms** with an **11.868×** max/min range. The requested shared-host-pool was inactive and
+measured-trial temperature boundaries were **67.461–72.076 °C**. Its completion/path checks passed,
+but TTFT remains unresolved and the formal full row stays stale; no thermal cause is inferred. See
+the inventory/evidence matrix and `candidate-retime-20261117-internlm2/`.
+The fourth serial retime, Gemma2, completed the source-pinned 1+3 128/64 workload with native
+prefill/decode, matching measured IDs, and the requested shared-host-pool active: decode median
+**10.9515 tok/s**, TTFT-proxy median **3064.344 ms**, max/min **17.335×**. Measured-trial temperature
+boundaries were **69.307–74.846 °C**; all measured trials finished at NPU 1 GHz, DDR 2112 MHz, and
+CPU6 2256 MHz. The receipt's completion/path checks passed, but TTFT remains unresolved and the
+formal full row remains stale; no thermal cause is inferred. See the inventory/evidence matrix and
+`candidate-retime-20261117-gemma2/`.
+The fifth serial retime, Gemma3n, completed the source-pinned 1+3 128/64 workload with native
+prefill/decode and matching measured IDs: decode median **10.6362 tok/s**, TTFT-proxy median
+**9349.092 ms**, max/min **29.030×**. Shared host pool was not requested; measured-trial temperature
+boundaries were **71.153–76.692 °C**. The completion/path checks passed, but TTFT remains unresolved
+and its formal full row remains stale; no thermal cause is inferred. See the inventory/evidence
+matrix and `candidate-retime-20261117-gemma3n/`.
+The sixth serial retime, Qwen3-VL text-only, completed the source-pinned 1+3 128/64 workload with
+native prefill/decode, matching measured IDs, and requested shared-host-pool active: decode median
+**16.2546 tok/s**, TTFT-proxy median **2879.698 ms**, max/min **12.597×**. Measured-trial temperature
+boundaries were **68.384–73.923 °C**; all measured trials finished at NPU 1 GHz, DDR 2112 MHz, and
+CPU6 2256 MHz. Completion/path checks passed, but TTFT remains unresolved and the formal full row
+remains stale; no thermal cause is inferred. See the inventory/evidence matrix and
+`candidate-retime-20261117-qwen3vl-textonly/`.
+Details and validator receipts are in the linked R2 timing inventory/comparison.
+Integration, commit, push, and publication remain unauthorized.**
+The current plan is the section above the historical-record divider. `PUBLISH.md` and its linked
+scoreboard own measured results. The dated record below is preserved pending archival review,
+not a queue of active experiments or a source of current performance claims.
 
-A separate plan documents how to turn this session's manual levers into defaults
-for future models, and where search/autotuning can soundly help:
-[docs/plan-fast-defaults-and-search-20261110.md](docs/plan-fast-defaults-and-search-20261110.md).
-Short version: make the model-agnostic runtime levers (driver-cost
-instrumentation, domain-affinity placement, automatic submit merging, fast valid)
-and a parameterised host-fusion library the default (Tracks A/B), then add an
-offline autotune mode + surrogate/racing (C1/C2) and only then extend the
-compiler action space for search (C3). Plain beam search cannot find the
-session-3 class of wins; NPU prefill tiling for unqualified k stays specialist
-work.
+## Immediate priority — measure the 21 models
+
+This procedure governs the next timing pass. The release phases below are not prerequisites
+for collecting each model's prefill/decode numbers.
+
+### Why LFM took too long
+
+The roughly **24 hours is user-reported**, not a duration reconstructed from logs. The documented
+sequence shows the process failure:
+
+- A timing task expanded into selective release-candidate porting, dependency review, broad CPU
+  checks, app readiness instrumentation and a separate runner that explicitly collected no timing.
+- Six starts failed before readiness: an unused SDK import, a missing prefill wrapper, three
+  warm-up timeouts (the last exposed a real nested pool lock), then an optional diagnostic-field
+  mismatch. Real runtime defects required repair for this candidate, but repeated starts without
+  early stack capture delayed diagnosis.
+- Attempt seven reached readiness, exercised native paths, generated text and released the device.
+  Its reporter incorrectly applied startup conditions after generation. Insisting on another
+  clean smoke receipt would add work without answering the timing question.
+- No per-model failure budget or move-on rule protected the 21-model objective. Release
+  completeness displaced timing coverage. This is a planning/execution failure, not evidence
+  that LFM intrinsically requires a day to benchmark.
+
+Evidence: `analysis/release-20261115/r2-lfm-20261116/STATUS.md` and linked attempt artifacts.
+Smoke g's 50-input/8-output request is functional evidence, not a benchmark. LFM timing attempts r1
+and r2 failed in placement setup before warm-up with zero trials; the one authorized final run later
+completed with screening timings, a wide TTFT spread, and a shared-host-pool fallback. Its result
+remains tied to its recorded source/config; no further LFM run is authorized.
+
+### Why the 14 stale rows are still stale
+
+The timing request itself is cheap: one 128/64 request is seconds, and a 1-warm-up/3-measured
+retime is about a minute of inference. The cost is **admissibility**, and it is dominated by four
+things that a rerun does not fix:
+
+- **TTFT is not reproducible across trials on this board.** Every completed direct retime has a
+  TTFT-proxy max/min spread of at least 10×: MiniCPM4 18.719×, TinyLlama 10.591×, InternLM2
+  11.868×, Gemma2 17.335×, Gemma3n 29.030×, Qwen3-VL 12.597×, Qwen3.5 2B 11.038×, Qwen3.5 4B
+  15.804×, Spark-X2.5 17.592×, ChatGLM3 15.788×, MiniCPM3 33.628×, DeepSeekOCR 10.297×. Decode is
+  stable (paired medians ≈1.01–1.04), but the prefill cell cannot be replaced by a median over
+  three trials when the trials span an order of magnitude. A fourth trial does not repair a
+  bimodal distribution.
+- **Thermal admission can consume the whole window.** The Qwen3.5 0.8B warmed attempt waited
+  **7,202.6 s** for the 52–55 °C band and recorded zero in-band samples (maximum 51.769 °C), zero
+  warm-ups, and zero measured trials. It ended `BLOCKED` without a number.
+- **Source pinning and CPU qualification are fixed costs per candidate.** The H5 candidate needed a
+  fresh six-file CPU qualification (**64 passed in 19.80 s**) plus a real bug fix in
+  `split_query()` before any hardware run. The candidate trees are dirty by design; each one has to
+  be hashed, tested, and identified before its timing means anything.
+- **Cache state is not the cause of the cold spread.** A controlled probe on the H5 candidate
+  measured warm-prefix TTFT **187.58 ms** median with a **1.014×** spread (4 trials, 127/128
+  tokens cached). The app's `cache_prompt=false` cold path returned **0 completion tokens** on all
+  four cold trials: it clears `_cached_tokens` but not the model's KV/JIT state, and MiniCPM3's
+  chunked prefill on the reused model then produces EOS immediately. Root cause: the app's handler
+  calls `model.generate` with the default chunk 32, while the CLI uses the recipe's
+  `prefill_chunk=128`; the app's four-chunk prefill on a reused model hits the stale-chunk
+  dependency. The CLI runner starts a fresh process and is the valid cold harness. Fixing the app
+  would mean passing the recipe chunk size through `serve.py` and re-qualifying the source; the
+  bypass is the CLI runner. The 1.5/15.5/65.8 s cold TTFTs are therefore a
+  cold-path/thermal/host-scheduling problem, not cache warmth.
+- **The TTFT spread is a deterministic trial-order artifact, not thermal noise.** Three independent
+  cold 1+3 cohorts (c/d/e) produced the same pattern: trial 1 ≈15.1–15.5 s, trial 2 ≈62.5–65.8 s,
+  trial 3 ≈1.52–1.54 s (83–84 prefill t/s). The third trial is the hottest (80–81 °C) and the
+  fastest; the sampled clocks are 1 GHz NPU / 2.256 GHz CPU6 / 2.112 GHz DDR before and after every
+  trial. The median of 3 is therefore the first-trial artifact, not a stable prefill estimate. The
+  clean prefill is the third trial; the 1+3 protocol needs a post-JIT stabilization rule (discard
+  the first two trials or require two consecutive stable trials) before any TTFT cell is promoted.
+- **The board is single-owner and memory-fragile.** A pytest run, compile, or tree copy evicts the
+  ~6.6 GB checkpoint and stalls the generator in `D` state; the 4B models need ~14 GB RSS on a
+  16 GB board. Overlapping work does not just slow the benchmark, it invalidates it.
+
+The current blocker is narrower than "nobody ran it": the H5 candidate's warmed-MLA census does not
+match the old guard, so the one run that could replace MiniCPM3's stale prefill cannot start. That
+is a specific, diagnosable mismatch, not a missing measurement.
+
+### TTFT trial-order correction (2026-11-17)
+
+The 1+3 retimes' TTFT spreads are **not random thermal noise**. Across nine retimed models and
+three independent H5 cold cohorts, the **last measured trial is 6.7–15.7× faster than the median of
+the three measured trials**:
+
+| model | median TTFT ms | last TTFT ms | median ratio | last ratio |
+|---|---:|---:|---:|---:|
+| MiniCPM4 0.5B | 1611.2 | 102.5 | 0.084 | **1.319** |
+| TinyLLAMA 1.1B | 1652.9 | 204.3 | 0.148 | **1.194** |
+| InternLM2 1.8B | 2029.2 | 299.8 | 0.187 | **1.268** |
+| Gemma2 2B | 3064.3 | 458.1 | 0.195 | **1.306** |
+| Gemma3n 2B | 9349.1 | 750.2 | 0.120 | **1.499** |
+| Qwen3-VL 2B | 2879.7 | 288.9 | 0.133 | **1.328** |
+| Qwen3.5 2B | 3572.6 | 488.7 | 0.217 | **1.590** |
+| Qwen3.5 4B | 9335.8 | 1210.6 | 0.222 | **1.709** |
+| Spark-X2.5 1.7B | 2548.3 | 302.9 | 0.152 | **1.275** |
+| MiniCPM3 H5 (c/d/e/f) | 15139–15473 | 1525–1581 | 0.091–0.093 | **0.891–0.924** |
+
+The pattern is deterministic: the H5 cohorts repeat trial 1 ≈15.1–15.5 s, trial 2 ≈62.5–74.3 s,
+trial 3 ≈1.52–1.58 s; the third trial is among the hottest (78–81 °C) and the fastest, with clocks
+pinned at 1 GHz NPU / 2.256 GHz CPU6 / 2.112 GHz DDR before and after every trial. The median of 3
+is the first-trial artifact, not a stable prefill estimate.
+
+Consequence: the 14 stale rows' “TTFT unresolved” verdict is a **protocol artifact**, not a model
+result. Under the last-trial reading, nine retimed models have prefill ratios of 1.19–1.71×, and
+MiniCPM3 H5 is 0.891–0.924×. The **3+3 rule was confirmed on MiniCPM4** on 2026-11-17: measured
+TTFT 103.39 / 104.01 / 115.94 ms (median **104.01 ms**, **1.301×**), decode median **57.10 tok/s**
+(**1.259×**), `timing_validity=PASS`. The nine retimed rows are re-scored as **MEASURED
+(stabilized)**; the five rows without a retime (Qwen3, RWKV7, TeleChat2, Phi3, Qwen3.5 0.8B) remain
+`STALE-Nov4`.
+
+### Per-model procedure and stop rule
+
+1. **Locate and pin.** Start from the 21-model inventory owned by `PUBLISH.md` and its linked
+   scoreboard. Identify GGUF/hash, existing working source tree, relevant custom kernels/patches,
+   canonical recipe and runner. Record commits plus dirty-file hashes and effective flags.
+   Do not reconstruct a release candidate for every model. Preserve existing trees; make any
+   necessary source edits in isolated worktrees.
+2. **Verify the path during preparation.** Confirm the runner imports the selected backend and
+   uses the intended optimized path. Record path evidence and label any fallback explicitly.
+3. **Quick screen first.** Ordinary text, context 512, fixed 128-ID input and 64-token output,
+    empty KV state, one measured request, and no separate warm-up. Record first-request/compile
+    state, actual token counts, TTFT, decode interval/divisor, source/flags, clocks, temperature,
+    and cleanup. This is exploratory triage: first-call JIT/preparation may affect it, so it cannot
+    establish a fair win against a warmed published RKLLM row. Evaluate the 52–55 °C start gate
+    after source/checkpoint hashing, immediately before the request; an earlier outer sample can go
+    stale during validation. Report apparent leads as unqualified. Reuse existing current
+    measurements rather than rerunning them.
+4. **Qualify apparent contenders later.** Only a quick-screen candidate that merits follow-up gets
+   the standard one completed warm-up plus three unprofiled measured requests, with cold load and
+   compilation separated. First-emitted-text TTFT is not isolated prefill; label prompt-tokens/TTFT
+   as a proxy. This is still not output-quality qualification.
+5. **Save and advance.** Write unique durable results incrementally: source/config, workload,
+   raw phase times/rates, clocks/temperature and cleanup. Every model gets a summary row:
+   `MEASURED`, `BLOCKED` with a specific cause, or `MISSING INPUT`, with an artifact link.
+   Do not optimize a measured loser during the coverage pass.
+
+**Failure budget:** at most one targeted repair and one retry per model in the first pass;
+stop earlier after 30 minutes of active diagnosis. This limits debugging, not the legitimate
+load/inference duration of a progressing large model. Capture logs and stacks on the first
+stall. An unexplained repeat failure becomes `BLOCKED`; advance to the next model.
+Fix shared runner defects once before continuing eligible rows; this does not reset a model's
+repair/retry budget or reopen a row already marked `BLOCKED`. Reopening a blocked row requires
+separate user authorization. Run focused checks for actual source changes; do not repeat full
+suites/typechecks for every unchanged model.
+
+**Hardware discipline:** user-run clock preparation, exclusive ownership, no overlapping
+tests/compiles/copies, and per-trial clock/temperature observations. Compare local pairs within
+the same finishing-clock bucket; an 800 MHz NPU finish alone is not a rejection reason.
+Apply startup temperature/ownership checks before launch. Post-run snapshots must observe the
+warmed board and expected live worker, then record cleanup. Separate timing validity from
+reporting errors so completed measurements are not erased by a reporter exception.
+
+Cold-screen launch evidence confirms the start check must follow all source/checkpoint hashing:
+an outer sample of **53.615 °C** was followed by the runner's **57.307 °C** preflight, so three
+launches correctly stopped before inference. Those attempts produced no model timing and no hardware
+lock remained; the runner now waits for and checks the requested band after validation.
+
+**LFM status: `MEASURED SCREENING — DECODE; TTFT CONSISTENCY UNRESOLVED`.** Attempts r1 and r2 failed before warm-up
+with unsupported adapter keywords (`decode_tile_columns` and `cpu_rwkv_weights`), each with zero
+trials. The one final authorized attempt completed at
+`analysis/release-20261115/r2-lfm-20261116/candidate-timing-20261116-lfm-final/`: median decode
+**68.02 tok/s**, median first-token latency (TTFT, not pure prefill) **888.3 ms**. Measured TTFTs
+were **888.306, 1404.779, and 81.415 ms** (max/min **17.255×**; consistency unresolved); decode
+trials were **68.02, 67.05, and 68.10 tok/s**. Runner `timing_validity=PASS` covers completion,
+workload and path assertions, not TTFT consistency. The separate `timing_review.json` preserves this
+assessment. All three completed at NPU 1 GHz, DDR 2112 MHz, CPU4/6 2256 MHz; final temperature was
+53.6 °C. Raw per-trial temperature fields are null, so no trial-level thermal conclusion is
+available. The report records `shared_host_pool=false` although it was requested;
+`cpu_pool=true` and scalar decode ran through the separate attention pool, whose C source reads
+`ONPU_HOST_POOL_WFE=1`. Treat this as a measured fallback, not evidence for the shared-host-pool
+path. Do not use the TTFT median as a stable prefill estimate. No quality claim is made, and the
+one-attempt limit forbids another LFM run.
+
+The Nov-16 MiniCPM4 screen is superseded by the source-pinned Nov-17 retime in
+`candidate-retime-20261117-minicpm4/`; use the current inventory/matrix values. The old screen lacked
+per-trial temperature observations and does not supply current timing evidence.
+
+The candidate source was clean base `1107c67b268ca3b7bee7f6b20b2bde892046e54fe` plus only the
+two-file packer-forwarding patch (`b98eee0061aea3995cc738e7daf61a76c8dd146e58ecc29db020715eb30bd929`);
+the source-pinned runner, app profile and test evidence are retained under
+`analysis/release-20261115/r2-lfm-20261116/`. GGUF and fixture hashes are in the run receipt. Do
+not use `bad060956...`, which includes unrelated performance changes. The Qwen3 Q8 source/profile
+audit is `analysis/release-20261115/r2-lfm-20261116/qwen3-06b-source-audit.md`: its historical
+profiles lack a complete matching source tree and a retained WFE setting, while the app's Qwen3
+fast-prefill recipe targets a different F16 checkpoint. Qwen3 is `BLOCKED` without a timing attempt;
+do not reconstruct its Q8 recipe. Current direct-retime status for TinyLlama, InternLM2, Gemma2, and
+Gemma3n is in the inventory and evidence matrix. Qwen2.5's exact-protocol result is verified for reuse,
+and RWKV7's retry budget remains exhausted. Do not optimize MiniCPM4 or mix superseded screen values
+into the current evidence.
+
+**Qwen3 0.6B status: `BLOCKED — NO SOURCE-PINNED Q8 RECIPE`.** The official checkpoint and 128-ID
+fixture are present and hashed, but the historical Q8 profile source hashes match only 3 of 17
+recorded files across available trees and name no source commit/tree. The app's specialized Qwen3
+recipe is pinned to the matched F16 checkpoint, not this Q8 artifact; its Q8 profile is absent. The
+historical Q8 profile also does not prove `ONPU_HOST_POOL_WFE=1` despite reporting `cpu_pool=true`.
+Do not reconstruct flags or reuse the F16-specific profile. No hardware run was started. See
+`analysis/release-20261115/r2-lfm-20261116/qwen3-06b-source-audit.md`.
+
+The Nov-16 TinyLlama screen is superseded by `candidate-retime-20261117-tinyllama/`; use only the
+latest source-pinned row in the inventory and evidence matrix. Do not carry the prior screen's
+timings or temperature observations into the current comparison.
+
+**RWKV7 1.5B is `BLOCKED BEFORE TIMING`; do not reopen without separate authorization.** Attempt 1
+at `analysis/release-20261115/r2-lfm-20261116/candidate-timing-20261116-rwkv7/` verified placement
+but failed on `fsync()` of the readiness FIFO (`EINVAL`); its incomplete report has zero measured
+trials and only a warm-up-begin sample at 63.769 °C. The one allowed retry at
+`candidate-timing-20261116-rwkv7-retry1/` passed source, placement, clock, and ownership checks, but
+model loading/preparation reached 63.769 °C before warm-up, so the ≤60 °C gate rejected it; again,
+zero trials. The retry's startup snapshot was 52.692 °C. A 600-second 48.5 °C cooldown wait bottomed
+at 50.846 °C with ownership/clocks clear; the external threshold was revised to 53 °C, and the
+runner now waits after source validation before rechecking ownership. The runner's FIFO, cleanup,
+temperature, and ownership guards pass focused validation in
+`analysis/release-20261115/r2-lfm-20261116/validation-rwkv7-20261116-05/`, but do not make this
+  model runnable under the observed preparation heat. Its retry budget is exhausted. The timing
+  sequence proceeded through InternLM2 and Gemma2; Gemma3n attempt 1 then blocked before warm-up,
+  and its corrected single retry completed as decode screening with unstable TTFT.
+
+The Nov-16 InternLM2 screen is superseded by `candidate-retime-20261117-internlm2/`; use the latest
+source-pinned row in the inventory and evidence matrix. Rejected attempt 1 wrote decoded text to a
+binary log before warm-up; the runner repair is retained in `validation-internlm2-20261116-04/`.
+
+The Nov-16 Gemma2 screen is superseded by `candidate-retime-20261117-gemma2/`; use only the latest
+source-pinned row in the inventory and evidence matrix.
+
+The Nov-16 Gemma3n screen is superseded by `candidate-retime-20261117-gemma3n/`; use only the latest
+source-pinned row in the inventory and evidence matrix. Attempt 1's copied gate counted all GELU
+blocks instead of fused blocks; the corrected assertion and single retry are retained in
+`validation-gemma3n-20261116-02/`.
+
+**TeleChat2 3B: `BLOCKED BEFORE WARM-UP; RETRY BUDGET EXHAUSTED`.** The source-pinned recipe retains
+the F16 GGUF and `telechat2-3b-hadamard-context512` profile. Offline
+profile, CLI, source/hash validation and the focused WFE test pass in
+`analysis/release-20261115/r2-lfm-20261116/validation-telechat2-20261116-01/`; preflight passed at
+47.153 °C with pinned clocks and clear ownership in `validation-telechat2-20261116-02/`. The
+profile-pinned scale asset hash is
+`b502b990e1a2baf2e10a96ca82f5cd4c7b6800b9d88ac13682b105975860408b`; since the candidate app
+worktree lacks `onpu/calibration`, the direct runner uses the same hash-pinned file from
+`/home/orangepi/oNPU/onpu/calibration/` (not an app-package integration result). Attempt 1 exited
+before the ready event because its child interpreter lacked `numpy`, which the scale loader imports;
+it completed zero warm-ups and zero measured trials. The failed receipt/log are in
+`candidate-timing-20261116-telechat2/`. The runner now launches with the already-installed tinygrad
+venv (NumPy 2.5.3), and passes syntax, lint, offline source/profile/CLI/hash validation, plus the
+focused WFE test; evidence is in `validation-telechat2-20261116-03/`. Its one retry passed preflight
+at **48.076 °C**, with required clocks, memory, and ownership gates clear, then reached ready but
+failed the placement gate: `shared_host_pool` was requested yet inactive. The backend reported CPU
+and CPU-prefill pools, WFE, and fused SwiGLU active, but not the shared host pool. There were zero
+warm-ups and zero measured trials; ready temperature was **61.923 °C** (observation, not a causal
+explanation), and cleanup found no owner. Evidence is in
+`candidate-timing-20261116-telechat2-retry1/`. The retry budget is exhausted; mark blocked and
+advance rather than relaunch.
+
+**Phi3 3.8B: measured screening data retained; TTFT consistency unresolved; no retry remains.**
+`run_candidate_phi3_timing.py` pins the Q8 GGUF, 128-ID fixture, profile
+`phi3-3.8b-context512`, and the 193-layer scale asset. The runner's syntax/lint, source/profile/CLI
+and hash checks pass; the focused WFE test passed **3 tests**. Evidence and the manifest are in
+`analysis/release-20261115/r2-lfm-20261116/validation-phi3-20261116-01/`. The calibration asset is
+outside the candidate app worktree, so the direct runner uses the matching hash-pinned file from
+the active oNPU tree; this is not an app-package integration result. Attempt 1 passed preflight at
+**45.307 °C** with clocks pinned, 14.1 GB available memory, and ownership clear, then reached ready
+but was rejected before warm-up because the gate incorrectly required `shared_host_pool=True` and
+`prepared_qkv_blocks=32`; the backend reported the pool requested but inactive, with 0 prepared QKV
+blocks. The backend's `layers=225` field is not transformer-block count. CPU/prefill pools, WFE,
+32 CPU attention blocks, and 32 fused SwiGLU FFN/decode blocks were active. The attempt produced
+zero warm-ups and zero measured trials; ready temperature **59.153 °C** is observational, and
+cleanup found no owner. Evidence is in `candidate-timing-20261116-phi3/`. The targeted readiness
+correction records shared-pool inactivity as a fallback while validating the active optimized path.
+The retry passed fresh preflight at **49.923 °C**, with clocks pinned, 14.2 GB available memory,
+and ownership clear in `validation-phi3-20261116-04/retry_manifest.json`. Its complete 1-warm-up,
+3-measured report gives median decode **7.635 tok/s** (7.649, 7.635, 7.555) and median TTFT
+**3745.784 ms** (3745.784, 11392.869, 737.045; max/min **15.457×**), so TTFT is not a stable
+prefill estimate. The original receipt remains `FAILED`/`FAIL`: its post-run check required
+`cpu_q8_embedding is True`, while the report schema returns metadata with `enabled=true` and
+`fallback_traces=0`. The exact executed runner is preserved as
+`candidate-timing-20261116-phi3-retry1/runner_source_used.py`; the corrected checker accepts either
+the boolean form or metadata only when enabled with zero fallbacks. Syntax/lint, offline source/CLI
+validation, and focused WFE tests pass in `validation-phi3-20261116-05/`; rechecking the retained
+report with the corrected timing-summary validator passes in
+`validation-phi3-20261116-05/posthoc_timing_summary.json`. No hardware rerun occurred. Offline
+review verifies 128/64 counts, identical measured IDs, enabled Q8 embedding, native replay in both
+phases, stable clocks, complete temperature boundaries, unchanged source identity, and clear
+cleanup; no output-quality claim is made. The actual path used CPU/prefill pools and WFE but fell
+back from the requested shared host pool. Across all four records including warm-up, boundary
+temperatures were **59.153–66.538 °C**; the three measured trials alone span **62.846–66.538 °C**.
+These are observations only. Full evidence is in `candidate-timing-20261116-phi3-retry1/`. Retry
+budget exhausted; advance, do not relaunch.
+
+The profile-default audit found nine context-512 ROCKCHIP/auto recipes with
+`ONPU_CPU_DECODE_POOL=1` and `ONPU_HOST_POOL_WFE` not equal to `1`: TeleChat2, Gemma2, Gemma3n,
+TinyLlama, InternLM2, Phi3, Qwen2.5, Qwen2, and Qwen3-VL. This list describes profile defaults, not
+the effective environment of every retained run. WFE behavior has been verified for TinyLlama,
+TeleChat2, and Qwen3-VL; Qwen2.5's exact-protocol run recorded WFE-on, but its pair-specific
+verification remains outstanding. The still-unverified profile/backend pairs are Gemma2, Gemma3n,
+InternLM2, Phi3, Qwen2.5, and Qwen2. TeleChat2's WFE-on override was confirmed by source-pinned
+offline validation and a focused pool test (**3 passed**), but its timing attempt separately failed
+the shared-host-pool readiness gate. Do not infer one profile's active worker behavior from another.
+
+**Shared benchmark adapter:** signature-aware filtering omits inactive unsupported backend options
+and rejects active unsupported ones. The no-phase shortconv path now prepares weights while keeping
+placement unset. Ruff, `py_compile`, CLI help, manual supported/unsupported CLI probes, and the
+focused CLI tests (**7 passed** in the project venv, `DEV=CPU ROCKCHIP_TEST=0`, `-n12`) passed.
+Their output and source hashes are retained in
+`analysis/release-20261115/r2-lfm-20261116/validation-20261116/manifest.json`. Filtering uses the
+parser's declared defaults, including truthy defaults, and still rejects unsupported non-default
+values before checkpoint access.
+
+**Coverage accounting—not completion:** current R2 evidence covers 21 rows: two exact-protocol
+results are reusable, 14 rows have decode-screening measurements, two have only cold R2
+observations, and three were blocked before timing (2 + 14 + 2 + 3 = 21). The screening rows are
+LFM, MiniCPM4, TinyLlama, InternLM2, Gemma2, Gemma3n, Phi3, MiniCPM3, ChatGLM3, Qwen3-VL,
+DeepSeekOCR, Qwen3.5 2B, Qwen3.5 4B, and Spark-X2.5; their R2 TTFT results are unresolved. The
+cold-only R2 rows are Qwen3.5 0.8B and Gemma4. Distinct warmed 1+3 siblings for Qwen3.5 0.8B/2B/4B
+and Spark-X2.5 passed offline validation; the 0.8B attempt was blocked before warm-up by its
+temperature gate; the 2B, 4B, and Spark-X2.5 direct retimes completed with unstable TTFT proxies and
+refresh decode evidence only. Gemma4 and DeepSeekOCR separately have
+source-manifested Nov-5 API timing rows already
+selected in the scoreboard; these do not change the R2 action partition. Overall, 14 formal rows
+still carry Nov-4 values; the evidence matrix tracks them. No eligible cold-only row remains for
+another zero-warm-up screen. ChatGLM3's candidate has current-source provenance but is not a
+byte-identical rerun of soak-v18. MiniCPM3's registered local decode comparison is a separate
+`soak-minicpm3-hb-v1` cohort (6.0195 vs 5.8260 tok/s, paired median **1.0389×**); the current
+source-pinned screening retime is 5.7264 tok/s and does not reproduce that comparison. Qwen3,
+RWKV7, and TeleChat2 remain blocked before timing pending source/profile or retry-gate resolution.
+A blocker is not a tested success.
+Missing local rivals do not block measuring our own engine; keep published-table and local-comparator
+evidence distinct. Quality assessment, VLM, conversion, optimization and release qualification are
+later work, not gates on this timing inventory. Candidate timings imply no quality or release claim.
+Hardware runs only after offline runner validation and exclusive-owner/clock gates; the current
+attempt and measurements are tracked in the linked R2 status.
+
+## 1. Decision: ship GGUF, compare complete products, qualify quality
+
+**Recommendation:** keep ordinary GGUF as the user-facing format. Do not make a `.rkllm` reader or
+a new “W8A8 GGUF” format a release prerequisite. Build two benchmark tracks using the same shipping
+oNPU engine: practical GGUF performance and controlled same-source comparisons. An identical-tensor
+engine study is optional research, not a substitute for either.
+
+The release goal is: **users load a supported GGUF through the normal app and obtain reproducible
+speed with acceptable, independently assessed output quality.** “Faster than RKLLM” must name the
+model, phase, workload, precision recipes, comparator version and evidence level.
+
+### Answering the format and fairness questions
+
+| Layer | Meaning | Design consequence |
+|---|---|---|
+| GGUF / `.rkllm` | Model containers and deployment artifacts | File extension does not establish arithmetic equivalence |
+| Q8_0 | GGML weight encoding: 32 signed bytes plus a 2-byte scale per 32 weights | It specifies stored weights, not the entire activation/attention execution recipe |
+| W8A8 | 8-bit weights and 8-bit activations for applicable operations | It does not specify scale granularity, rounding, calibration, accumulator, KV-cache or attention precision |
+| oNPU execution | Existing INT8 path quantizes prepared weights and runtime activations, executes INT8 matrix operations, and dequantizes with scales | Document this actual path; do not describe oNPU as necessarily W8A16 because its input is Q8_0 |
+
+Source checks: `~/tinygrad/tinygrad/llm/gguf.py` (`_GGML_QUANT`, Q8_0 decode);
+`tinygrad/llm/kernels/rockchip_int8.py` (`quantize`, `RockchipInt8Linear.prepare`, activation callers).
+The local RKLLM table, `~/rkllm/benchmark.md`, specifies W8A8 and optimization level 0 for RK3588.
+
+**Important:** the Q8_0-to-runtime path can involve requantization, not just a byte layout change.
+Similar runtime weight traffic does not prove identical weights, identical quality, or identical
+work. Record both the input encoding and actual per-operation precision. Do not relabel existing
+results “same quantization” or “W8A8 parity” based on bit widths alone.
+
+Normal GGUF can store integer tensors and metadata, but a portable full W8A8 execution contract
+is not implied by Q8_0 or by adding an INT8 tensor. Activations are produced at runtime.
+A custom calibration/scale schema would require reader and engine support; it would add a new
+compatibility burden without solving the immediate demonstration problem.
+
+**Do not convert a quantized Q8_0 back to float and call a subsequent vendor export an equal-source,
+single-quantization comparison.** For new controlled pairs, start from one pinned original
+FP16/BF16/FP32 checkpoint and tokenizer, export Q8_0 GGUF for oNPU and W8A8 for RKLLM independently,
+and retain conversion receipts. This removes source-revision ambiguity, not quantization differences.
+The checked vendor GGUF converter rejected the available Q8_0 input; its recorded supported route
+requires F16/F32. A new conversion needs a supported tool/version and adequate host resources.
+Prefer a suitably provisioned native conversion machine over repeating the failed MiniCPM3
+QEMU/OOM attempt on this board. This is a newly proposed scope item, not an instruction to convert now.
+
+**If oNPU reads the same `.rkllm`:** a real importer plus independent execution could support an
+additional engine experiment, provided tensors/scales/metadata are verified unchanged. Calling the
+RKLLM runtime behind an oNPU wrapper would benchmark that runtime, not oNPU's backend. Neither
+experiment demonstrates GGUF product performance. No supported importer has been established in
+this review; investigate format/API feasibility only if strict engine isolation becomes a requirement.
+
+## 2. Product requirements and release boundaries
+
+1. Ordinary GGUF import, documented supported architectures/quantizations, and clear fallback or
+   rejection for unsupported combinations. Do not imply every GGUF uses the fast NPU path.
+2. Use normal serving profiles for the demo. Benchmark-only flags cannot silently stand in for shipped
+   defaults. Expose backend identity, selected recipe, precision and actual placement.
+3. Internal preparation/repacking stays automatic. Report cold load/preparation time, peak RAM and
+   disk footprint separately from warm inference. Any future persistent cache must be disposable,
+   versioned and keyed by source checksum, recipe, backend and hardware identity.
+4. Preserve GPU-first operation, optional NPU placement, memory admission, cancellation/recovery,
+   cached-prefix correctness and GPU/NPU coexistence. Concurrent generation is a separate test.
+5. Keep MiniCPM3 FP16 attention default-OFF and outside release speed claims until its output defect
+   is explained and independently qualified. Keep C4 tracing and the frozen integration branch separate.
+6. Begin with explicitly supported text workloads at context 512. Maximum context, image/audio
+   processing, broader quantizations, Spark-X2.6/LFM3 and speculative decoding remain follow-up
+   milestones; preserve them in the backlog without implying initial-release support.
+
+## 3. Benchmark design: two tracks, no demo-only runtime
+
+| Track | Question | Inputs and comparators | Publication rule |
+|---|---|---|---|
+| A — user experience | How fast/useful is the product users install? | Shipping oNPU + ordinary GGUF; same GGUF on llama.cpp CPU and supported tinygrad CPU/Mali; RKLLM's native artifact as a disclosed cross-scheme product comparison | Report quality, startup, memory and warm latency together; show supported configurations and losses |
+| B — controlled same-source | Does the result survive removing checkpoint/protocol ambiguity? | Independently exported GGUF and `.rkllm` from the same pinned original weights/tokenizer; same board and matched workload | Same-source, cross-scheme comparison; still not identical quantization or pure engine attribution |
+
+These are evidence dimensions, not necessarily two full duplicate campaigns. A provenance-complete
+Track A run can also satisfy Track B. Existing LFM conversion evidence is the first reuse candidate;
+validate its receipts against the contract before deciding what new capture is necessary. Do not
+reconvert or retime its unchanged qualified execution path merely to produce a new date.
+
+Keep L1 (comparison with RKLLM's published table) and L2 (local matched reproduction) as separate
+columns within the tracks. L1 cannot establish local sampler, thermal or artifact parity.
+The local LFM conversion trails the published decode figure; show both comparisons.
+
+### Common measurement contract, fixed before running
+
+- Pin source checkpoint/tokenizer/template revisions; hash both artifacts, converter/runtime/builds,
+  both repository commits and any dirty source, effective flags, runner and quality fixtures.
+- Start with exact 128 input IDs, 64 output tokens, context 512, batch/concurrency 1, empty KV state,
+  no prefix reuse and no speculative decoding. Verify tokenizer ID mapping before sharing IDs.
+  Record sampler, repetition penalty, EOS treatment and actual output counts; do not silently force
+  length in one engine or treat an early-EOS run as a 64-token result.
+- Define TTFT through the first emitted token and decode through subsequent emitted tokens, with
+  matching synchronization and token-count denominators. Keep engine-only and HTTP end-to-end
+  timings separate. Label `128 / TTFT` a prefill proxy, not isolated prefill-kernel throughput.
+- Separate cold-start/preparation, warmed uncached requests and cached conversation tests. Match
+  warmups; exclude compilation from warm timings and disclose it in startup measurements.
+- Predeclare process-level repeats, trial counts, order, exclusion rules and statistical summaries.
+  Publish medians/spread, paired effects where genuinely paired, and uncertainty. A small positive
+  median alone is insufficient for a robust win; preserve losses and inconclusive results.
+- Manual preflight: `sudo ~/oNPU/scripts/prepare_clocks_rk3588.sh`, then retain verification. Confirm
+  exclusive ownership (including `~/oNPU/.hw-lock` and the device flock), disk and RAM headroom.
+  No tests, compilation, copies or second benchmark during measurement. Sample clocks/temperatures
+  per trial, retain NPU finishing-clock buckets, and compare within buckets, including 800 MHz.
+- Use unprofiled runs for speed and separate profiles for attribution. Report host/CPU and device/NPU
+  in two competitor-in-both tables; reconcile label sums with wall time and mark unknowns explicitly.
+
+### Memory-safe cohort protocol
+
+Do not execute the old scripts as a ready-made H5 cohort. `pinned_paired_baseline.sh` hardcodes
+`tg-exp-h5`; `sandwich_cohort.sh` enables FP16 and actually runs both rival passes first;
+`probe_prefill_arm.sh` needs explicit H5 settings and can remove an existing profile.
+Use a new, frozen runner revision, explicit candidate path, and a fresh non-overwriting output directory.
+
+For the first H5 qualification, keep one model process resident at a time. For subsequent timing,
+predeclare rival/rival/oNPU blocks with thermal and residency checks if that is the only validated
+memory-safe order; label these **one-sided same-window blocks**, not ABBA or a bracketed sandwich.
+This order does not eliminate time/order confounding, so repeat blocks and disclose that limitation.
+Balanced orders become admissible only after unloading, rewarming each artifact and verifying cache,
+memory and thermal readiness before every arm. A cold post-oNPU rival run is not a warm comparator.
+Do not assume that prewarming restores valid measurements without recording evidence.
+
+### Quality is a gate, not a footnote
+
+Run same-GGUF oNPU versus an independent reference to assess runtime/requantization error; use the
+original checkpoint reference for both exports to assess end-to-end quantization loss. Keep calibration
+data separate from held-out evaluation. Agree model-specific NLL/PPL and task-quality tolerances
+before seeing candidate results, with sample sizes and uncertainty; add representative natural
+prompts and multi-turn checks for repetition/corruption.
+
+Use the existing aligned-logit comparator's 256-token/127-position capture as a diagnostic first gate,
+not broad quality certification. The current `onpu_logits_dump.py` directly calls
+`_hidden_from_embeddings` and `_project_logits`; it bypasses generation/replay and records token
+identity but lacks checkpoint/source/effective-environment fingerprints. Add a source-pinned
+capture through the actual configured shipping path, including post-prefill decode and cache state,
+before using its results to qualify that path. `DEV=CPU` alone neither proves nor disproves NPU
+offload; require placement and executed-path evidence. Require exact outputs for arithmetic-preserving transformations;
+do not require cross-engine token equality as a universal test for different quantizers. Capture true
+RKLLM emitted IDs through the existing callback runner; post-hoc argmax is not emitted-token evidence.
+No independently quality-qualified model is currently recorded. Failed quality means no product-win
+claim, even if the timing is fast.
+
+## 4. Current TODO disposition
+
+Reviewed against `analysis/problems-20261113/PROBLEMS_AND_TODOS_FINAL.md` (A1–D8),
+`analysis/audit-20261114/user-todos-review.md`, `PUBLISH.md`, and live git state. This is a prioritized
+release plan, not a claim that every historical experiment has been revalidated.
+
+| Existing work | Disposition and next acceptance gate |
+|---|---|
+| A1 remote freeze snapshots | Recorded complete; preserve them. Snapshots are not qualification of dirty candidate files |
+| A2, D4–D5 release/backups | Draft allowlist and backup/rollback plan in `analysis/release-20261115/R1_RELEASE_ALLOWLIST_DRAFT.md` (proposed, not approved). Remaining: human review of each hash, a clean-pair test run, and an approved release branch |
+| B1–B2, B5 H5 and pack signatures; C3 exact-FP32 prefill | **H5 gate complete on 2026-11-17**: 64-test CPU pass, backend identity, per-JIT warmed MLA census, exact IDs, and a 1+3 timing run (`timing_validity=PASS`). Result: decode 5.7897 tok/s, TTFT median 15,472.98 ms / 42.75× spread, ready 67.461 °C. The candidate has a correctness pass but no qualified prefill win; the MiniCPM3 row stays stale. Remaining: a cooled/controlled prefill comparison only if separately authorized; no promotion |
+| B3–B4 clocks/ownership; D7 disk | Manual preflight and confirmed exclusive window required. R2 status and `preflight-after-optional-provenance/preflight.json` record about 22 GB free; R1 preflight recorded 9.9 GB before approved cleanup, 23 GB after cleanup, and 22 GB at the later check (`analysis/release-20261115/R1_PREFLIGHT_20261115.md:116–143`). A 14 GB cache database was removed with approval. These are historical observations; recheck disk before resource-heavy work and reserve space for outputs |
+| C1 quality | Promote ahead of demo claims: same-GGUF capture, held-out evaluation and independent sign-off for the first release models |
+| C2/C7 scoreboard | Fourteen formal `STALE-Nov4` rows remain; five exact-protocol rows are current (Qwen2, Qwen2.5, ChatGLM3, LFM, MiniCPM3 exact); Gemma4 and DeepSeekOCR have Nov-5 API timing; **0/21** rows have independent quality sign-off. The warmed retime queue is complete; every completed retime has a TTFT-proxy spread of at least 10×, so none replaces its full row. The H5 candidate adds a correctness pass and a decode screen (5.7897 tok/s) but no qualified prefill win. A cache-state probe measured warm-prefix TTFT **187.58 ms** median (**1.014×**) while the app's `cache_prompt=false` cold path returned 0 tokens on all four trials; the cold spread is not cache warmth and the app's cold path is a harness limitation. Do not promote any row without qualified evidence |
+| C4 FP16 divergence | Separate diagnostic track; no default promotion, broad merge or released prefill-win claim |
+| C5 LFM discrepancy | Keep local and published comparisons visible; vendor-recipe uncertainty remains |
+| C6 rival IDs | Existing capture executable needs a real gated run; also record effective sampler and runtime provenance |
+| C8 CPU/Mali comparison | Existing timings are exploratory: fix context, warmup, measurement boundary, source/hash/clock and quality gaps before publishing ratios |
+| D1–D3 documentation | Preserve applied corrections; review four protected headers and condensed rules. Do not repeat completed audits as hardware evidence |
+| D6 old plan | This current section replaces its role as a work queue; archival of the historical body remains separately reviewable |
+| D8 offline checker | Retain fail-closed evidence checks and regression coverage; passing Tier 0 is not hardware qualification |
+| Broader serving/features | Keep maximum-context, multimodal, concurrent generation and extra-model coverage explicit and deferred until independently verified |
+
+Release-readiness corrections applied 2026-11-15:
+
+- Corrected the reproduction instructions to use the runner's `--runs` argument and a unique
+  `--out`; documented its actual oNPU-then-RKLLM order, SoC prewarm semantics, temperature-gap
+  filter and limits. The no-hardware validator checks prompt hashes/IDs, per-trial clocks, output
+  counts/oNPU IDs, source provenance, sampler consistency and temperature acceptance. Its `PASS`
+  is structural only. The saved MiniCPM3 receipt at
+  `analysis/session3/minicpm3-hb-soak/soak.json` fails: it lacks the new soak/reporter hashes and
+  its structured sampler conflicts with the official runner, although its prompt hash/IDs match.
+  RKLLM emitted IDs and independent quality remain unavailable. The RKLLM report writer now records
+  the selected runner's sampler and reporter hash, but the soak runner does not invoke the gate.
+- The exact retime runner supports `--require-h5-minicpm3`: it fails before timing unless
+  `/api/status` reports the planned candidate path and ROCKCHIP/context-512 readiness with all four
+  warmed MLA capture censuses and 124 selected-pool projection calls. It retains that status evidence
+  plus the candidate Git commit/dirty-source snapshot and its own source hash. CPU-only fixtures
+  pass. The current four-file dirty candidate passed fresh CPU qualification on 2026-11-17
+  (**64 passed in 19.80 s**, `DEV=CPU ROCKCHIP_TEST=0`; report and logs in
+  `h5-cpu-qualification-20261117/`), and the app was started against it on 127.0.0.1:8096. The
+  corrected per-JIT census reached `ready` with `mla_native_execution` for all four JITs and
+  124 selected-pool projection calls per JIT
+  (`h5-native-qualification-20261117/status-final.json`). The app-based runner was not used for the
+  final timing; the repinned CLI child runner was, because it captures `generated_ids`.
+- The app's benchmark endpoint now honors `cache_prompt` and `trial_prefix`. Before this fix the
+  endpoint always prepended a unique `Trial <id>:` prefix and always allowed prefix reuse, so the
+  exact runner's `prompt_tokens == 128` and `cached_tokens == 0` checks would have measured a
+  prefixed prompt. This is a harness correction, not a benchmark-recipe change; the default
+  behavior is unchanged for UI benchmarks.
+- **Exact-output capture is still missing on the app path.** `/api/benchmarks` returns timing and
+  token counts but not `generated_ids`; `retime_api_exact.py` therefore validates prompt/cache
+  exactness and finite timing, not output identity. The CLI child runner now exists as
+  `run_h5_minicpm3_timing.py`, repinned to the H5 candidate; its `--validate-only` passes and its
+  1+3 run matched the reference IDs (`timing_validity=PASS`). The app path still lacks IDs; do not
+  call an app timing "exact-output qualified" until the worker emits them.
+- Corrected the Spark-X2.5 scoreboard verdict to mark its Nov-4 result historical.
+- The checkpoint pack now contains 27 manifest files: 21 fetchable GGUF manifests covering 20/21
+  official rows plus non-row Spark-X2.6, one DFlash2 metadata entry, one TeleChat2 conversion
+  receipt, two rival manifests, and two LFM provenance receipts. All three missing pinned source
+  receipts were recovered on 2026-11-17:
+  **TinyLLAMA** — `TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF`, revision
+  `52e7645ba7c309695bec7ac98f4f005b139cf465`, `tinyllama-1.1b-chat-v1.0.Q8_0.gguf`, SHA-256
+  `a4c9bb1dbaa372f6381a035fa5c02ef087aaa1ff1f843a56a22328114f03fc59`, 1,170,781,568 bytes
+  (`~/vlm-bench/baseline-20261021/tinyllama-1.1b-chat-v1.0.Q8_0.download.json`); **TeleChat2** —
+  `Tele-AI/TeleChat2-3B`, revision `b364de9538e146f7a99519d5ed6c9855f76bfdf0`, F16 GGUF SHA-256
+  `e7e7f746fcc2ee75217a722ce873c533b2c23d8db124af9b86fb945827eb4cbb`, 6,144,189,088 bytes,
+  converter SHA-256 `8161c873809195871760aaa496425c501919ccf401fbfe94cf368878db0d0775`
+  (`~/vlm-bench/baseline-20261021/checkpoints/TeleChat2-3B/TeleChat2-3B-f16.conversion.json`);
+  **Qwen3-0.6B** — `Qwen/Qwen3-0.6B-GGUF`, revision
+  `23749fefcc72300e3a2ad315e1317431b06b590a`, `Qwen3-0.6B-Q8_0.gguf`, SHA-256
+  `9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031`, 639,446,688 bytes
+  (recovered from the codex thread history; added as `Qwen3-0.6B.download.json`).
+  **Qwen3-0.6B remains blocked on the source epoch, not the checkpoint receipt**: the historical
+  Q8 command and flags were recovered from codex session `01a14a74` (2026-10-22), but the current
+  `/home/orangepi/tinygrad` tree matches only 1/15 recorded source hashes and the 2026-10-22 commit
+  is not in the current history. See `...qwen3-06b-source-audit.md`. Do not benchmark the F16 recipe
+  as Q8 or present a new-tree rerun as the historical recipe.
+
+H5 acceptance must retain `/api/status` with `runtime.backend_path` selecting
+`/home/orangepi/tg-minicpm3-candidate` and `placement.mla_native_execution` proving warmed native
+captures. The candidate's default-on `ONPU_MLA_ATTN_ROWS` changes the emitted kernel set, and the
+census is **per JIT**: the prefill capture measured `rockchip_int8_swiglu_pack` 62,
+`rockchip_cpu_mla_projection` 124, `rockchip_cpu_mla_fused_attn` 62, and
+`rockchip_mla_query_head_entry` 62, with `rockchip_cpu_mla_softmax`, `rockchip_cpu_mla_qk`, and
+`rockchip_cpu_mla_pv` all 0. The decode capture measured the three-kernel
+qk/softmax/pv path (62 each) plus pack 62 and projection 124, with fused_attn 0, because
+`fused_prefill` is false at one row. The guard now encodes the per-JIT counts and still requires
+124 selected-pool projection calls. The projection-dispatch check also had a stale regex:
+`mla_project` now takes `tiling` and `transposed` after the pool address, so the old
+`...,(\d+)ULL)` pattern matched nothing and every address parsed as 0. The corrected pattern is
+`mla_project\(.*?,(\d+)ULL,`. Do not weaken the census to admit a failing tree; verify the intended recipe
+actually ran, and prove exactness before timing. The 2026-11-17 CPU pass qualifies the four-file
+dirty candidate's CPU path; it does not qualify the hardware census.
+The unresolved 932 profile submits versus 934 captured/native NPU labels remains an accounting issue,
+not interchangeable counters or a reason to fabricate a reconciliation.
+
+**H5 gate — ordered next actions (2026-11-17):**
+
+1. **Done:** the per-JIT census is implemented in `onpu/mla.py` and
+   `scripts/bench/retime_api_exact.py`; the old softmax/QK/PV labels are required to be zero on
+   prefill and the fused labels zero on decode. The projection-address regex is corrected to
+   `mla_project\(.*?,(\d+)ULL,`.
+2. **Done:** the reload reached `ready`; `/api/status` retains `mla_native_execution` for all four
+   JITs and 124 selected-pool projection calls per JIT. The receipt is
+   `h5-native-qualification-20261117/status-final.json`.
+3. **Done:** `run_h5_minicpm3_timing.py` is the CLI child runner repinned to the H5 candidate; its
+   `--validate-only` passes and it captures `generated_ids` for comparison against
+   `analysis/minicpm3/recorded_reference.json`. The app path's missing `generated_ids` is recorded
+   as a harness limitation, not a reason to call an app timing exact-output qualified.
+4. **Done:** the unprofiled 1-warm-up/3-measured 128/64 CLI run completed in
+   `h5-timing-20261117-c/` with `timing_validity=PASS` (64 IDs per trial, reference match, NPU
+   finish bucket 1 GHz): decode median 5.7897 tok/s, TTFT median 15,472.98 ms, TTFT max/min
+   42.75×, ready temperature 67.461 °C. Two earlier attempts were blocked by the 60 °C startup
+   gate. Cleanup confirmed: no hardware lock, no DRM owner, port 8096 free.
+5. Do not promote the MiniCPM3 row or any stale row until the TTFT and quality gates are satisfied.
+   The H5 candidate's decode median is below the shipped exact build's 5.90 tok/s, and its 42.75×
+   prefill spread is a deterministic trial-order artifact: the third measured trial is the clean
+   prefill (≈1.53 s), not the 15.47 s median. The row remains stale until a pre-registered
+   stabilization rule is confirmed.
+
+## 5. Clean integration into release branches
+
+**Observed locally:** app `main` at `36354ae` is 377 commits ahead of `origin/main`; tinygrad `oNPU`
+at `99cc2ffe2` is seven commits ahead of `origin/tinygrad-oNPU`. Read-only `git ls-remote` queries
+on 2026-11-15 returned the same SHAs as those stored refs: app
+`2b15bfda2c2acc6d71053a6f42af3067425d0dc9`, tinygrad
+`98bb0f65d4c31003c446a6f2473c442472f23f52`. No fetch was performed; the local branches still contain
+their respective unreviewed commit deltas. Both trees have extensive tracked and untracked changes,
+including runtime dependencies. `ops_rockchip.py` alone is not the implementation. A blanket
+merge/push or `git add .` is not a release-selection method.
+
+“Main branch” means app `main` plus a pinned maintained tinygrad fork branch. Do not rename or push
+tinygrad to a new `main` implicitly; select its target explicitly before integration.
+
+The isolated candidate refs and exact local base SHAs in
+`analysis/release-20261115/R0_RELEASE_PROPOSAL.md` were approved for R0 scope/base selection on
+2026-11-15. The user subsequently authorized R1; the isolated candidate branches/worktrees now exist
+at those bases and contain the selected LFM port. R1 authorization covers candidate construction and
+approved CPU tests only, not hardware qualification, integration, push, or publication. The proposed
+eventual promotion targets remain app `main` and the existing `origin/tinygrad-oNPU` fork ref,
+subject to later review and approval.
+
+### Phase R0 — inventory and preservation
+
+- Initial R0 status, per-file untracked inventories and reachable-blob list are in
+  `analysis/release-20261115/`; `collect_r0.py` regenerates them without fetching, staging, compiling,
+  copying or deleting. It content-hashes files ≤8 MiB, size-lists larger files only, and adds
+  provisional path-role labels with human review required. This is not the release allowlist or a
+  dependency closure; tracking refs are local snapshots.
+- A tracked-`HEAD` import probe fails with `ModuleNotFoundError: onpu.input_scales`; a positive control
+  succeeds when the eight untracked app modules are added. Their tests are also untracked. The two
+  calibration assets are lazy, conditional Phi3/TeleChat2 dependencies, not MiniCPM3 import
+  requirements. See `analysis/release-20261115/R0_IMPORT_CLOSURE.md`. Include each exact runtime
+  module and required test only after human review; tracked-only diffs are insufficient to
+  reconstruct this installation.
+- Static source/test dependency review for the eight app modules, ten tinygrad backend source paths,
+  34 untracked tinygrad tests and all 52 tinygrad fixtures is in
+  `analysis/release-20261115/R0_SOURCE_DEPENDENCY_REVIEW.md`. The MiniCPM3 decode receipt resolves
+  the tested epoch to the `rockchip_cpu.py`, `rockchip_int8.py`, and `rockchip_norm_quant.py` hashes
+  recorded there; the primary worktree's `a49…` norm/quant file cannot run its enabled decode path.
+  The matching decode regression test remains a proposed port and has not run on a clean release
+  pair. This is source-epoch evidence, not release qualification.
+- The 305 untracked `docs/` artifacts have per-file path/hash, bounded textual-reference,
+  provenance-field, and retention-pending entries in
+  `analysis/release-20261115/R0_DOCS_REFERENCE_REVIEW.{md,json}`. The scanner reports 280 textual
+  references and 25 with none in scope; seven >8 MiB text files were skipped. An independent audit
+  reconciled artifact data and reference hits but did not independently re-run the scan-population
+  counters (`R0_DOCS_AUDIT_FINDINGS.md`). Provenance labels are schema heuristics, not validation.
+  The JSON set parses with no duplicate object keys, but contains 32,792 null-valued fields across
+  86 records whose field-specific semantics remain to be checked.
+- The 13 benchmark/developer tools have a per-file source, reference, static-check, and retention
+  review in `analysis/release-20261115/R0_TOOLING_REVIEW.md`. Three offline evidence tools are
+  proposed for possible inclusion with their tests; no tool was executed and no inclusion is approved.
+- The 261 raw outputs have a bounded per-file index and named currentness notes in
+  `R0_RAW_EVIDENCE_REVIEW.{md,json}` and `R0_RAW_EVIDENCE_DISPOSITION.md`: 188 hashes were
+  recomputed, 73 large payloads were not read, and no raw item is approved for staging. A read-only
+  audit reconciled all 261 rows, independently rechecked the 188 available hashes, and reproduced
+  the scan-population counters; it validated no benchmark claims. The index labels ambiguous
+  basename hits as candidate fan-out, states its exclusions, and treats retention status as a
+  recorded disposition rather than an enforced guarantee. The two Qwen retime pairs are timing-only
+  evidence candidates. The ChatGLM3 soak receipt records 307 backend file hashes but lacks the
+  historical outer soak/orchestration-runner path/hash; its embedded RKLLM executable-runner
+  path/hash is present but does not establish the outer runner. It remains internal timing evidence,
+  not a reproducible release receipt. The Qwen retime source diff is retained in
+  `/home/orangepi/tg-retime-pack-fix`; its two-file diff matches the receipt's recorded SHA-256 but
+  must be ported/preserved if those timing rows are included in a candidate. The LFM CPU/Mali set is
+  exploratory, and MiniCPM3 FP16/register captures remain research-only. The LFM receipt reports
+  three distinct comparisons: official-local ratios of medians used by `PUBLISH.md` (1.4786× TTFT,
+  1.2383× decode), published-row ratios (1.4649×, 1.0873×), and `rkllm_greedy` median ratios
+  (1.5825×, 1.2654×), not pooled means.
+- `R0_ANALYSIS_LOCAL_STATE_DISPOSITION.md` records conservative path-level triage for 134
+  analysis/source items, 34 patch snapshots, six local app-state files, `table.md`, and two large
+  tinygrad conversation archives. It is not a complete claim-by-claim review: caches and full
+  archives remain unopened, and most analysis/source items were not re-derived. No item was moved
+  or deleted. The 305 docs artifacts still need content-level currentness review; inventory labels
+  alone are not an allowlist.
+ - `R0_SOURCE_HUNK_REVIEW.md` proposes the LFM feature/function, exact-test, fixture, and evidence
+  allowlist, with effective flags and unrelated-hunk exclusions. It is an approval recommendation,
+  not permission to port whole dirty files. The approved CPU selector suite has since passed on the
+   isolated R1 candidates; smoke g establishes dynamic partial-prefill capture readiness.
+   Current-candidate timing remains outstanding.
+- `R0_RELEASE_PROPOSAL.md` records the user-approved candidate names/local bases and LFM-only
+  qualification scope. Approval accepts the stated 377-app-commit and seven-tinygrad-commit local
+  deltas. Broader source, test, fixture, and evidence inventories are marked inventory-only.
+  MiniCPM3 FP16/tracing branches remain frozen; MiniCPM3 decode is outside this first candidate, and
+  its source tuple and regression test are unqualified together.
+- `R0_DOC_AUDIT_POSTFIX_20261115.md` reconciles current comparator labels, the ChatGLM3 provenance
+  caveat, calibration exclusion, active/historical boundary, and inventory-count scope.
+  `R0_DOC_AUDIT_FINAL_FINDINGS_20261115.md` records the findings and their applied documentation
+  corrections. `R0_DOC_AUDIT_FINAL_CHECK_20261115.md` and
+  `R0_DOC_AUDIT_POSTFIX_EFFECTIVE_FLAGS_20261115.md` verify the effective LFM profile and corrected
+  SwiGLU class-qualified selectors. Full/partial generation behavior is covered, but separate
+  native-capture readiness for dynamic partial prefill was not established by R1. A narrow fail-closed
+   readiness check has since been added to the isolated candidate, CPU-tested and exercised by
+   smoke g. R0 approved scope/bases; R1 and the R2 hardware window were subsequently authorized,
+  and isolated candidate worktrees exist. Staging, integration, commit, push, and publication remain
+  unauthorized; cleanup remains limited to the specifically approved cache database.
+- The selected LFM recipe → source selectors → effective flags → exact tests/fixture → timing evidence
+  map is recorded in the R0 source review. Keep broader decode wins, H5, pack fixes, other app profiles
+  and experimental FP16 outside the approved scope; preserve the frozen integration and tracing trees.
+- Review backups and oversized reachable blobs across the entire proposed push history, not just
+  current files. **Rechecked 2026-11-15:** oNPU has **two** reachable blobs >100 MB, both on `main`
+  (`analysis/minicpm3/prefill/onpu_logits_exact.json` 191,048,401 B,
+  `.../onpu_logits_fp16_pool.json` 191,049,367 B), plus one at 92,629,959 B
+  (`.../rkllm_logits_first_token.json`). tinygrad has **none** >100 MB. Make verified backups
+  before any authorized cleanup; never delete model originals or sole receipts.
+
+**Exit:** reviewed inventory, sufficient disk/RAM budget, recoverable source/evidence and an explicit
+branch/artifact allowlist. No destructive cleanup is needed merely to start review.
+
+### Phase R1 — construct a clean release candidate
+
+- **R1 status (2026-11-15):** User authorization received. The isolated app and tinygrad worktrees
+  were created at their R0-approved bases; see
+  `analysis/release-20261115/R1_PREFLIGHT_20261115.md` for exact contents. The original dirty
+  worktrees were left untouched. The approved app runtime modules/tests and three LFM profile
+  assertions are ported. Tinygrad has the approved new embedding/K-split modules and fixture, direct
+  test modules, plus selected short-convolution configuration, SwiGLU/INT8 SDK, scalar-decode, and
+  asynchronous idle-helper hunks and their selected existing-test additions; an out-of-scope
+  decode wait-policy branch was removed during selector review. Final source-hunk/dependency review
+  confirms exactly the approved paths and selected behaviors; the base Qwen2.5 SDK shape is retained,
+  while new LFM channel-scratch and K-split cases are restricted to LFM geometry.
+  After final Tinygrad scope narrowing, the app candidate's selected CPU tests pass (42) and
+  `import onpu.worker` succeeds with the candidate Tinygrad on `PYTHONPATH`. After final narrowing,
+  Tinygrad model selectors pass (43 plus 4 subtests), selected runtime selectors pass (17 plus 16
+  subtests), and all LFM-only K-split selectors pass (22), restricted to width 1024 / hidden 4608 and
+  width 1024 as appropriate. The
+  shared-pool fixture uses the approved LFM hidden width 4608. Further offline checks: the full app
+  suite passed (416 passed, 3 skipped, 30 subtests), app `make check` Tier 0 passed, candidate
+  Tinygrad mypy passed for 288 source files and full Ruff passed. Ruff passed on all 12 changed app
+  Python paths, while full app-tree Ruff reports 1,397 violations (no base comparison performed).
+  Direct Tier 1 selectors against the candidate exposed a mismatch already present at approved Tinygrad
+  HEAD: `benchmark_inference.py` passes `decode_tile_columns`, which `rockchip.configure()` does not
+  accept. The app checker documents this baseline issue and defaults to `~/tg-decode-all`; the other
+  two selectors pass (19 total), and eight CPU MLA tests pass when only the incompatible integration
+  fixture is excluded. Additional bounded backend selectors pass in isolated CPU-only runs:
+  CPU kernels 14, shared pool 18, placement/replay 76 plus 35 subtests, and INT8 views/padding/static/
+  batch 27 plus 3 subtests; hardware-guarded cases skipped as expected. Mixed xdist batches hit
+  `EALREADY` in pool startup, but the pool-bearing files passed when run separately; the combined-order
+  cause is unestablished. No tests were weakened. See the R1 preflight for commands and output.
+   Final R1 allowlist and diff checks passed. On 2026-11-16 the user reported running the manual clock
+   script and confirmed exclusive NPU ownership for R2. Current read-only sysfs checks confirm NPU
+   min/current 1 GHz, DDR 2112 MHz, GPU 1 GHz, and CPU6 performance/2256 MHz; a fresh `sudo -n`
+   status/check could not run because sudo requires a password. No `.hw-lock` or competing
+   benchmark/application worker was present at the latest check. The user approved removing only the
+   idle 14 GB Tinygrad cache database; `downloads/` was preserved. Storage was 23 GB free after
+    cleanup and 22 GB at the latest check. Approved LFM selector qualification is complete. The
+    dynamic-partial-prefill gate and focused CPU/profile tests pass; smoke g reached readiness,
+    verified native paths, generated ordinary text, and released the device. Scoped prefill/decode
+     timing was not collected. The requested process review is complete; the bounded timing
+      procedure above governs the pass. User resumed hardware work on 2026-11-16; the new
+      candidate timing runner and 21-row inventory are being validated before measurement.
+     Broader candidate test/build coverage, quality evidence, timing, and release
+    remain outstanding.
+- Porting is assembled in the durable isolated worktrees from the R0-approved bases. The allowlist
+   diff/dependency audit and disk check are complete; the candidate remains isolated and unqualified
+   for release; timing collection follows the immediate procedure above.
+- Suggested groups: device/runtime contracts; replay/pool/quantization kernels; model wiring and
+  guarded recipes; app backend/admission/status integration; tests; reproducible benchmark tooling;
+  final documentation and lightweight evidence manifests.
+- Pin the app to the exact backend revision. Consolidate duplicated runner configuration into a
+  canonical recipe source, retaining explicit experimental overrides and effective-config receipts.
+  Replace machine-specific paths with explicit arguments/defaults suitable for a fresh installation.
+- Keep exact-FP32 as the release path. H5 enters only if its combined runtime/quality/performance
+  gates pass; otherwise ship a smaller honest model/phase scope without claiming its pending win.
+- Refactor duplicates incrementally with regression evidence. Deleting flags or merging large
+  kernels merely to make the tree look clean risks removing the measured behavior.
+
+**Exit:** the candidate installs and runs from only committed/reviewed inputs; no undeclared files
+from `~/tinygrad`, another worktree, a cache or a private analysis directory are required.
+
+### Phase R2 — qualify the release candidate
+
+- **R2 status (2026-11-16):** the user resumed bounded hardware timing after process review.
+  Candidate SDK exactness and
+  INT8 output/replay gates were reported passing for the declared geometries and tolerances,
+  including LFM `(128,9216,1024)`. Their retained pytest logs contain only a pass dot and duration;
+  they do not independently establish the commands, source hashes, or clocks. Raw outputs:
+  `analysis/release-20261115/r2-lfm-20261116/{sdk_prefill_hardware.log,int8_hardware.log}`.
+  A dedicated dynamic partial-prefill native-capture gate was added to the isolated app worker and
+  the focused worker/profile/readiness test batch passes (**61**, `DEV=CPU ROCKCHIP_TEST=0`, `-n12`;
+  raw output `analysis/release-20261115/r2-lfm-20261116/cpu_worker_profile_20261116.log`).
+  Runtime placement records the selected effective environment keys. A separate no-timing candidate
+  gate runner passes Ruff, `py_compile`, and an app-venv dry run with source/config receipt.
+  The first candidate app smoke imported the GGUF and submitted a ROCKCHIP load request (HTTP 202),
+  but worker startup failed because it unconditionally imported unused
+  `SDK_ERF_GELU_PREFILL_SHAPES`; the LFM recipe needs only the candidate's present
+  `SDK_SILU_PREFILL_SHAPES`. A recipe-specific, fail-closed table lookup and focused test are now
+  added. The second smoke passed that import but failed the uncached-prefill readiness check
+  (`This model's uncached prefill backend was not initialized`), again before ready, generation, or
+  timing. Its server log records graceful application shutdown; the process return code was `-15`
+  (SIGTERM), cleanup found no render-node owner, and the post-cleanup NPU was `1 GHz` at `57.307 °C`.
+  Source inspection found `configure()` omitted `greedy_uncached_jit` from the prefill phase-wrapper
+  list, so the app's required `_rockchip_base_jit` marker was absent. The candidate backend now wraps
+  it and a regression test passes (18 tests, CPU-only, `-n12`).
+  The third smoke passed those checks but timed out before ready with `Model preparation timed out`.
+  It failed about **318 s** after runner start, consistent with the app's default **300 s** stall
+  timeout. That runner version did not retain runtime status snapshots or worker `/api/logs`. The
+  runner now writes both incrementally to a durable diagnostics JSONL and hashes it into the receipt.
+  The fourth diagnostic smoke again timed out in warm-up without stack traces. The fifth,
+  trace-enabled smoke also timed out after about **318 s**, but repeated stacks showed the inference
+  thread blocked at `rockchip_pool.py:25` (`AttentionPool.__enter__` → `lock.acquire()`), reached from
+  `rockchip.py:692` during `greedy_scalar_jit`. Code inspection confirms same-thread nested
+  acquisition: `ScalarDecoder` already enters `SharedHostPool.scope()` around that JIT, then the
+  decode phase wrapper attempts to acquire the same non-reentrant pool. The phase wrapper now reuses
+  current-thread ownership via `pool.active`; the regression test covers decode execution inside an
+  active shared scope. Candidate Tinygrad shared-pool tests pass (**18**, CPU-only, `-n12`), and
+  changed backend Ruff/`py_compile`/`git diff --check` pass. Smoke e cleanup found no worker or
+   render-node owner, NPU `1 GHz`, `51.769 °C`; that attempt produced no generation or timing.
+  The current-source preflight now passes at **56.384 °C** in
+  `analysis/release-20261115/r2-lfm-20261116/preflight-after-optional-provenance/preflight.json`.
+  It records app dirty-manifest SHA-256
+  `bf3c7c7e3cec7097e8eca1531d56a32a0a84568e6676d3902adcfb58d916571b`, backend dirty-manifest
+  SHA-256 `a06587e7d224dd2c2f94e95f9b64cb28d0888a331a5a0ec53c310e4471000390`, runner SHA-256
+  `0ad260e0a0d3d6e8fad6284657d8bc8a7194d01cbb5a31793b5d76393503f6ea`, and
+  `PREFLIGHT PASS`, `app_started=false`, `model_start_attempted=false`. An initial attempt after
+  smoke f was correctly rejected above the **60 °C** start limit and wrote no output.
+  The runner captures status snapshots and new worker `/api/logs` lines incrementally and hashes the
+  diagnostics file in the receipt. Its opt-in `ONPU_STARTUP_TRACE=1` dumps Python thread stacks
+  every 60 seconds only around `model.warmup()`; worker stderr is exposed through `/api/logs`.
+  Focused app worker tests pass (**17**, `-n12`), changed app/backend Ruff, `py_compile`, and
+  `git diff --check` pass. Smoke f passed the pool-lock point and reached `Preparing inference (6/6)`,
+  then failed before ready in `driver_upload_alias_execution` with
+  `'NativeReplay' object has no attribute 'extra_pack_uploads'` about **80.5 s** after start. The
+  candidate backend does not define that optional field and itself reads it with `getattr(...,{})`;
+  the app receipt now uses the same default while preserving capture/copy/clean-site admission
+  checks. The no-field regression test passes; app upload-alias tests pass (**9**, CPU-only, `-n12`),
+  and changed-app Ruff/`py_compile`/`git diff --check` pass. Cleanup found no worker/render-node owner,
+   NPU `1 GHz`, **70.230 °C**; that attempt produced no ready state, generation, or timing result.
+  Receipt: `analysis/release-20261115/r2-lfm-20261116/candidate-smoke-20261116f/`.
+  Smoke g passed `verify_ready()` with `actual_device=CPU+ROCKCHIP`, context **512**, 3 static
+  partial-prefill captures (4 runs), 3 dynamic captures (3 runs with NPU calls), and driver-alias
+  checks (`67` input aliases, `83` native decode clean sites). Ordinary-text generation returned
+  **8 tokens** for a **50-token prompt** (19 content bytes); quality was not assessed. The runner
+  then marked the receipt `FAIL` because its post-generation `hardware_snapshot()` re-applied the
+  **60 °C** startup guard. Cleanup recorded **67.461 °C**, stopped the server, and found no
+  render-node/process owner. The current preflight itself started no app/model. The user reports
+  this LFM effort has taken roughly **24 hours**. The process review is complete; the user resumed
+  bounded timing work. A candidate timing runner now performs observational post-run snapshots and
+  writes separate validity/result fields, so no standalone smoke is needed. The concrete reporter
+  defect was that the post-generation snapshot reused
+  the **60 °C startup gate**, converting a completed readiness/native-path/text-generation smoke into
+  a `FAIL` receipt; cleanup subsequently recorded **67.461 °C**. The smoke evidence and cleanup are saved,
+  but at this point in the history there were **no prefill/decode timing numbers**. The plan's drafting authorship is unverified;
+  Git identifies the last `plan.md` commit as `38e0864` by `lead`, not GPT Astra.
+  The existing
+  `run_lfm_prod_benchmark_tree.sh` is unsuitable: it selects
+  `/home/orangepi/tg-decode-all`, uses a non-isolated venv, forces `DEV=CPU`, and defaults to a shared
+  historical output path. It was not run.
+- For release qualification (not as a per-model timing prerequisite), run focused CPU goldens in
+  the venv with `DEV=CPU ROCKCHIP_TEST=0` and pytest `-n12`, then required
+  backend tests, `python -m mypy tinygrad/`, `python -m ruff check .`, and app checks/tests.
+  Record baseline failures explicitly; do not weaken tests to get a clean report.
+  Offline status is partial: the full app test suite, app Tier 0 checker, candidate Tinygrad mypy and
+  Ruff, and changed-app-file Ruff passed. Full app-tree Ruff has 1,397 findings. A direct candidate
+  Tier 1 attempt hits the documented approved-base `decode_tile_columns` mismatch; see
+  `analysis/release-20261115/R1_PREFLIGHT_20261115.md`. Supplemental CPU backend groups passed, but
+  mixed xdist batches hit `EALREADY` during pool startup; the pool-bearing groups passed separately,
+  with the combined-order cause still unknown. The full Tinygrad test suite/build and a clean
+  candidate-compatible Tier 1 run are not established.
+- Test install/import plus worker lifecycle, correct recipe selection, fallback/error paths, cached
+  and uncached generation, streaming, cancellation/recovery and context boundaries.
+- After manual hardware gates, prove numerical correctness and actual optimized-path execution,
+  then run the two benchmark tracks for the declared release models. Keep profiling separate.
+- Reproduce using a fresh checkout/install and the pinned backend pair. All result receipts must
+  identify that source pair; old source epochs remain historical until equivalence is demonstrated.
+
+**Exit:** numerical, quality, serving, reproducibility and scoped timing evidence for the exact
+release pair. A documentation checker pass alone does not satisfy this phase.
+
+### Phase R3 — publish a narrow, reproducible release
+
+- Keep source, tests, small fixtures, configuration schemas, model manifests and summary receipts
+  in git. Put large raw traces/checkpoints/binaries in a separately approved artifact store with
+  hashes and retrieval instructions. Audit historical blobs before pushing; deletion at HEAD
+  does not remove a blob from branch history. Avoid history rewrite/force push without approval.
+- Reconcile `PUBLISH.md`, scoreboard, reproduction guide, README and this plan from one result
+  manifest. Keep current statements separate from clearly marked historical records.
+- Review exact commits and promote the approved candidate into app `main` and the chosen tinygrad
+  fork branch; tag and publish the pair only after explicit authorization. Prefer a forward merge
+  or reviewed port; preserve unrelated existing local work and do not amend commits.
+- Archive or remove only reviewed, backed-up items. Keep one-line rejected-experiment reasons and
+  artifact links; do not carry obsolete derivations as current guidance.
+
+**Exit:** a new user can fetch the pinned GGUF, install the release, reproduce the named workload,
+inspect quality results, and regenerate the advertised ratios without local hidden state.
+
+## 6. Demo and claim policy
+
+Start with LFM as the most auditable local-rival case, subject to independent quality qualification.
+Use a normal GGUF load and natural prompt; show time to first token, decode, output and memory.
+Attach the fixed-workload benchmark separately so the live demo is not mistaken for statistical
+evidence. Expand to ChatGLM3 with its provenance limitation disclosed, and MiniCPM3 decode only
+unless the exact-FP32 prefill candidate actually passes.
+
+Current permissible wording is **“selected model/phase timing wins against RKLLM, with disclosed
+quantization and quality limitations.”** The intended post-qualification wording is:
+“oNPU runs [model/revision] from standard GGUF at [measured TTFT/decode] versus RKLLM [version,
+artifact], under [protocol], with [named quality result].”
+Do not publish “faster on all models,” “identical quantization,” “identical outputs to RKLLM,” or
+“no quality loss” without the corresponding evidence.
+
+### Approval checkpoints
+
+1. Approve GGUF-first product design, two-track evidence and scoped initial release.
+2. Approve the branch targets, backup/artifact inventory and commit-sized integration allowlist.
+3. **Completed for the scoped R2 window on 2026-11-16:** the user reported the manual clock preflight
+   and confirmed exclusive NPU ownership; current sysfs/resource observations are recorded in
+   `analysis/release-20261115/R1_PREFLIGHT_20261115.md`. A fresh privileged `--status` attempt was
+   unavailable because sudo requires a password; the previous privileged status receipt remains.
+4. Approve any new same-source conversion on a suitable host, quality thresholds, then exact
+   release commits and publication. Plan approval is not permission to delete, force-push or publish.
+
+Planning review checklist: [x] format/execution source review; [x] current TODO and branch review;
+[x] benchmark and quality contract; [x] integration stages and acceptance gates.
+Broader candidate work beyond the scoped LFM qualification, cleanup beyond the approved cache
+database, integration, commit, push, and publication remain pending separate approval.
+
+---
+
+## Historical record — not current guidance; archival review pending
+
+## Dated continuation and experiment history
 
 ## MiniCPM3 decode: parity reached — prefill is the structural blocker (November 10)
 

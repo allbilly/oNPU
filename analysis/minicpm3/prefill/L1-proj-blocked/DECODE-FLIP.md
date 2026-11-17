@@ -63,8 +63,9 @@ Gates:
    construction; the decode cap=1 path is covered by
    `test_cpu_mla_projection_blocked_tiling_is_bitwise_identical` and the
    standalone harness).
-2. Submits unchanged vs the paired control: prefill_submits 934 (or 932 with
-   merge), decode_submits unchanged; placement unchanged.
+2. Submit counters unchanged vs the paired control: the run JSON's
+   `prefill_submits` field is 934 (or 932 with merge), `decode_submits` unchanged;
+   placement unchanged.
 3. Optional attribution: profiled decode should show
    `CPU:rockchip_cpu_mla_projection` 7.32 -> ~6.1-6.3 ms/token.
 4. Clock bucket by finishing NPU clock; paired rounds at 55 C start.

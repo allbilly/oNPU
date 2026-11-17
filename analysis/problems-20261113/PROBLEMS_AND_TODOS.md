@@ -1,7 +1,8 @@
-# Problems and TODOs — complete list with a proposed fix for each
+# Problems and TODOs — reconciled snapshot (updated 2026-11-14)
 
-**Date 2026-11-13.** Verified state, not recalled. Every "state" line was produced by a command in
-this session; the command is named where it matters.
+**Reconciled 2026-11-14.** This snapshot was corrected against the current scoreboard, quality
+receipts, clock status, and read-only reviews. For the authoritative prioritized checklist, see
+[`PROBLEMS_AND_TODOS_FINAL.md`](PROBLEMS_AND_TODOS_FINAL.md).
 
 Priority key: **P0** = blocks a publishable claim · **P1** = blocks the next measurement ·
 **P2** = blocks reproducibility by a third party · **P3** = hygiene.
@@ -12,9 +13,9 @@ Priority key: **P0** = blocks a publishable claim · **P1** = blocks the next me
 
 | # | problem | evidence | fix | who |
 |---|---|---|---|---|
-| **A1** | **Push fails.** `git push origin main` → `fatal: could not read Username for 'https://github.com'`. 366 commits are local-only (357 pre-existing + 9 mine) | `git status -sb` → `## main...origin/main [ahead 366]` | Run `git push origin main` yourself, or configure a token/SSH remote. Nothing needs reviewing — 276 of the 366 are analysis/doc commits | **you** (1 command) |
-| **A2** | **Clocks not fully pinned.** CPU6 `scaling_min_freq = 408000` while `scaling_max_freq = 2256000` — a 5.5× swing. NPU (`min=max=1000000000`) and DDR (`2112000000`) *are* pinned | `cat .../policy6/scaling_min_freq` → `408000` | `sudo ~/oNPU/scripts/prepare_clocks_rk3588.sh` (needs your password) — then verify `min_freq` **and** `scaling_min_freq` equal their max | **you** (root) |
-| **A3** | **Disk 2.5 GB free of 233 GB.** Blocks any conversion and any large write | `df -h /` | Reclaim **19.46 GB safe** per `analysis/recon-20261113/RECON_R1_R2.md`: `~/.cache/tinygrad/cache.db` 12.99 GB, `.mypy_cache` 6.20 GB. **Never** touch `vlm-bench/baseline-20261021` (92 GB of models), `.../artifacts/`, or `hf-minicpm3-*/pytorch_model.bin` (8.15 GB, the only legal conversion input) | me (no root needed) |
+| **A1** | **Do not push the whole `main` delta yet.** `main` is 377 commits ahead of `origin/main`; it includes 1.46 GB of changed blobs and three blobs larger than GitHub's 100 MB limit | read-only `origin/main..main` audit | Review a curated release set, reconcile publish claims, and remove/relocate oversized blobs before proposing a push | review required |
+| **A2** | **Read-only clock state verified 2026-11-14:** NPU/GPU are 1 GHz and DDR 2112 MHz (min=max=cur); CPU policies are performance at hardware max; cpuidle state1 is disabled on all cores. This is not a preflight for a future hardware run | `prepare_clocks_rk3588.sh --status` and direct sysfs reads | Run the corrected canonical clock script manually before each hardware window; the NPU may still thermally drop to 800 MHz | before hardware |
+| **A3** | **Disk currently has about 12 GB free of 233 GB** (95 % used, rechecked 2026-11-14); all 25 regenerable `.mypy_cache` directories were removed | `analysis/audit-20261114/df-h-20261114.txt`; cache recount | Recheck before heavy builds. Never remove protected model/checkpoint artifacts | before heavy work |
 
 ---
 
@@ -22,12 +23,12 @@ Priority key: **P0** = blocks a publishable claim · **P1** = blocks the next me
 
 | # | problem | state today | fix | effort |
 |---|---|---|---|---|
-| **B1** | **Quality is unqualified for 21/21 models.** Speed is proven; nobody has shown the output is good | SCOREBOARD §4: **0 of 21** rows independently qualified; 4 passed an 8-token smoke; MiniCPM3 failed a legacy logit gate | llama.cpp-CPU reference on the *same* GGUF (same bytes, deterministic) → then logit comparison vs `onpu_logits_dump.py`. Subagent already building `llama-perplexity`; llama.cpp CPU now works after rebuild (pp128 118.40 / tg64 35.51 t/s on LFM) | **1-2 days**, no NPU window |
-| **B2** | **MiniCPM3 shipped build loses prefill** by **+63.2 ms** (soak6) and +64.7…+183.7 ms across 5 cohorts | measured, artifact on disk | Land the measured bit-exact margin: row-paired attention **−95 ms**, `E_*` layouts **~−55**, f16→f32 cast fold **~−39**, value-rowmajor+row-fold **~−35**, quant reuse **−11**. **Overlap must be measured, never summed** | **2-3 days**, needs NPU window |
-| **B3** | **MiniCPM3 fp16 win has an unexplained divergence** — 4 distinct ids/64, period-2. Cause **UNIDENTIFIED** | `ROUND21_PROBE_FAILURES_AND_LESSON.md`: "I cannot yet explain the divergence" | One untested candidate: `generate()` passes a **bound-PARAM** `start`; every probe passed a literal `0`, and `_static_start()` may fall back to CPU in the probe path. Test the arm's own invocation shape | **1 day**, NPU window |
-| **B4** | **17 of 21 scoreboard rows are STALE-Nov4** — dated before the current lever stack (merge-submits, block-major domains, fused attention/query, head-blocked MLA, batched pack) | SCOREBOARD: 4 MEASURED, 17 `STALE-Nov4` | Re-time them. The 3 rows refreshed this campaign each moved **+30 % to +170 %** prefill, so this is where headroom is | **1 window (2-3 h)**, single owner |
+| **B1** | **Quality is unqualified for 21/21 models.** No independent sign-off establishes oNPU output quality | SCOREBOARD §4: **0 of 21**; 13/21 have same-file PPL reference bars, which are not oNPU quality verdicts | Run same-GGUF logit/quality comparisons with raw receipts; keep PPL reference results distinct from output qualification. The LFM llama.cpp CPU draft figure conflicts with a separate saved run and is not usable as a reference timing | **1–2 days**, no NPU window for offline comparisons |
+| **B2** | **MiniCPM3 shipped build loses prefill** by **+64.7…+183.7 ms** across five strict-bucket cohorts | measured. The last recorded H5 candidate suite reports **121 passed, 6 skipped, 23 subtests**, but no retained transcript/source fingerprint ties that result to the current dirty candidate snapshot | The candidate worktree is available, not yet qualified for a matched cohort: validate its runner and MLA-label census first, then measure the integrated exact-FP32 effects without summing isolated deltas. Keep the divergent FP16 path separate/default-OFF | candidate validation + hardware window |
+| **B3** | **MiniCPM3 fp16 win has an unexplained divergence** — 4 distinct ids/64, period-2. Cause **UNIDENTIFIED** | `ROUND21_PROBE_FAILURES_AND_LESSON.md`; a default-off trace exists on `~/tg-minicpm3-fp16-trace` | Trace the arm's actual bound-PARAM start, hook selection, and return/fallback with `ONPU_ATTN_FP16_TRACE=1`; its CPU suite passes, but no hardware trace exists yet | hardware window |
+| **B4** | **16 of 21 official model rows remain STALE-Nov4** — dated before the current lever stack | Qwen2 and Qwen2.5 have exact-128 standalone runs; TinyLLAMA's 125-token cached app-API retime remains exploratory | The fail-closed harness passed on Qwen2 and Qwen2.5; retime the remaining rows one at a time and retain source/flag/clock/temperature provenance | single-owner hardware windows |
 | **B5** | **LFM published-vs-local discrepancy unresolved** — our faithful opt0 conversion measures **54.58 tok/s** vs published **62.16** (−12.2 %), while prefill reproduces to 0.9 % | `benchmark.md` §LFM: "the +14.5 % decode explanation is **withdrawn**" | Two honest options: (a) publish both numbers with the discrepancy named (already done in docs); (b) investigate the published export's calibration/`optimization_level` — needs the vendor recipe, not on disk. **Recommend (a), closed as a documented unknown** | (a) done · (b) unbounded |
-| **B6** | **Rival emits no `generated_ids`** in its JSON, so quality comparison had to be reconstructed from logits | 0 occurrences in `cohort-224828/rkllm/*.json` | Recon proved `RKLLMResult.token_id` exists (`runtime-1.3.1/rkllm.h:299`) and `~/oNPU/scripts/bench/rkllm_bench_official.token-capture.cpp` already captures it. Build the `_tok` binary and re-run all local rivals | **S — 30 min**, no NPU needed for the build |
+| **B6** | **Rival cohort JSONs still lack `generated_ids`** | The aarch64 executable `scripts/bench/rkllm_bench_official_tok` exists (SHA-256 `3d134a30…`), and its linked `/lib/librkllmrt.so` hash matches the audited cohort runtime | Rerun local rival artifacts with the existing token-capture executable after clock preflight; emitted IDs do not themselves constitute quality sign-off | hardware window |
 
 ---
 
@@ -35,13 +36,13 @@ Priority key: **P0** = blocks a publishable claim · **P1** = blocks the next me
 
 | # | problem | state | fix | effort |
 |---|---|---|---|---|
-| **C1** | **158 prefill `.md` docs**: 20 CURRENT / 138 SUPERSEDED-INPART / 2 HISTORICAL-ONLY per audit D4 | `find … \| wc -l` = 158 | Apply the ≤5-line status headers the audit already drafted for the 11 priority files; leave the rest as evidence | **2 h**, mechanical |
-| **C2** | **2 docs still say `64.7–98.5`** where the true spread is `+64.7…+183.7` | `FINAL_VALID_PAIRED_COHORT.md`, `PROBE_CLEANUP_AND_STATUS.md` | Fix the number in place (one line each) | **5 min** |
-| **C3** | **3 remaining "LOSE" strings** — all build-attributed, so correct but easy to misquote | `progress.md:31` (inside the exact-build block whose header warns against quoting it), `minicpm3.md:5` (the correction sentence itself), `minicpm3.md:223` (a soak-ID list) | Leave them; they are the rule working as intended. Optionally add "(exact build)" inline at `minicpm3.md:223` | **5 min** |
-| **C4** | **`tinygrad/AGENTS.md` condense not applied** — audit D3 has a ready 291 → 90-line replacement | `analysis/doc-audit-20261113/D3.md` (29 KB, full replacement + per-line table) | Adopt after a rule-loss diff; it is injected into every session so it must be right | **1 h + review** |
-| **C5** | **`tinygrad` working tree has 114 uncommitted files** (48 changed, +3,327/−350), including 19 test files — not mine, from earlier sessions | `git status --porcelain \| wc -l` = 114 | Commit **only** `AGENTS.md` (my 74/55 edit) and leave the rest; do not bundle someone else's WIP | **5 min** |
-| **C6** | **`plan.md` (161 KB) still restates results** — a future drift source | audit D2: "merge-then-archive" | Merge its live content, archive it like the two handoffs | **30 min** |
-| **C7** | **464 untracked analysis dirs**, top ones 43-60 MB each (`arms_rms_exact`, `arms_rmsall`, `arms_t8`, `arms_hs`, `arms2`) | `git status \| grep '^??'` = 464 | They are per-arm scratch. Commit the JSON receipts that back a published number; delete the rest after C1 lands | **1 h**, frees GBs |
+| **C1** | **Offline MiniCPM3 audit closed locally.** The 158/158 inventory remains uniquely classified; all nine current MiniCPM3 audit findings are reconciled, with derivations and checks in `analysis/audit-20261114/current-todo-final-audit.md`. Four protected debug/frozen-bundle banners remain for human review; changes are uncommitted | `analysis/audit-20261114/prefill-status-audit.md`; `current-mini-audit-findings.md`; `current-todo-final-audit.md` | review the four held-back files; retain file-specific headers and do not bulk-apply D4's overlapping drafts | partial; human review |
+| **C2** | **Closed:** four live prefill summaries had the obsolete range and now state `+64.7…+183.7 ms` | `PROBLEMS_AND_TODOS_FINAL.md` D2 and the four cited files | Keep the qualified range; do not revive old summary text | done |
+| **C3** | **3 remaining "LOSE" strings** — all build-attributed, so correct but easy to misquote | `progress.md:31` (inside the exact-build block whose header warns against quoting it), `minicpm3.md:5` (the correction sentence itself), `minicpm3.md:223` (a soak-ID list) | `minicpm3.md:223` now says this is the decisive loss for the exact-FP32 build in that cohort; retain the build qualification | done locally |
+| **C4** | **Applied locally, uncommitted:** `tinygrad/AGENTS.md` is 179 lines / 2,121 words and exactly matches D3 §2; 15 explicit rule-presence checks passed. The pre-condensation working copy was not independently recoverable | `analysis/doc-audit-20261113/D3.md` | Preserve for human review; no commit requested | done locally; review |
+| **C5** | `tinygrad` has **114 status entries** (48 tracked changes, 66 untracked); `AGENTS.md` was changed locally in this task. Other work is preserved | `git status --short` recount on 2026-11-14 | no staging/commit; human review required | awaiting authorization |
+| **C6** | **Partially reconciled:** current-plan pointer moved to `progress.md` §16; `plan.md` marked historical and points to current status | `progress.md` §16; `plan.md` opening note; audit D2 | keep the dated file; archive/move not performed | review/authorization |
+| **C7** | `oNPU` has **575 status entries**: 477 untracked and 98 tracked changes; receipts and scratch have not been triaged | `git status --short` recount on 2026-11-14 after the latest documentation edits | preserve all; classify only with a reviewed allowlist, then seek authorization before deletion/commit | awaiting review/authorization |
 
 ---
 
@@ -57,24 +58,26 @@ Priority key: **P0** = blocks a publishable claim · **P1** = blocks the next me
 
 ---
 
-## E. THE TO-DO LIST, RANKED
+## E. CURRENT OPERATIONAL TODO
 
-**Do first (needs you or is free):**
-1. **A1** push (1 command) · **A2** pin clocks (root) · **A3** reclaim 19.46 GB (me)
-2. **B6** rival ids capture — 30 min, unblocks quality for the local comparisons
-3. **C2** fix the two `64.7–98.5` · **C5** commit `AGENTS.md` only
+Use [`PROBLEMS_AND_TODOS_FINAL.md`](PROBLEMS_AND_TODOS_FINAL.md) §F–G as the current ranked list;
+the earlier decision-free ordering is retired. Do not push or commit without review, delete or archive
+artifacts without an approved scope, or start hardware work without the manual clock preflight and
+single-owner window.
 
-**Then, in this order (each needs a decision-free run):**
-4. **B4** re-time the 17 STALE rows → the scoreboard becomes fully MEASURED (1 window)
-5. **B1** quality harness: llama.cpp-CPU reference on the same GGUF, then logit delta vs oNPU
-6. **B2** land the −95/−55/−39/−35/−11 prefill margin, measuring overlap — could flip MiniCPM3's shipped build to a prefill win
-7. **B3** test the bound-PARAM `start` hypothesis for the fp16 divergence
-8. **C1/C4/C6/C7** doc hygiene (headers, AGENTS condense, plan.md archive, untracked cleanup)
+Locally actionable documentation/tooling work from this snapshot is complete: C2's live range was
+corrected, C3's remaining cohort reference now names the exact-FP32 build, the C1 comparator and
+synthetic tests are in place, and D1's initial four plus later six documentation-review findings were
+reconciled. C8's timing-boundary gaps and the content-level publication scope are recorded in
+`analysis/audit-20261114/user-todos-review.md`. Hardware, independent quality review, protected-file
+review, and authorization gates remain open as listed in the final checklist.
 
-**Explicitly NOT doing** (mission says so): w8a8 conversion, `.rkllm` ingestion, calibration sidecar,
-llama.cpp benchmarking as a competing demand. The backend comparison in
-`analysis/publish-20261113/BACKEND_COMPARISON.md` already answers the llama.cpp/Mali question
-definitively (impossible without an upstream patch).
+**Explicitly NOT doing** (mission says so): w8a8 conversion, `.rkllm` ingestion, calibration sidecar.
+An exploratory exact-ID LFM CPU/Mali timing bundle now exists at
+`analysis/backend-matched-20261113/`; it is not qualified because configured contexts differ
+(512/768/4096), timing boundaries differ (tinygrad includes first-call JIT while oNPU is warmed),
+output streams diverge, and some per-run provenance is absent. The checked llama.cpp OpenCL runtime
+rejects the tested Mali device; this does not prove a universal Mali limitation.
 
 ---
 
@@ -83,8 +86,8 @@ definitively (impossible without an upstream patch).
 | item | state |
 |---|---|
 | 21-model scoreboard with published vs measured, MEASURED/STALE tags | ✅ `analysis/scoreboard-20261113/SCOREBOARD.md` |
-| backend comparison, all four backends measured | ✅ `analysis/publish-20261113/BACKEND_COMPARISON.md` |
-| why `ops_rockchip.py` alone is insufficient (148 files / 20,415 lines; 108 registers; 73 levers; why BEAM can't) | ✅ `analysis/publish-20261113/WHY_OPS_ROCKCHIP_IS_NOT_ENOUGH.md` |
+| backend comparison | exploratory exact-ID LFM timing receipts exist; quality, provenance, and timing-boundary qualification remain open |
+| why `ops_rockchip.py` alone is insufficient (149 Python/C files / 23,267 lines; 108 registers; 95 `ONPU_*` names; 72 `custom_kernel` sites; why BEAM can't) | ✅ `analysis/publish-20261113/WHY_OPS_ROCKCHIP_IS_NOT_ENOUGH.md` |
 | reproduce instructions with expected values | ✅ `analysis/publish-20261113/REPRODUCE.md` |
 | pinned checkpoint manifests + hash-verifying fetcher | ✅ `checkpoints/` (24 manifests, 100 KB) |
 | stale verdict flipped LOSE → WIN (build-gated) in 5 sites | ✅ commits `56c8b05`, `209ba35` |

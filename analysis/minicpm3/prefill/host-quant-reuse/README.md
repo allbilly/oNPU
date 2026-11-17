@@ -72,7 +72,11 @@ cd /home/orangepi/tg-exp-fuse && DEV=CPU ROCKCHIP_TEST=0 \
 ## Expected TTFT mechanism and saving
 
 Prefill profile (`analysis/minicpm3/prefill/profile-current/profile.jsonl`, record 0 =
-prefill only, 932 submits, label sum 1899 ms ≈ TTFT 1912):
+prefill only, 932 submit events / 2,802 tasks, label sum 1899 ms ≈ TTFT 1912):
+
+The same record has **934 `ROCKCHIP:` label calls**; `minicpm3-backend.json` also records 934
+captured prefill program calls. The two-call difference from the submit counter is unresolved, so do
+not use 932 as the NPU-label call count.
 
 * `CPU:rockchip_quantize` = 58.17 ms / 562 calls = **103.5 us/call**.
 * the q_a/kv_a tiles are 64 rows x k=2560: read 64x2560x4 = 655 KB twice, write 164 KB ->

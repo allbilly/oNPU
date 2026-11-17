@@ -40,7 +40,7 @@ portfolio count. Since then, exact-128-token retimes changed two rows:
 | Model | Current oNPU TTFT / decode | Versus published RKLLM |
 |---|---:|---|
 | Qwen2 0.5B | 151.301 ms / 43.6088 tok/s | **0.964× prefill (LOSE) / 1.049× decode (WIN)** |
-| Qwen2.5 1.5B | 366.766 ms / 17.8547 tok/s | **1.031× prefill / 1.070× decode (WIN both)** |
+| Qwen2.5 1.5B | 366.766 ms TTFT / 17.8547 tok/s | **1.031× TTFT (prefill proxy) / 1.070× decode; both favorable (timing only)** |
 
 These are timing-only comparisons against the published table, not paired local RKLLM runs; neither
 has independent output-quality sign-off. The current scoreboard has exact-protocol measurements for

@@ -40,7 +40,8 @@ exact-order causal softmax -> FP16 P            (CPU, shipped fused-kernel arith
 PV (dynamic ABI-10 FP16 grouped plan):  P(40,128,128) @ v -> context
 unpack -> token-major (128,2560) f32 -> existing attn_output INT8 linear
 ```
-4 NPU submits/layer (2 expansion + QK + PV) = **248 submits/prefill** (baseline prefill 932), 9,920
+4 NPU submits/layer (2 expansion + QK + PV) = **248 submits/prefill** (932 baseline profile submit
+events), 9,920
 tasks, 4 plans × 40 tasks (14/13/13 per core, core_mask 0x7), 108-word bodies, 35,840 cmd bytes/plan.
 Decode is untouched (exact FP32 CPU MLA); flag off produces a byte-identical graph. MVP limitation:
 single full prefill chunk (rows==capacity==128). Under TinyJit capture the token dim and `start_pos`
@@ -57,7 +58,8 @@ tree: /home/orangepi/tg-exp-attnnpu
 extra env: ONPU_ATTN_FP16_NPU=1
 (keep --cpu-mla-attention; do not set ONPU_MLA_LEGACY_Q; no new CLI flag)
 ```
-Expected signatures of a working arm: prefill submits 932 → ~1180; routed labels per layer
+Expected signatures of a working arm: profile submit events 932 → ~1180 (the 932 baseline's
+captured/native NPU-label counts are 934; the two-call difference is unresolved); routed labels per layer
 `rockchip_grouped_40_128_64_256_3` ×2 (expansion), `rockchip_grouped_40_128_128_96_3` (QK),
 `rockchip_grouped_40_128_64_128_3` (PV); TTFT ~1684 → **~1311 ms central** (verifier-corrected model:
 −373 ms conservative, range −303…−465 per `../REPORT.md` §4). The 4-worker raw-C pack numbers are a
@@ -86,7 +88,7 @@ the Qwen3 NPU-attention probe — largest uncertainty, +30 % keeps GO). Net **�
 **FINAL: clean replicate set TTFT 1289.2095 / 1305.3700 / 1319.6836 ms, median 1305.4** on the debug-stripped tree (`arms/CLEAN-C1` / `CLEANED-CONFIRM` / `PAIRED-C2`, trial 3; the confirmation arm
 1305.37 ms with identical ids [1544,59324] hardware-proves the debug strip is behaviour-neutral), decode
 6.020–6.021 tok/s
-unchanged, 1180 prefill submits (932 + 248 attention), label sum 1282.8 vs A2 1738.1; same-session
+unchanged, 1180 prefill submits (932 profile submit events + 248 attention), label sum 1282.8 vs A2 1738.1; same-session
 baseline 1695–1749 ms; RKLLM in-session warm 1467.5/1524.4 ms (recorded reference 1461.6) →
 **delta ≈ −172…−178 ms, prefill ~+12 % faster than RKLLM**. Softmax pack 338.30 → 87.34 ms (pool),
 expansions 92.42, QK 31.66, PV 24.84, copies 79.89+63.83. Contented preliminary 1310.8

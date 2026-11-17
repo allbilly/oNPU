@@ -1,5 +1,9 @@
 # FIX_GATE v2.1 AMENDMENT - pre-registered post-fix acceptance (2026-11-10 18:52)
 
+**Status (2026-11-14): historical preregistered gate, not a current pass or quality qualification.**
+The experimental FP16 path remains default-OFF; its output divergence is unexplained. Current status
+is owned by `../wiring/merged/MANIFEST.md` and `PUBLISH.md`.
+
 **Status: this amendment is the active post-fix gate.** It is written AFTER the valid reference
 capture existed but BEFORE any fixed-build data exists, using only the reference capture and
 stream-diag's margin analysis (independently re-verified below). The original `FIX_GATE.md`

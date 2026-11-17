@@ -64,9 +64,9 @@ dtype-dump instead.
 
 | requirement | status |
 |---|---|
-| prefill faster than RKLLM | **YES** — 1.0665× (1309.2 vs 1396.3, 1 GHz bucket) |
-| decode faster | **YES** — 6.111 vs 5.893 tok/s |
+| FP16 prefill timing | **1.0701×** in gated `cohort-224828` (1304.3 vs 1395.7 ms); experimental, default-OFF |
+| FP16 decode timing | **1.0400×** in the same cohort (6.160 vs 5.923 tok/s) |
 | hook code present only when flag set | **verified** (capture) |
-| tokens identical to RKLLM | **NO** |
-| logit agreement | **92.2 % top-1, mean │Δ│ 0.2984** |
-| mechanism of the −406 ms | **partially explained** — hook kernels present in capture; executed attribution unavailable |
+| output quality | **not qualified** — 4 distinct IDs/64, period-2; post-prefill cause **UNIDENTIFIED** |
+| token parity with RKLLM | **not checkable** — saved rival artifacts contain no `generated_ids` |
+| mechanism of the earlier −406 ms result | captured hook kernels are present; executed-prefill attribution is unavailable |

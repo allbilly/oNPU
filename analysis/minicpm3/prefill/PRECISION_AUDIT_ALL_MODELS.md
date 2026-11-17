@@ -1,5 +1,9 @@
 # Which models use W8A8 — and were we ever asked to?
 
+**Status (2026-11-14): historical fairness audit.** Its self-imposed W8A8-only restriction is
+retired. The current declared comparison is oNPU Q8_0 GGUF versus RKLLM w8a8; this does not itself
+establish output quality. See `PUBLISH.md` for the current scope.
+
 **Answer: no. The W8A8 rule was mine, and it is not what the engines actually run.**
 
 ## 1. What the oNPU side actually runs: **GGUF Q8_0 everywhere**

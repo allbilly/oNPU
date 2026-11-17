@@ -1,5 +1,9 @@
 # RKLLM proves FP16 attention does NOT have to degenerate — so our failure is implementation, not physics
 
+**Status (2026-11-14): the causal conclusion in this historical Round-3 title is unsupported.**
+RKLLM's coherent output does not identify why the oNPU experimental path diverges; current evidence
+leaves that cause unknown. Keep the listed observations scoped to their original run.
+
 Round 3, the decisive reframe.
 
 ## The four facts, all measured

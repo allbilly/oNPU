@@ -254,14 +254,19 @@ Three caveats, all measured, none of them a request to re-read the numbers:
 
 ---
 
-## 5. Minimal harness spec for finishing the oNPU-vs-llama.cpp comparison (≤6 lines)
+## 5. C1 logit-comparison harness — implemented, model comparison pending
 
-1. Fix a token window: dump `ids[0:128]` for one model to a `.tokens` file and record its sha256.
-2. llama.cpp side: `llama-perplexity -m <same gguf> -f <that window> -c 128 --chunks 1 -t 4 --save-all-logits <out.kld>` → per-position `nv = 2*((V+1)/2)+4` byte records: first 4 bytes are `(scale, min_log_prob)`, the rest uint16 codes, so a consumer recovers `log_prob = scale*code + min_log_prob` (`tools/perplexity/perplexity.cpp:466-523`, `log_softmax()`, and the read-side decoder at `:206-207`).
-3. oNPU side: `DEV=CPU python ~/oNPU/scripts/bench/onpu_logits_dump.py <tree> <ckpt> <same .tokens> <out.json>` → already emits `{vocab, ntok, logits}` row-major `[T][V]` (see `analysis/minicpm3/prefill/onpu_logits_exact.json`, 128 × 73448).
-4. Compare per position: top-1 agreement, mean/max |Δ| after subtracting each side's per-row max, and KL(oNPU‖llama.cpp) over a softmax at T=1 — never raw logits, since the two engines differ in scale.
-5. Gate: ids are bit-identical only to oNPU's own recorded reference (`analysis/minicpm3/recorded_reference.json`); the rival emits no ids, so "matches RKLLM" is not a checkable claim.
-6. Cost: the dump above is 191 MB JSON for 128 positions × 73 448 vocab, so prefer `.npy`; two runs on the same `.tokens` file are bit-identical, which is what makes a diff meaningful at all.
+`scripts/bench/compare_quality_logits.py` decodes the current llama.cpp `_logits_` format and
+compares it with an oNPU dump. The earlier 128-token recipe was misaligned: `llama-perplexity`
+serializes only `n_ctx - 1 - n_ctx/2` rows from the latter half of each context. Use one 256-token
+context; the comparable rows are positions `[128, 255)` (127 rows), not all 128.
+
+1. Run llama.cpp on text that tokenizes to at least 512 tokens, with `-c 256 --chunks 1 -t 4 --save-all-logits <out.kld>`. Its KLD header records the exact first 256 token IDs.
+2. Export those IDs: `python scripts/bench/compare_quality_logits.py export-tokens <out.kld> <window.tokens>`.
+3. Run `DEV=CPU python scripts/bench/onpu_logits_dump.py <tree> <same.gguf> <window.tokens> <out.npz>`; NPZ is the compact format, and the dump records `input_ids` plus the token-file SHA-256 (legacy JSON is also accepted).
+4. Compare: `python scripts/bench/compare_quality_logits.py compare <out.kld> <out.npz> --output <report.json>`. It rejects token/vocabulary/context mismatches and reports top-1 agreement, centered-log-probability mean/max absolute error, and KL(oNPU‖llama.cpp) at T=1.
+5. The llama probabilities are quantized and clipped by the saved format; these metrics are an approximate cross-engine comparison, not a quality verdict. The rival still emits no benchmark `generated_ids`, so “matches RKLLM” is not checkable.
+6. **Status:** synthetic format/alignment tests pass (5/5). No same-window model capture or independent quality review has been run; C1 remains open.
 
 ---
 

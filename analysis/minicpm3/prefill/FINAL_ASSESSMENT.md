@@ -1,5 +1,9 @@
 # MiniCPM3-4B prefill — final assessment (2026-11-10, session 4 / round 13)
 
+**Status (2026-11-14): superseded historical assessment.** Its ≈−13% comparison combines different
+cohorts. Current shipped exact-FP32 results lose by +64.7…+183.7 ms across five strict-clock cohorts;
+the default-OFF FP16 timing win has unexplained output divergence and is not quality-qualified.
+
 ## Where it stands
 TTFT **1683.9/1685.1 ms** (bit-exact) vs the recorded local RKLLM **1461.6 ms**
 => **≈ −13%**, the only benchmark phase still behind. Trajectory this session:

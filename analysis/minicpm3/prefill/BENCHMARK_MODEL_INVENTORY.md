@@ -1,5 +1,9 @@
 # Complete inventory of `~/rkllm/benchmark.md` (RK3588) — every model, its source, and its dtype
 
+**Status (2026-11-14): historical inventory.** Checkpoint availability and current measurement
+coverage are maintained in `analysis/scoreboard-20261113/SCOREBOARD.md`; use that file rather than
+this round-specific inventory for current portfolio counts.
+
 Round 29. The user asked for **all models**, not a sample. This is the complete RK3588 table with each
 row's origin and whether our copy is w8a8.
 

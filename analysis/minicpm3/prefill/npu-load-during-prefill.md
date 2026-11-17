@@ -12,8 +12,10 @@ the NPU is clocked at 1 GHz throughout the arm (no 800 MHz step in this run).
 
 Consequence for the remaining work: the "NPU is idle 70 % of the prefIll because we submit serially"
 hypothesis cannot be confirmed or refuted from sysfs. The only remaining routes are (a) the
-per-submit ioctl timing already recorded in the profile (`hw_elapse_time` is unreliable for a GEMM,
-but submit counts are faithful: 932 submits / 2802 tasks for 465 ms of NPU labels = ~0.5 ms per
-submit of NPU work), and (b) an explicit measurement in the replay layer (wall time between
-consecutive `DRM_IOCTL_RKNPU_SUBMIT` calls vs the submit's own duration). Route (b) is a Lead-side
-probe, not needed for the current lever batch.
+profile's submit/task counters and label timings, and (b) an explicit measurement in the replay layer
+(wall time between consecutive `DRM_IOCTL_RKNPU_SUBMIT` calls vs the submit's own duration). For this
+arm, the profile reports 932 submits / 2,802 tasks and 465 ms of NPU labels; their quotient is about
+0.5 ms, but it does not prove one-to-one correspondence between submit events and label calls. The
+later selected `F32W2-ON1` profile also reports 932 submits while its captured/native NPU labels total
+934 calls; that two-call difference is unresolved. Do not describe the submit count as a verified
+NPU-label call count. Route (b) is a Lead-side probe, not needed for the current lever batch.

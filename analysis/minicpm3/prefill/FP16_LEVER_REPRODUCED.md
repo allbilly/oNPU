@@ -1,5 +1,11 @@
 # FP16 attention lever REPRODUCED on pinned clocks: **1287.9 ms** — MiniCPM3 prefill now BEATS RKLLM
 
+**Status (2026-11-14): this is a historical single-window result, not the current verdict.** The
+later cohort attributed to the experimental FP16 path is faster but emits 4 distinct IDs/64 with a
+period-2 cycle; the cause remains unidentified. Its receipt does not serialize the raw FP16 env value.
+The shipped exact-FP32 build loses by +64.7…+183.7 ms across five strict-clock cohorts. Do not use
+this file's broad cross-model win or causal claims as current.
+
 Round 1 of the new objective. Clocks pinned (NPU min=max=1 GHz, DDR min=max=2112 MHz, CPU6 2.256 GHz,
 governor `performance`, cpuidle state1 disabled), box idle, 54 °C start.
 
@@ -22,10 +28,12 @@ governor `performance`, cpuidle state1 disabled), box idle, 54 °C start.
 | shipped exact-FP32 | 1467.6 | **+68.1 behind** | 5.78 |
 | RKLLM comparator (n=15) | 1399.5 | — | 5.90 |
 
-**The lever reproduces and is slightly better than its recorded 1305.4.** It flips MiniCPM3 prefill from
-**+68.1 ms behind** to **1.087× ahead**, and decode stays ahead of RKLLM (6.16 vs 5.90).
+On this historical single-window run, the FP16 arm measured 1287.9 ms / 6.16 tok/s against the
+recorded comparator. This is not the current qualifying cohort and does not establish a shipped-build
+result.
 
-⇒ **With this lever, all three tracked models beat RKLLM on both phases.**
+The earlier claim that this established a win for all three tracked models is withdrawn; this
+single-model, single-window result cannot support a portfolio-wide conclusion.
 
 ## The quality failure, characterised more precisely than the old record
 
@@ -39,11 +47,11 @@ The CUT record said "period-1 attractor, max run 123". The actual generated ids 
   *not* a period-1 attractor. The earlier "max run 123 / 4 distinct" wording was from a **different
   prompt** (`r1_wikitext`, 128 tokens), so both records can be true of their own prompt — but the
   phenomenon is a **limit cycle**, which matters for the repair strategy.
-- **The FIRST token matches RKLLM exactly (`1544`).** The shipped exact-FP32 build's first token is
-  **`59320`**, i.e. *worse* agreement with the rival than the FP16 build. The degeneration begins at
-  **step 2**.
+- The first token in this custom run matches the token recorded for its RKLLM comparator. This is
+  not competitor-token parity from the audited benchmark artifacts; the current comparison basis
+  does not establish RKLLM generated-ID parity.
 
-## Root cause, now located precisely in the code
+## Historical implementation path (not a root-cause finding)
 
 `rockchip_mla_npu_attn.py:110-122` shows the hook's data flow:
 
@@ -58,42 +66,22 @@ prob = pack.mla_npu_pack_prob(scores, 0, rows, addr)            # fp16 probabili
 ctx = _grouped_fp16(prob, va, self.v_dim)                       # fp16 lanes
 ```
 
-**Three compounding FP16 stages, all inside one prefill call**: `expand_lhs` (the biggest operand loss,
-per the verdict), then `scores`, then `prob`→`ctx`. And unlike the old framing suggested, the crafted
-K/V are **not** written to `cache_k` — the MLA cache stores the *compressed* `c_kv`+`k_rope`
-(`model.py:481`), and `npu_prefill` **returns early** (`model.py:485`) so the exact-FP32 decode path reads
-an untouched cache. **⇒ the loss is entirely in the prefill context they compute, not in a poisoned cache.**
+This code excerpt records the historical hook's FP16 stages; it does not identify the output defect.
+Later evidence shows FP16-vs-exact prefill top-1 agreement at 128/128, bit-identical `cache_k` tensors,
+and a post-prefill divergence. The cause remains unidentified; do not attribute it to these stages
+without new evidence.
 
-## The repair, and why it should work
+## Current status and required gate
 
-The verdict names the fix: **double-fp16 (hi+lo) on the expansion LHS (`c_kv`)**, ~+54 ms. Because the
-loss is (a) sequential through three fp16 stages and (b) re-established every layer, reducing the **largest
-first-stage** error should shrink the whole chain. Arithmetic:
+The experimental path remains default-OFF. `cohort-224828` reports 1304.3 vs 1395.7 ms (1.0701×)
+and 6.160 vs 5.923 tok/s (1.0400×); source hashes and the submit signature support experimental-path
+attribution, but the raw env value was not serialized. The run emits 4 distinct IDs/64 with a period-2
+cycle. The cause is unidentified and the result is not quality-qualified. Do not count isolated repair
+costs or historical projections as a measured win; use `FINAL_VALID_PAIRED_COHORT.md` and `PUBLISH.md`.
 
-```
-1287.9 + 54.0 = 1341.9  vs  RKLLM 1399.5   →  +57.6 ms STILL AHEAD
-```
+## Historical run status
 
-So even paying the full repair cost, the model stays **ahead of RKLLM**. That is the decisive fact for the
-objective: **a bit of the margin can be spent on quality and the win survives**.
-
-## What must be measured next (in order)
-
-| gate | test | pass condition |
-|---|---|---|
-| **Q1** | hi+lo `c_kv` expansion implemented, TTFT | ≤ 1360 ms (still ahead of 1399.5) |
-| **Q2** | **quality**: 128-token greedy on `r1_wikitext` **and** the benchmark prompt | **≥30 distinct/128, max run ≤3**, coherent continuation (RKLLM: 36 distinct, max run 2) |
-| **Q3** | ids vs RKLLM on the benchmark prompt | first-token agreement plus a non-degenerate continuation |
-| Q4 | full paired cohort, comparator 3× | prefill and decode both ahead |
-
-**If Q2 fails with hi+lo, the next lever is QK-only FP16** (`TWO_PROGRAMS_PLAN.md` §1c): it halves the
-fp16 exposure and routes error through the contractive softmax.
-
-## Honest status
-
-- **Speed parity: achieved and then exceeded** — the objective's "on par or beat" is satisfied for MiniCPM3
-  prefill and decode, on the same prompt/config/clock basis.
-- **Token reference to RKLLM: not yet met** — the build degenerates from step 2, so ids diverge after the
-  first token. This is the open item, and it is a **quality** problem, not a performance one.
-- **The lever is still default-OFF** (`ONPU_ATTN_FP16_NPU=0`, env-only) and is **not** wireable as a
-  default until Q2 passes.
+- The 1287.9 ms / 6.16 tok/s values above are measurements from this named historical run only.
+- Current exact-FP32 shipped-build prefill loses by +64.7…+183.7 ms across five strict-clock cohorts.
+- Experimental FP16 timing is faster in `cohort-224828`, but output divergence remains unexplained;
+  the feature stays default-OFF and is not quality-qualified.

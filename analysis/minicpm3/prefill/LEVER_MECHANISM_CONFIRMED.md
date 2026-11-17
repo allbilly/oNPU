@@ -1,4 +1,4 @@
-# THE LEVER IS CONFIRMED WORKING — found via the label-set symmetric difference
+# FP16 attention capture evidence — execution attribution and divergence cause unresolved
 
 Round 23. The `ONPU_REPLAY_DUMP_DTYPES` dump gave `(label, input dtype/shape)` signatures per captured
 call. Comparing the **symmetric difference** (not the intersection) answers the question that has been
@@ -26,42 +26,44 @@ CPU:rockchip_cpu_mla_fused_attn    count = 62
 
 **Distinct label names: exact 57, fp16 68.** Different signatures: 98 vs 113.
 
-## What this settles
+## What the capture evidence establishes
 
 1. **`ONPU_ATTN_FP16_NPU` does exactly what it documents.** It removes the fused CPU attention
    (62 calls) and installs the vendor-style unabsorbed path: expansion (2 grouped FP16 matmuls),
    QK, PV, plus six pack/unpack CPU kernels.
-2. **The −406…−427 ms TTFT win is explained**: 62 calls of `fused_attn` are gone, replaced by 3 grouped
-   NPU matmuls + 6 pack kernels. The earlier claim "the lever does not replace CPU attention" was
-   **WRONG** and is retracted.
+2. The capture shows the intended hook kernels are present in the FP16 graph. It does **not** prove
+   those captured calls executed during the timed prefill. `ROUND24_CORRECTION.md` found that the
+   executed-profile counter for `fused_attn` is zero in both arms, so the earlier speed attribution
+   to these captured calls is not established.
 3. **Why round 22's profiles looked identical**: I compared the **intersection** of label sets cumulatively.
    The lever **replaces one label with nine new ones**, so the intersection is exactly the unchanged
    decode-side work — identical by construction. **The evidence was in the symmetric difference the whole
    time; I filtered it out.**
 
-## So the divergence question is now answerable
+## What the capture does not establish about output divergence
 
 The FP16 path computes attention **differently**, not identically:
 - exact: absorbed form, one fused kernel, exact FP32.
 - fp16: **unabsorbed** form — materialise `k_nope`/`v` via expansion, then QK and PV as **grouped FP16
   matmuls on the NPU**, with a CPU softmax pack in between.
 
-Those are genuinely different arithmetic paths. **A different computation producing different tokens is
-now the expected outcome, not a paradox.** The earlier "contradiction" (identical logits but different ids)
-was an artifact of a probe that reproduced the *exact* path.
+The captured paths are different, but that alone does **not** establish the cause of the generated-token
+divergence. Later measurements found FP16-vs-exact prefill top-1 agreement at 128/128, with the
+attention pool and 62 `cache_k` tensors bit-identical; the divergence is post-prefill and its cause is
+**UNIDENTIFIED** (`THREE_WAY_LOGITS.md`, `POOL_REFUTED_DIVERGENCE_IS_POST_PREFILL.md`).
 
 ## Position on the objective
 
 | requirement | status |
 |---|---|
-| prefill faster than RKLLM | **YES** — 1.0665× (1309.2 vs 1396.3, 1 GHz bucket) |
-| decode faster than RKLLM | **YES** — 6.111 vs 5.893 tok/s |
-| mechanism of the win | **now confirmed** (fused_attn replaced by grouped FP16 + packs) |
-| tokens identical to RKLLM | **NO** — expected: different attention arithmetic (unabsorbed FP16 vs absorbed FP32) and different weights |
-| logit agreement | **92.2 % top-1, mean │Δ│ 0.2984** |
+| FP16 prefill timing | **1.0701×** in gated `cohort-224828` (1304.3 vs 1395.7 ms); experimental, default-OFF |
+| FP16 decode timing | **1.0400×** in the same cohort (6.160 vs 5.923 tok/s) |
+| captured hook path | present in capture; executed-prefill attribution **not established** by the cited counters |
+| output quality | **not qualified** — 4 distinct IDs/64, period-2; post-prefill cause **UNIDENTIFIED** |
+| token parity with RKLLM | **not checkable** from saved rival artifacts; they contain no `generated_ids` |
 
-**The fp16 build's output differs because it is a different (vendor-style) arithmetic path — the same
-thing that makes it faster.** That is a design trade, not a bug, and it is now documented with evidence.
+The measured timing is real, but neither the captured graph nor the timing identifies why output
+diverges. Keep the FP16 lever default-OFF until the post-prefill defect is understood.
 
 ## Process note
 

@@ -1,7 +1,8 @@
 # Pool hypothesis REFUTED — the divergence is POST-PREFILL, and the dump now provably faithful
 
 Round 20. Ran the pooled dump test from round 19's next-step. It **falsified my own hypothesis**, and
-that closes the instrument question. The remaining explanation is narrow.
+it rules out a pool difference for this dump. Later cache captures also show identical `cache_k`;
+the output defect remains post-prefill with its cause unidentified.
 
 ## The test and its result
 
@@ -33,24 +34,20 @@ dump configuration.**
 4. **Yet the FP16 arm emits `1544`.** Since the prefill logits at position 127 are `59320`-argmax in every
    dump configuration, the arm must be **not starting its decode from that prefill result**.
 
-**⇒ The divergence is POST-PREFILL.** The first generated token is decided by the decode step that consumes
-the prefill's last hidden state; if the lever leaves that state (or `cache_k`) different, the argmax changes
-even though the *logits computed inside the prefill* are fine.
+**⇒ The divergence is POST-PREFILL.** The first generated token is decided after the prefill logits
+reported here; this measurement does not identify which generated-arm handoff or decode path causes
+the different token. Later evidence finds `cache_k` identical, so a cache-content difference is not
+the explanation.
 
 ## The remaining suspects, now sharply narrowed
 
-The dump computes `_project_logits(hidden)` from `_hidden_from_embeddings`. The arm instead takes
-`hidden[:,-1:]` through `_project_logits` inside `greedy_forward`/`logits_from_embeddings`, after
-`generate()` has:
+The dump computes `_project_logits(hidden)` from `_hidden_from_embeddings`. The arm instead routes
+through `generate()` and its greedy decode path. The full generated-arm hook selection and
+decode-consumed state still need direct observation; the dump alone does not isolate them.
 
-- written `k_store` into **`self.cache_k`** (`model.py:481-482`),
-- and possibly run the **decode step's own attention** over that cache.
-
-**The single untested difference is `cache_k`.** In the dump I never write to `cache_k` through
-`generate()`; I bypass it. So a difference in what the lever leaves in `cache_k` (or in the hook's
-`mark_zero_tail`/packed scratch reused by decode) would be invisible to my dump and fatal to the arm.
-
-That is a **reproducible, checkable claim**: compare `cache_k` after prefill, exact vs fp16.
+The prior proposed cache comparison has since been run: all 62 `cache_k` tensors were identical
+between exact and FP16 probes (`CACHE_IDENTICAL_CONTRADICTION.md`). Do not present cache contents as
+the remaining single suspect.
 
 ## Honest status
 
@@ -60,14 +57,16 @@ That is a **reproducible, checkable claim**: compare `cache_k` after prefill, ex
 | pool causes divergence | **refuted** (round 20, bit-identical) |
 | dump faithfully represents the exact path | **verified** (59320 = 59320) |
 | fp16 prefill logits ≈ exact | **verified independently of path** (0.0064, 128/128) |
-| divergence location | **post-prefill** — narrowed to `cache_k` / decode-consumed state |
+| divergence location | **post-prefill**; the tested pool and `cache_k` contents are identical |
 | cause | **still unidentified**, but the search space is now one object |
 
 ## Process note
 
-Three hypotheses tested and falsified in order (trace side-effects → pool path → dump infidelity), each
-settled by a **one-arm experiment** rather than more reasoning. The instrument is now trustworthy in the
-direction that matters: it reproduces the exact arm's answer. The next test has a single target.
+The pool and cache-content hypotheses were tested and refuted, but the generated-arm path is not fully
+observed. A default-off trace now records the actual `generate()` start UOp, hook selection, and
+hook return/fallback on isolated branch `codex/minicpm3-fp16-trace-20261114`
+(`~/tg-minicpm3-fp16-trace`). Capture it on hardware and inspect the decode handoff before naming a
+cause; the divergence remains unidentified.
 
 Artifacts: `onpu_logits_fp16_pool.json`, `onpu_logits_fp16_real.json`, `onpu_logits_exact.json`,
 `scripts/bench/onpu_logits_dump.py` (pool wired, `ONPU_DUMP_NO_POOL=1` to disable).

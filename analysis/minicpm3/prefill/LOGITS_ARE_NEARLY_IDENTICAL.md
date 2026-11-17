@@ -1,5 +1,9 @@
 # YES — the logits are nearly identical. The token divergence was the SAMPLER, not the weights.
 
+**Status (2026-11-14): the sampler attribution in this historical Round-10 title is withdrawn.**
+Later captures show prefill top-1 agreement, but the divergence occurs post-prefill and its cause is
+unidentified. Retain this file only as a scoped record of its original measurement.
+
 Round 10's largest result, obtained by capturing **RKLLM's raw logits** for the first time.
 This overturns round 7's "different weights make id parity unreachable" conclusion.
 

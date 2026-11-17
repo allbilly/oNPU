@@ -112,10 +112,13 @@ per-token activations, FP32 host math). The scoreboard's quality column therefor
 **0 of 21 qualified**, and this reference changes that to "13 of 21 have a bar", not "13 are
 verified".
 
-**To finish the comparison** (6-line spec): oNPU's `scripts/bench/onpu_logits_dump.py` already emits
-`{vocab, ntok, logits}`; llama.cpp's `--save-all-logits` emits **uint16-coded log-probs with a per-row
-scale/min prefix**, so a consumer must decode them before comparing. Then: same fixed token window →
-top-1 agreement + mean │Δlogit│ (the metric already used against RKLLM: 92.2 % top-1, mean 0.30).
+The offline comparison harness now exists at `scripts/bench/compare_quality_logits.py`; it decodes
+llama.cpp's **uint16-coded log-probabilities** and refuses mismatched token IDs, context, or
+vocabulary. Important alignment detail: `llama-perplexity --save-all-logits` emits only the latter
+half of each context, so the supported 256-token window compares 127 rows at positions `[128, 255)`.
+Its synthetic format/alignment tests pass (5/5), but no same-window model capture or independent
+review has run. Therefore the scoreboard remains **0 of 21 independently quality-qualified**; this
+tooling does not promote the old 92.2% / mean 0.30 exploratory comparison into a verdict.
 
 ---
 

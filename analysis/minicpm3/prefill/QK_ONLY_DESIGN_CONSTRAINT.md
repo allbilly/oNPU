@@ -1,5 +1,9 @@
 # CORRECTION + design constraint: the "free" QK accuracy exists ONLY in the unabsorbed form
 
+**Status (2026-11-14): the Round-5 numerical constraint was superseded by
+`NUMERIC_ABLATION_RETRACTED.md`.** Use that file for the corrected measurement; do not rely on this
+document's earlier “free accuracy” result as a current precision conclusion.
+
 Round 5. Round 4's conclusion was right in the number but **incomplete in a way that matters**, found by
 re-measuring with realistic fp32 inputs and then by testing the *absorbed* form our shipped code actually
 uses.

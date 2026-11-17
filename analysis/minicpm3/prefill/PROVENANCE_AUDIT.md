@@ -1,5 +1,9 @@
 # PROVENANCE AUDIT — what "bit-exact" actually compares, and whether the W8A8 bar is even checkable
 
+**Status (2026-11-14): historical audit.** Its old W8A8-only fairness recommendations are retired;
+the current declared basis is oNPU Q8_0 GGUF versus RKLLM w8a8. “Bit-exact” refers to oNPU versus
+its own reference, not competitor token parity. See `PUBLISH.md`.
+
 The user asked the sharpest question of the campaign: *"aren't we checking ref against RKLLM tokens? why
 W8A8, is RKLLM running W8A8?"* Here is the verified answer, including one finding that invalidates part
 of the record.

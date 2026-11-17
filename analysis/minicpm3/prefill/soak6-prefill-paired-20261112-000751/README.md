@@ -54,7 +54,7 @@ pack label independently moved 76.30/76.65 → 71.55/72.27 in the A3 arms, and b
 
 **But my own rule 4 is confounded, and that is a defect in its design, not a finding about the lever:**
 it required the *median pair delta* to fall by ≥ 4.0 ms, and that statistic moves when the **rival**
-drifts — which it did (−26 ms between v5 and v6). A lever test and a phase test must not share a
+drifts — which it did (−24.3 ms between v5 and v6). A lever test and a phase test must not share a
 statistic. Recording this so the next cohort pre-registers them separately.
 
 ## Honest verdict
@@ -65,7 +65,7 @@ statistic. Recording this so the next cohort pre-registers them separately.
   byte-equality proven. It is a legitimate, free, bit-exact improvement and stays in the tree.
 - **New measured baseline for oNPU: 1466.1 ms.** Against a normal-mode competitor at ~1400 ms, the
   remaining deficit is **≈ +60 ms**, which is *worse* than soak v5's +54.7 because the competitor got
-  faster (−26 ms), not because oNPU regressed.
+  faster (−24.3 ms), not because oNPU regressed.
 
 Files: `soak.json` (per-pair parse), `pairs_raw.json`, `pairs.log` (per-arm temp/owner/load/mem record),
 `pins.log`, `p1..p7-{onpu,rkllm}/` arm reports.

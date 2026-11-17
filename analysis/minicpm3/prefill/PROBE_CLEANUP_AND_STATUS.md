@@ -32,9 +32,9 @@ I intended to fingerprint the hook's inputs across the trace and replay calls to
 - Fingerprinting `cache_k` was also not reachable from the hook, because the cache lives on the **block**
   (`block.cache_k`), not on the hook object, and the hook has no handle to its owning block.
 
-**⇒ The "trace-time side effect" hypothesis is still unproven.** It remains the leading explanation for
-round 15's contradiction (identical logits in one instrument, divergent ids in the other) together with
-the double-evaluation finding, but I am not calling it proven.
+**⇒ The trace-time side-effect hypothesis was not established and is no longer the leading explanation.**
+Later JIT=0/JIT=1 output comparison is identical, and newer evidence places the divergence after prefill;
+the cause remains unidentified.
 
 ## What would actually prove it
 
@@ -45,19 +45,22 @@ A fingerprint must be taken at a point where the tensors are **realised**, not s
    eager logits — **this is the cheap decisive test**: if `JIT=0` removes the divergence, tracing is
    definitively implicated.
 
-**`JIT=0` is the test I should have run first.** It costs one arm and settles cause-vs-coincidence.
+The JIT=0 comparison has since been run: its generated IDs match JIT=1. This does not identify the
+remaining cause. A default-off trace now records the generated-arm start UOp, hook selection, and
+hook return/fallback in isolated worktree `~/tg-minicpm3-fp16-trace` (branch
+`codex/minicpm3-fp16-trace-20261114`). No hardware trace has been captured yet.
 
 ## Honest status of the objective
 
 | requirement | state |
 |---|---|
-| prefill speed with FP16 lever | **ahead by 406 ms in the controlled A/B** (1702.7 → 1296.5) |
-| prefill speed with shipped build | **behind by 64.7–98.5 ms** across 5 cohorts |
-| decode speed | **ahead** (6.111 vs 5.893 tok/s) |
-| numeric agreement with RKLLM | **92.2 % top-1, mean │Δ│ 0.2984** |
-| identical tokens | **no** — differing at position 0 |
-| root cause of the divergent tokens | **narrowed to "tracing evaluates attention twice per layer"**, cause not yet proven |
+| prefill speed with FP16 lever | historical controlled A/B measured **−406 ms**; not the current qualifying cohort |
+| prefill speed with shipped build | **behind by +64.7…+183.7 ms** across 5 strict-bucket cohorts |
+| decode speed with FP16 lever | **1.0400×** in `cohort-224828` (6.160 vs 5.923 tok/s); experimental |
+| prefill attention logits, FP16 vs exact | **128/128 top-1; max │Δ│ 0.0064** |
+| generated IDs | **4 distinct/64**, period-2; compared with our recorded reference, not RKLLM IDs |
+| root cause of the divergent tokens | **UNIDENTIFIED**; evidence places the divergence after prefill |
 | tree integrity | **clean**, sha matches MANIFEST |
 
-**The gap between "we have a fast build" and "we have a fast build we can ship" is now a single
-unproven hypothesis with a one-arm test available.**
+The FP16 timing is measured, but the output divergence is still unexplained. Do not treat this
+probe's older root-cause hypothesis as current.

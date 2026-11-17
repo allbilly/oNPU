@@ -63,4 +63,8 @@ several rounds and it is free: no code change, only flags, and ids are unchanged
 plausible and label-confirmed, but per this project's rules it counts as **measured-but-not-soak-
 validated** until a soak covers it. It is recorded here as **−5.9 ms, provisional**.
 
+This is an isolated local lever result, not a MiniCPM3-versus-RKLLM prefill win. The shipped
+exact-FP32 build still loses across the five strict-clock cohorts; do not add this delta to other
+isolated candidates or call the combined path qualified without a matched cohort.
+
 Files: `A3-*.json` arm reports (ids, clocks, temps, source hashes). Logs `/tmp/a3_*.log`.

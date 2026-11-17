@@ -8,8 +8,9 @@ Measured trial: TTFT **1562.6 ms**, decode 5.966 tok/s, **64/64 generated_ids = 
 Per-label prefill profile (this arm): label sum **1553 ms** vs b1-only 1566 ms — the q-share fold
 removed 124 `rockchip_quantize` calls exactly as designed (562 → **438 calls**, 57.9 → **46.0 ms**).
 
-This is the current candidate config for the next pre-registered paired soak. All four levers are
-bit-exact (b1 bundle tests + b2 quant-share tests, 41+ CPU tests passing) and default OFF.
+This is a **single hardware arm**, not a paired timing result. Its exact IDs and label counts establish
+only this run's behavior; they do not qualify an end-to-end speedup. The four flags are default-OFF;
+any integrated candidate still needs a same-window paired soak.
 
 Files: `minicpm3-backend.json` (full arm report incl. `source_sha256`, clocks, ids), `arm.log`
 (exact env + command). Tree pins: b1 six files (`../bit-exact-b1/files/`) + b2 three files

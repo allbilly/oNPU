@@ -1,5 +1,10 @@
 # RFCOMBINED — five qualified bit-exact levers + NPU MLA-projection prefill lever
 
+**Status (2026-11-14): the NPU-projection prefill proposal was hardware-tested and rejected.** Its
+same-tree arm was net-neutral (+3.4 ms TTFT) and changed generated IDs; do not reuse the projected
+subset savings or treat this bundle as a qualified lever. The measured result is in
+`../npu-proj-hw/README.md`.
+
 Tree: `/home/orangepi/tg-exp-rfproj` (copy of `/home/orangepi/tg-exp-rfpool`, `cp -a`).
 New lever flag: `ONPU_MLA_NPU_PROJECTION_PREFILL=1` (default OFF). CPU-only work; no hardware
 was run by this build. Timebox: built + verified in ~30 min.
@@ -200,51 +205,14 @@ Falsifiable predictions for the arm's report/profile:
   `E_40_8_64_8_2` interleave/unpack labels (row-major ABI has no interleave and no unpack).
 * grouped NPU labels ≈13 + 13 ms (not 27 + 25).
 
-## 6. Hardware arm strings (Lead-owned window)
+## 6–8. Hardware result and disposition
 
-```
-# candidate — five levers + NPU projection prefill
-probe_prefill_arm.sh RFCOMBINED /home/orangepi/tg-exp-rfproj 64 \
-  "ONPU_MLA_NPU_PROJECTION_PREFILL=1 ONPU_INT8_ROW_FOLD=1 ONPU_MLA_VALUE_ROWMAJOR=1 ONPU_MLA_ATTN_ROWS=2 ONPU_PREFILL_QUANT_SHARE=1 ONPU_PREFILL_RESIDUAL_FUSE=1"
+The proposed same-tree arms were run. The control measured 1565.1 ms TTFT with IDs matching the
+recorded reference; the projection arm measured 1568.5 ms and changed IDs. The measured wall delta
+was **+3.4 ms**, while the label profile showed 111.6 ms of grouped NPU work and additional pack
+costs. The predicted saving did not materialize.
 
-# flag-off control — SAME tree, identical levers, projection lever OFF
-probe_prefill_arm.sh RFCOMBINED-CTRL /home/orangepi/tg-exp-rfproj 64 \
-  "ONPU_INT8_ROW_FOLD=1 ONPU_MLA_VALUE_ROWMAJOR=1 ONPU_MLA_ATTN_ROWS=2 ONPU_PREFILL_QUANT_SHARE=1 ONPU_PREFILL_RESIDUAL_FUSE=1"
-```
-
-The control is the identical tree and env minus one variable, so any delta is attributable to
-the projection lever alone — a clean A/B with no cross-tree drift. `ONPU_MLA_VALUE_ROWMAJOR=1`
-is kept in both arms deliberately: it must stay set to preserve decode parity vs the
-qualified profile, and it is provably inert at the prefill projection site (see §1).
-
-## 7. Risks (honest)
-
-1. **Accumulation order changes ⇒ ids may differ.** The CPU kernel accumulates ascending-k in
-   FP32; the NPU CTA matmul accumulates FP16 operands in its own order. Measured CPU-emulated
-   relative-to-peak error at real shapes is **2.6e-4** (query). This is **not** guaranteed
-   bit-exact. The 64-id gate decides it.
-2. **If ids differ, this is a numerics lever, not a bit-exact one.** Run the
-   competitor-parity protocol (128-token greedy wikitext continuation vs local RKLLM W8A8,
-   check distinct-token count and max run). Expectation: it should **pass where the
-   fp16-attention lever failed** — the absorbed projection has a much smaller dynamic range
-   than attention logits (weights are already fp16 in the CPU kernel, activations are
-   O(0.2)–O(1), outputs are O(1)), so per-block rounding is ~1e-4 relative rather than
-   accumulating into a period-1 attractor. This is a prediction, not evidence.
-3. **ABI 9 is new-on-hardware.** ABI 8 row-major was hardware-qualified earlier (register
-   recipe matched the vendor capture). ABI 9 uses the identical command body and only skips
-   the dynamic-weight scan — and because it is stable, the replay's `weight_version`
-   identity guard still protects it.
-4. **Copy cost is inherent (+60 ms).** 609 MB/prefill must move; the layout change removes
-   CPU repack, not traffic. Do not expect a larger win than ≈−138 ms.
-5. **Decode must be checked in the same run.** Decode keeps the CPU projection hooks; the
-   64-id gate covers both phases. Expect decode timing unchanged.
-6. **`ONPU_MLA_VALUE_ROWMAJOR` is inert in prefill when the NPU lever is on** (by design, §1).
-   If the arm shows a smaller-than-predicted win, check this first rather than assuming a
-   regression.
-
-## 8. Smallest viable subset (only if the full merge is rejected)
-
-The merge **did not** need a subset — it is complete and conflict-free. If the Lead wants a
-cheaper diagnostic arm, the patch already supports `--npu-mla-projections query` /
-`value`: query-only ≈−77 ms, value-only ≈−57 ms (value is 73 % of the pack cost but only
-0.65/5.24 MB up/down per layer vs value's 2.62/1.31 MB). Full `both` is strictly better.
+**Disposition: rejected for the tested implementation.** This is not a bit-exact lever and is not
+currently worth another soak. The earlier query/value subset savings and expected quality behavior
+were projections, not measurements; do not include them in any current budget. Reconsider only after
+a new implementation changes task granularity/packing and passes an output gate.

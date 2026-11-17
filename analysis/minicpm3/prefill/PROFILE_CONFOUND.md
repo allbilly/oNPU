@@ -172,13 +172,15 @@ the id difference are both real; the profile simply has no visibility into their
 
 ## The honest position after 8 rounds on this
 
-**I still do not know what `ONPU_ATTN_FP16_NPU` does mechanically, and every instrument I have tried
-cannot see it.** That is the accurate state, and continuing to build probes is not working.
+This profile and its earlier probes did not identify what `ONPU_ATTN_FP16_NPU` does mechanically.
+A default-off call-decision trace has since been prepared, but it has not been run on hardware and
+does not attribute per-kernel timing or explain the output divergence.
 
-**The next instrument must profile the hook directly** — add a `Profiler` label inside `MLANPUAttention.__call__`
-(`profile` the `_grouped_fp16` calls and the pack kernels), so the lever's own work becomes visible in the
-same profile as everything else. That is the one thing not yet tried, and it is the only way to attribute
-the 427 ms and the id change to a specific mechanism.
+The divergence investigation now has a separate default-off **decision trace** on
+`codex/minicpm3-fp16-trace-20261114`: it records start UOp, hook selection, and return/fallback, but does
+not profile individual `_grouped_fp16` or pack-kernel costs. No hardware trace has been captured. This
+does not attribute the historical 427 ms speed change to a specific mechanism; retain that mechanism as
+unknown rather than treating a decision trace as a timing profile.
 
 **Alternatively — and this may be the right engineering call after 8 rounds — accept the measured facts,
 ship what is measured, and treat the lever's internal mechanism as a documented unknown** rather than

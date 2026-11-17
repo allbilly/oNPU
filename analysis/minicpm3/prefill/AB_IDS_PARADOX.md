@@ -1,5 +1,9 @@
 # Controlled A/B: the ids differ 64/64 with ONE flag changed — and that contradicts the logit dump
 
+**Status (2026-11-14): historical Round-15 instrument contradiction.** Later evidence finds matching
+prefill top-1 logits and bit-identical `cache_k`; divergence is post-prefill and its cause remains
+unidentified. Do not cite this round as a current causal result.
+
 Round 15. Ran the decisive controlled experiment. It cleanly reproduces the divergence, and it
 **contradicts the round-14 logit measurement**. One of my two instruments is measuring the wrong thing.
 
@@ -55,18 +59,21 @@ the hook **falls back** (`return None`) or sees a different shape than a direct 
 fires under one path and falls back under the other, the two instruments compute *different* graphs —
 which is exactly what the contradiction looks like.
 
-**This is a testable hypothesis, not a conclusion:** instrument the hook to print whether it fired, on
-both paths, and count calls. I have not done that yet.
+**This remains an unverified hypothesis, not a conclusion.** A default-off trace has since been added
+on isolated branch `codex/minicpm3-fp16-trace-20261114` (`~/tg-minicpm3-fp16-trace`). With
+`ONPU_ATTN_FP16_TRACE=1` it records the actual generated-arm start UOp, hook selection, and whether
+the hook returns a context or falls back. It has CPU-only test coverage, but no hardware trace has
+been captured yet.
 
 ## Honest status
 
 | claim | status |
 |---|---|
 | lever alone changes TTFT (−406 ms) and ids (64/64) | **measured, controlled, same window** |
-| fp16 prefill logits ≈ exact (max 0.0064) | **measured — but now contradicted by the A/B** |
+| fp16 prefill logits ≈ exact (max 0.0064) | **measured at prefill; does not explain post-prefill token divergence** |
 | which instrument is wrong | **unknown** |
 | cause of the degenerate text | **still unidentified** |
 
-**I am not going to pick whichever result is convenient.** The right next step is a one-line probe: make
-the hook log `hook fired` / `hook fell back to CPU` per call, run both arms, and see which path actually
-uses the lever. That settles it in one run instead of another theory.
+**Do not pick whichever result is convenient.** The next step is to run the instrumented FP16 arm and
+retain its trace, then compare with the exact build. No causal result is established until that trace
+is captured and reviewed.

@@ -1,21 +1,22 @@
 # FINAL INVENTORY — all 21 RK3588 rows with explicit **oNPU ckpt** and **RKLLM ckpt** columns
 
-Verified 2026-11-13 01:35. Every filename and size below was read from disk
-(`~/vlm-bench/baseline-20261021/checkpoints/` and a filesystem-wide `find … -name '*.rkllm'`), not from
-memory. Supersedes `BENCHMARK_MODEL_INVENTORY.md` and `RKLLM_ARTIFACT_HUNT.md`.
+Checkpoint presence and byte sizes rechecked 2026-11-14 against the local filesystem; disk-space
+receipt: `analysis/audit-20261114/df-h-20261114.txt`. Rival artifact inventory remains based on the
+2026-11-13 filesystem-wide scan. This corrects the four oNPU checkpoint cells below that were
+previously listed as missing.
 
 ## THE TABLE — 21 rows
 
 `oNPU ckpt` = the checkpoint oNPU loads. `RKLLM ckpt` = the `.rkllm` artifact the rival loads.
-**Bold** marks a side that is missing. `prov` = provenance of the RKLLM artifact.
+`— none —` means the artifact was not found. `prov` = provenance of the RKLLM artifact.
 
 | # | Model | Size | Dtype | TTFT ms | tok/s | **oNPU ckpt** | **RKLLM ckpt** | prov |
 |---|---|---|---:|---:|---:|---|---|---|
-| 1 | Qwen2 | 0.5B | **w8a8** | 145.90 | 41.58 | **— none —** | **— none —** | — |
+| 1 | Qwen2 | 0.5B | **w8a8** | 145.90 | 41.58 | `Qwen2-0.5B-Instruct-Q8_0.gguf` 506 MB | **— none —** | — |
 | 2 | MiniCPM4 | 0.5B | **w8a8** | 135.29 | 45.34 | `MiniCPM4-0.5B.Q8_0.gguf` 441 MB | **— none —** | — |
-| 3 | **Qwen3** | 0.6B | **w8a8** | 199.09 | 32.91 | **— none —** | `qwen3-0.6b_w8a8_rk3588.rkllm` **915 MB** | download |
-| 4 | TinyLLAMA | 1.1B | **w8a8** | 243.93 | 24.43 | **— none —** | **— none —** | — |
-| 5 | Qwen2.5 | 1.5B | **w8a8** | 378.31 | 16.69 | **— none —** | **— none —** | — |
+| 3 | **Qwen3** | 0.6B | **w8a8** | 199.09 | 32.91 | `72717a59205944dc-Qwen3-0.6B-Q8_0.gguf` 609 MB | `qwen3-0.6b_w8a8_rk3588.rkllm` **915 MB** | download |
+| 4 | TinyLLAMA | 1.1B | **w8a8** | 243.93 | 24.43 | `tinyllama-1.1b-chat-v1.0.Q8_0.gguf` 1116 MB | **— none —** | — |
+| 5 | Qwen2.5 | 1.5B | **w8a8** | 378.31 | 16.69 | `qwen2.5-1.5b-instruct-q8_0.gguf` 1806 MB | **— none —** | — |
 | 6 | RWKV7 | 1.5B | **w8a8** | 634.34 | 13.82 | `RWKV7-Goose-World3-1.5B-HF.Q8_0.gguf` 1615 MB | **— none —** | — |
 | 7 | InternLM2 | 1.8B | **w8a8** | 380.14 | 15.45 | `internlm2-chat-1_8b.Q8_0.gguf` 1916 MB | **— none —** | — |
 | 8 | Gemma2 | 2B | **w8a8** | 598.41 | 10.37 | `gemma-2-2b-it-Q8_0.gguf` 2655 MB | **— none —** | — |
@@ -39,18 +40,22 @@ memory. Supersedes `BENCHMARK_MODEL_INVENTORY.md` and `RKLLM_ARTIFACT_HUNT.md`.
 |---|---:|
 | rows | **21** |
 | rows whose `Dtype` is **`w8a8`** | **21 / 21 (100 %)** |
-| rows with an **oNPU ckpt** | **17** (missing: Qwen2 #1, Qwen3 #3, TinyLLAMA #4, Qwen2.5 #5) |
+| rows with an **oNPU ckpt on disk** | **21 / 21** |
 | rows with an **RKLLM ckpt** | **4** (#3, #12, #13, #20) |
-| **rows with BOTH → comparable** | **3** (#12, #13, #20) |
+| **rows with BOTH → comparable timing artifacts available** | **4** (#3, #12, #13, #20) |
 | **auditable** (self-converted rival + receipt) | **1** (#20, LFM) |
-| rows with **neither** | **3** (#1, #4, #5) |
-| rows with **oNPU only** | **14** |
-| rows with **RKLLM only** | **1** (#3, Qwen3-0.6B) |
+| rows with **neither** | **0** |
+| rows with **oNPU only** | **17** |
+| rows with **RKLLM only** | **0** |
 
-## The 3 comparable rows — what each side actually is
+The manifest pack is a separate question: it pins 18/21 official-row GGUFs; see
+`~/oNPU/checkpoints/README.md` for the three missing retrieval receipts.
+
+## The 4 rows with both artifacts — what each side actually is
 
 | # | Model | oNPU ckpt | RKLLM ckpt | verdict |
 |---|---|---|---|---|
+| **3** | **Qwen3-0.6B** | `72717a59205944dc-Qwen3-0.6B-Q8_0.gguf` 609 MB | `qwen3-0.6b_w8a8_rk3588.rkllm` 915 MB | ⚠️ third-party rival download |
 | **20** | **LFM2.5-VL 450M** | `LFM2.5-VL-450M-Q8_0.gguf` 361 MB, from **`LiquidAI` official** GGUF | `…w8a8-opt0-normal1-ctx512.rkllm` 477 MB, **we built it** with toolkit 1.3.1 + receipt | ✅ **auditable** |
 | **13** | **ChatGLM3-6B** | `chatglm3-6b.Q8_0.gguf` 6328 MB, `mradermacher` repack | `…w8a8-opt0.rkllm` 6231 MB, **download**, no `.provenance.json` | ⚠️ **weak** |
 | **12** | **MiniCPM3-4B** | `MiniCPM3-4B.Q8_0.gguf` 4130 MB, `mradermacher` repack | `…_w8a8.rkllm` 4301 MB, **download** `HanzoHuang`, **opt unstated** | ⚠️ **weakest** |
@@ -90,8 +95,10 @@ And the RKLLM artifacts that are **not** w8a8 benchmark rows:
 
 ## Blockers
 
-1. **Disk 100 % full: 2.3 GB free of 233 GB.** A w8a8 MiniCPM3 needs ~4.5 GB output **+** ~9 GB F16
-   intermediate ⇒ **~15 GB must be freed** before A1 can run.
+1. **Disk snapshot (2026-11-14): 12 GB free of 233 GB.** A w8a8 MiniCPM3 is estimated to need ~4.5 GB
+   output plus ~9 GB F16 intermediate (~13.5 GB total), so it needs at least **1.5 GB additional
+   space** before A1 can run; this excludes any safety margin or other temporary files. Recheck
+   `df -h /` immediately before any conversion.
 2. **`convert_gguf.py` rejects quantised GGUF** — `ERROR: Not support GGMLQuantizationType: MOSTLY_Q8_0!`,
    `load_gguf failed: -1` (118 s, **not** an OOM). Needs **F16/F32** input.
 3. **MiniCPM3 HF-bin conversion previously OOM-killed (exit 137).** Mitigations identified, untried.

@@ -1,12 +1,15 @@
 # Task B — MiniCPM3 shipped-build prefill margin: status and what actually blocks it
 
-**Updated 2026-11-13.** Task B was "close MiniCPM3's shipped-build prefill deficit by landing the
-measured bit-exact margin (row-paired attention −95 ms, `E_*` ~−55, cast fold ~−39,
-value-rowmajor+row-fold ~−35, quant reuse ~−11, vs a **+63.2 ms** deficit)". This file records what
-was found, because the honest outcome is **blocked on a tree merge, not on a missing lever**. The
-three source snapshots are now committed locally in `~/tinygrad` as `codex/freeze-tg-exp-attnnpu-20261113`
-(`47783ca7`), `codex/freeze-tg-exp-h5-20261113` (`bad06095`), and
-`codex/freeze-tg-decode-all-20261113` (`1107c67b`). They are not pushed yet, and no tree was merged.
+**Updated 2026-11-15.** The H5 candidate worktree contains all five exact-FP32 prefill-margin levers
+and the four grouped/decode-pool packer signatures. Its last recorded focused CPU suite reports
+**121 passed, 6 skipped, and 23 subtests**, but no retained transcript/source fingerprint ties that
+result to the current dirty snapshot (four tracked local modifications); this is not current-tree
+qualification. The exact retime runner now has an opt-in, fail-closed H5 gate for backend path,
+profile/device/context and all four warmed MLA capture censuses, with fixture coverage. No actual
+candidate API status receipt has been captured through that gate. A passing receipt will also bind
+the candidate's Git commit, tracked diff and non-ignored untracked files by hash. No new MiniCPM3
+hardware cohort has run, so the integrated margin is not qualified. The divergent FP16-attention
+experiment remains separate/default-OFF and is not needed to test the exact-FP32 path.
 
 ---
 
@@ -21,11 +24,15 @@ signature fix in `rockchip_gelu_ffn.py`:
 | `tg-commit` (decode-win branch) | **0 / 5** | ❌ | ❌ |
 | `tg-exp-h1`, `tg-exp-h4x`, `tg-exp-h5` | **5 / 5** | ✅ **h5 only** | ❌ |
 | `tg-exp-attnnpu` (the fp16 win tree) | **0 / 5** | ❌ | ✅ |
+| `tg-minicpm3-candidate` (`codex/minicpm3-h5-candidate-20261114`) | **5 / 5** | ✅ | ❌ |
 
-⇒ **No single tree has both the prefill-margin levers and the fp16 attention path.** That is the
-real blocker: the two halves of the MiniCPM3 story were developed in different worktrees and remain
-unmerged. Their exact source snapshots are now preserved in the local branches listed above; the
-plain source directories remain unchanged and still have no `.git` themselves.
+⇒ A source scan finds all five margin levers and all four packer signatures in the exact-FP32 H5
+candidate. The last recorded CPU pass is not tied to the current dirty snapshot. The runner now
+rejects H5 timing unless the selected backend and warmed MiniCPM3 MLA label census are present, but
+that gate still needs an actual candidate API run; a passing receipt will include a hash of the
+candidate's Git and dirty source snapshot. The FP16 path remains separate/default-OFF because its
+output divergence is unexplained; do not combine its timing with this candidate or treat a source
+merge as a quality fix.
 
 ## 2. The precise bug that stops a retime on the benchmark tree
 
@@ -47,8 +54,8 @@ pack_legacy_swiglu_projection() got an unexpected keyword argument 'grouped'    
 pack_gelu_projection() got an unexpected keyword argument 'grouped'              # Gemma2
 ```
 
-`tg-exp-h5` has the parameters on **all four** (8 occurrences of the signature), so it is the tree
-where those models load.
+`tg-exp-h5` and the isolated retime candidate have the parameters on **all four**. The regression
+test in the candidate exercises grouped/decode-pool forwarding on all four wrappers.
 
 ## 3. What was attempted, and how each attempt failed (all recorded)
 
@@ -82,22 +89,19 @@ f.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB);print('FREE')"   # BlockingIOError ⇒ bu
 
 | step | why |
 |---|---|
-| **push the three freeze branches to the remote** | local commits still share the SD-card failure risk |
-| **merge the five prefill-margin levers into `tg-exp-attnnpu`** (or merge the fp16 path into `tg-exp-h5`) | no single tree has both halves |
-| carry `grouped=`/`decode_pool=` on all four pack functions in whichever tree becomes canonical | otherwise MiniCPM4/Gemma2/erf-GELU models cannot load |
-| keep the `onpu/mla.py` label census satisfied | the guard exists to stop unverified MLA paths running silently |
-| then one sandwich window: RKLLM pass → cool → oNPU exact arm → cool → RKLLM pass | same-window comparison, which is the only admissible form |
+| keep the FP16 tree separate/default-OFF until its divergence is explained | the output failure is post-prefill and its cause is unidentified |
+| use the H5 exact-FP32 candidate worktree, which has all five levers and pack signatures | The last recorded CPU suite reports 121 passed, 6 skipped, and 23 subtests, but no retained transcript/source fingerprint ties it to the current dirty snapshot (four tracked local modifications); the original `tg-decode-all` copy remains unchanged |
+| run the exact retime runner with `--require-h5-minicpm3` and retain its API status receipt | the new gate checks the selected backend plus all four warmed JIT censuses and selected-pool projection dispatch before timing |
+| then run a pre-registered same-window cohort: RKLLM pass → cool → oNPU exact arm → cool → RKLLM pass | only a matched cohort can establish the combined margin |
 
-Estimated: the merge is small (5 levers are already implemented and tested in h5/h1/h4x; the
-signature fix is 4 function signatures), but it is **tree surgery**, and it must be verified with the
-CPU goldens before any hardware run. That is why B is **not** done in this session: attempting it as
-a benchmark run would have produced a number from a tree that cannot load the model.
+The last recorded CPU suite result is not current-tree qualification. B remains open for an actual
+candidate API status/census receipt and the matched hardware cohort; the FP16 merge is intentionally
+not part of this work.
 
 ## 6. What B would deliver if the merge lands
 
-The shipped exact-FP32 build is **+63.2 ms** behind (soak6: 1466.1 vs 1403.0). The five levers sum,
-in isolated A/Bs, to roughly −235 ms — but **overlap must be measured, never summed**, and single
-window A/Bs of this size were previously shown to be unreliable (the FFN fold measured −43.7 ms in
-one window and ~−6 ms end-to-end). So the realistic expectation is "some fraction of −235 ms", and
-the measurement plan is: land each lever ON, one sandwich window, then report the *measured*
-delta per lever with its own ABBA pair.
+The shipped exact-FP32 build's historical strict-bucket cohorts lose prefill by **+64.7…+183.7 ms**.
+The five levers have separate measurements; their deltas are **not additive**. The last recorded
+candidate suite reported CPU-golden passes, but its result is not tied to the current dirty snapshot;
+only a retained gated candidate API status/census receipt followed by a matched hardware cohort can
+establish the integrated result.

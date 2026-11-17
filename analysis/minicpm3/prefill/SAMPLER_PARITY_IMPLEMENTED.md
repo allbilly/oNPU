@@ -1,5 +1,10 @@
 # RKLLM sampler parity implemented — as config fidelity, not a quality fix
 
+**Status (2026-11-14): the claimed sampler implementation did not provide the described parity.**
+The implementation was withdrawn; repeat penalty cannot break the observed period-2 cycle because
+both tokens are already in history. Treat the remaining sampler settings as configuration-fidelity
+work, not a fix for the unexplained FP16 output defect.
+
 Round 8. The objective asks for "most config similar to rkllm". The sampler was a real, verified gap:
 **oNPU's greedy path ignored EOS entirely and had no repeat penalty**, while RKLLM's runner sets
 

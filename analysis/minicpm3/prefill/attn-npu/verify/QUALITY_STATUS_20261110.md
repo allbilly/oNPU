@@ -1,5 +1,9 @@
 # FP16 NPU attention — quality-gate status at session end (2026-11-10 18:06)
 
+**Status (2026-11-14): superseded session-end snapshot.** Later evidence shows a period-2
+4-distinct-ID/64 output and locates divergence after prefill; its cause remains unknown. The FP16
+path is default-OFF and not quality-qualified.
+
 ## Captured
 - Reference (FP32 exact attention, `tg-exp-stream`, WIN_ENV): **SUCCESS**.
   `/tmp/minicpm/gate2/ref_fp32.npz` = 128 rows (warmup+measured; capture script was
@@ -237,16 +241,14 @@ REVIEW. Faithful => precision-limited (speed-positive/quality-not-parity; option
 expansion fix only if parity fails); REVIEW => one more precision-oriented wiring fix attempt.
 Competitor parity remains decisive for quality wording. No classification/reference recorded.
 
-### FINAL QUALITY RECORD (2026-11-10 20:10) - FP16 prefill lever CLOSED: speed-positive, quality-not-parity
-Verified from `/tmp/minicpm/parity` (r1_wikitext, 128-token continuations): oNPU FP16 build has
-4/128 distinct ids, max run 123, period-1 attractor (0 mismatches); RKLLM W8A8 on the same prompt
-has 36/128 distinct, max run 2, no attractor, and coherent English prose. Speed: TTFT 1333.2 ms
-(win intact). => competitor parity FAILS on quality. Root cause: inherent systematic fp16 rounding
-accumulation in the intended math (device plans certified; FLAGOFF bit-identical; FP32+injected
-noise free-run 64/64 reference ids = iid noise alone insufficient; CPU_EMU also degenerates;
-block-0 rounding-point emulation 2.7e-4). Decision: close the lever - document the speed result,
-revert to exact-FP32 attention, pursue bit-exact prefill margins; do NOT mint a reference or soak
-the FP16 build as quality. `FINAL_VERDICT_task26.md` sha a4c1c377...; amendment §12.
+### Current quality record (updated 2026-11-13)
+
+The FP16 build remains default-OFF because it emits 4 distinct IDs/64 with a period-2 pattern.
+The later comparison found FP16-vs-exact prefill logits top-1 identical at 128/128 and the attention
+pool plus all 62 `cache_k` tensors bit-identical. The divergence is post-prefill and its cause is
+**UNIDENTIFIED**; do not describe it as proven inherent FP16 rounding. The measured timing is
+1304.3 ms vs pooled RKLLM 1395.7 ms (1.0701×) in `cohort-224828`, but this is not a quality-qualified
+or shipped-build win. See `THREE_WAY_LOGITS.md` and `POOL_REFUTED_DIVERGENCE_IS_POST_PREFILL.md`.
 
 ### Post-verdict artifact updates (2026-11-10 20:10)
 `FINAL_VERDICT_task26.md` new sha256 `9975c958...` (verifier-approved wording appended + RKLLM

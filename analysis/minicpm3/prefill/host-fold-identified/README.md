@@ -1,8 +1,14 @@
 # The two biggest foldable host labels — identified with the label-semantics key
 
+**Status (2026-11-14): historical diagnosis; the proposed `E_40_128_64_4` fold target was
+misidentified.** Production-graph instrumentation found the copy occurs upstream of the proposed
+fold site, which is therefore a no-op. See `../attn-direct-value/README.md`; do not count its
+projected saving.
+
 Target: `CPU:E_40_128_64_4` **26.64 ms / 62 calls** and `CPU:E_40960_4` **5.10 ms / 124 calls**
-(re-profile `../arms/F32W2-ON1/profile.jsonl`, prefill line `submits=932`). Together ≈**31.7 ms**
-on a 1488 ms TTFT.
+(re-profile `../arms/F32W2-ON1/profile.jsonl`, prefill submit-event counter `submits=932`; that
+profile's captured/native NPU-label counts are 934, an unresolved two-call difference). Together
+≈**31.7 ms** on a 1488 ms TTFT.
 
 ## The key that unlocks them: what an `E_*` label actually means
 
@@ -25,92 +31,23 @@ profile:
 | `E_40960_4` | 40,960×4 | 163,840 | 128 rows × 1280 (one k-tile of the 12800 joint) ✓ |
 | `E_128_960_4` | 128×960×4 | 491,520 | 128×3840 (q_a output) ✓ |
 
-## Chain 1 — `E_40_128_64_4` (26.64 ms, 1/block): the query handoff copy
+## Historical chain diagnoses and their disposition
 
-Execution order in the profile around it (positions 464–467), identical for all 62 blocks:
-
-```
-464  CPU:rockchip_cpu_mla_projection       (query q_b absorbed projection)
-465  CPU:E_40_128_64_4                     (1,310,720 f32 -> 1,310,720 f32, one in one out)
-466  CPU:rockchip_cpu_mla_fused_attn       (consumes it as `input`)
-467  CPU:rockchip_cpu_mla_projection       (value projection)
-```
-
-⇒ It is the materialisation of `capacity_input(query).contiguous()` inside
-`MLAAttention.query_key_softmax_value` (`rockchip_mla_attention.py:224`,
-`dense=capacity_input(query).contiguous()`). The producer is the query projection, the consumer is
-the fused-attention kernel's `input`. A 5 MB read + 5 MB write per call that the attention then
-re-reads.
-
-Why the copy exists even though the layouts match: `capacity_input()`
-(`rockchip_padding.py:37`) calls `x.pad_to(x.max_shape)`; the projection returns a `RESHAPE` over an
-`AFTER` buffer whose `max_shape` can exceed `shape` (bounded quantize tiles), so a pad/contiguous
-step is emitted. In an isolated T=128 test the pad was a no-op, so the exact trigger is
-geometry-dependent — **that must be confirmed in the real graph before wiring the fold.**
-
-## Chain 2 — `E_40960_4` (5.10 ms, 2/block): the down-quantize k-slice
-
-```
-ROCKCHIP int8_64_768_2560 (gate+up) -> dequantize -> E_128_960_4
- -> rockchip_quantize -> ROCKCHIP int8_64_12288_2560 (joint 128×12800)
- -> dequantize_residual_add / E_128_640_4  ...  then per down tile:
- -> CPU:E_40960_4 (f32 163,840 <- f32 327,680) x2, immediately before rockchip_quantize
-```
-
-⇒ A per-tile layout/cast slice feeding `quantize(joint.scaled_input(part), k)` for the DOWN linear's
-activation payload: 128 rows × 1280, emitted twice because `input_rows=64` splits 128 rows into two
-64-row parts, each sliced across k.
-
-## Proposed bit-exact folds (both default-OFF, both pure layout/write changes)
-
-- **(b) `ONPU_MLA_ATTN_DIRECT_VALUE`**: let `rockchip_cpu_mla_fused_attn` read the projection's
-  buffer directly, skipping the intermediate `.contiguous()`/`capacity_input()`. The kernel's LHS
-  walk is already `input[head*capacity*depth + row*depth + c]`, which equals the projection's
-  output layout. **Must prove uint32 equality on the full 5,242,880-byte attention output**,
-  including a `rows<capacity` partial call and the decode-shaped `start≠0` call; fall back when the
-  value tensor is a non-contiguous/padded view.
-- **(a) `ONPU_FFN_PACK_READS_JOINT`**: extend `_ffn_pack` to read the joint tile at the k offset
-  directly (it already reads the raw joint output and writes the down payload). **Caution:**
-  `quantize(joint.scaled_input(part), k)` may divide by `input_scale`; if so the pack must
-  reproduce that division in the same order — then it is not a pure read and the fold must be
-  proven, not assumed.
-
-## The copy trigger — CONFIRMED in-graph, and the layouts are provably identical
-
-Isolated-graph confirmation (this tree, `DEV=CPU`):
-- `q_nope` reaching the projection is a **`SHRINK` view** (`model.py:477` splits the 3840-wide
-  `q_proj` into nope 256 + rope 32);
-- the query projection returns `RESHAPE -> AFTER` (a reshape over a bounded quantize-tile buffer);
-- `capacity_input()` on it returns the same `RESHAPE` (pad is a no-op at `max_shape`),
-- **`.contiguous()` returns `STAGE`** — i.e. it materialises. That materialisation is
-  `E_40_128_64_4` (5 MB read + 5 MB write per block, then re-read by the attention).
-
-**The layouts match exactly**, which is why the copy is pure overhead:
-- projection writes `(head*capacity + row)*columns + column` when `transposed=0`
-  (`rockchip_mla_cpu.c::mla_out_offset`);
-- fused attention reads `input[(head*capacity + row)*nope + c]`
-  (`rockchip_mla_attention.c:541`).
-Same stride structure, same head-major order, same dtype. So `ONPU_MLA_ATTN_DIRECT_VALUE` can drop
-`capacity_input(...).contiguous()` on the **query** (and on `rope`, same argument) and pass the
-`RESHAPE`/`AFTER` buffer straight to the kernel, with the `AFTER` dependency already guaranteeing
-the producer ran.
-
-**One caveat that must be handled in the patch, not assumed away:** `capacity_input` exists to
-handle `rows < capacity` (partial tiles) and to recover a padded view. The direct path is therefore
-valid only when `query.max_shape == (1, heads, capacity, nope)` **and** `rows == capacity`
-(the 128-token prefill shape). For any other shape it must fall back to the existing
-`capacity_input(...).contiguous()` path. The decode path never reaches here (`capacity<2` is
-rejected), so the risk surface is only the prefill partial-tile case.
+- `E_40_128_64_4`: the label and execution-order observations remain historical profile evidence,
+  but the proposed fold site was wrong. Real-call instrumentation found the production input was
+  already a `COPY` before reaching attention; removing `capacity_input(...).contiguous()` downstream
+  removes no work. The guarded direct-value path measured **0 ms** and must not be counted.
+- `E_40960_4`: the proposed standalone down-quantize slice did not reproduce as a separate kernel in
+  the later tree; it folded into producer/quantize work. Treat its saving as **0 ms until re-profiled**.
+- No current fold target or saving is established by this file. Keep the label-semantics key above as
+  a historical aid, not as a wiring plan or current prefill budget.
 
 ## Status
 
-Diagnosis is complete and independently re-verified against the profile's own execution order (I
-checked the position of `E_40_128_64_4` in every block: 62/62 at the same slot, between the query
-projection and the fused attention). **Implementation is NOT done**: the worker that produced this
-diagnosis went inactive before writing code, and my attempt to reproduce the copy in an isolated
-graph showed `capacity_input` as a no-op at T=128, so the real trigger still needs to be confirmed
-in-graph before any fold is wired. Next step is exactly that confirmation, then fold (b) alone
-(lower risk, 26.6 ms) and re-measure.
+The original profile locations were real, but the inferred copy site was wrong. The later production
+graph diagnosis and zero-saving result in `../attn-direct-value/README.md` supersede the proposed
+26.6 ms direct-value fold. Rejected: do not implement or re-test that fold; the down-quantize idea
+also has no measured standalone saving in the later tree.
 
 Evidence: `../arms/F32W2-ON1/profile.jsonl` (execution-order positions), `tinygrad/codegen/opt/
 postrange.py` (label semantics), `tinygrad/llm/kernels/rockchip_mla_attention.py:224` (the copy

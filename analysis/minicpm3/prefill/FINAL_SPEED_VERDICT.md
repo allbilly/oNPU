@@ -1,8 +1,9 @@
-# Where the speed measurement actually stands
+# Historical cohort scan — current verdict is build-dependent
 
-Round 13. Ran the bracketed sandwich three times; all three aborted correctly at their own gates
-rather than producing contaminated data. Combined with a full scan of every cohort on disk, the
-picture is now clear and I should state it precisely rather than repeat "oNPU won".
+This records the earlier strict-clock cohort scan and bracketed-sandwich attempts. It is not the
+current MiniCPM3 verdict: the later gated `cohort-224828` is the qualifying FP16 timing cohort, while
+the output divergence remains unexplained. Use `benchmark.md` and `FINAL_VALID_PAIRED_COHORT.md` for
+the current build-qualified result.
 
 ## The full cohort scan (strict NPU-1-GHz bucket, both arms)
 
@@ -11,32 +12,36 @@ picture is now clear and I should state it precisely rather than repeat "oNPU wo
 | base55-025059 | 1462.5 | 1646.2 | **+183.7** | 0.8884 | EXACT |
 | base55-030528 | 1401.2 | 1499.6 | **+98.5** | 0.9343 | EXACT |
 | base55b-031809 | 1401.5 | 1492.3 | **+90.8** | 0.9392 | EXACT |
-| base55b-054215 | 1698.7 | 1467.8 | −230.9 | 1.1573 | EXACT (hot-box rival) |
+| base55b-054215 | 1698.7 | 1467.8 | −230.9 | 1.1573 | EXACT (excluded; unpaired comparator cohort) |
 | base55b-061207 | 1399.6 | 1467.6 | **+68.1** | 0.9536 | EXACT |
-| base55c-050734 | 1688.4 | 1468.5 | −219.9 | 1.1497 | EXACT (hot-box rival) |
+| base55c-050734 | 1688.4 | 1468.5 | −219.9 | 1.1497 | EXACT (excluded; unpaired comparator cohort) |
 | base55d-051837 | 1401.1 | 1465.7 | **+64.7** | 0.9559 | EXACT |
-| **sandwich2-185638** | **1396.3** | **1309.2** | **−87.1** | **1.0665** | **FP16-attn** |
+| **sandwich2-185638** | raw median 1397.7 | raw median 1319.2 | **−78.5** | **1.0595** | **FP16 exploratory; not the qualifying cohort** |
 
 ## The decisive confound: every losing cohort ran the EXACT build
 
-**All seven cohorts where oNPU is behind used the shipped exact-FP32 attention.** The single cohort
-where oNPU is ahead used the FP16-attention lever. The two "oNPU wins by ~220 ms" rows are the
-hot-box rival cohorts — already retracted as contaminated, and they ran the EXACT build too.
+**Within this historical scan**, the five strict-bucket exact-FP32 cohorts all lose; two other
+exact-build rows have unpaired comparator cohorts and are not valid wins. Their cause is not assigned
+here. The sandwich2 FP16 row is
+exploratory and is superseded as the qualifying comparison by `cohort-224828`.
 
 ## So the honest statement
 
 | configuration | measured | source |
 |---|---|---|
 | **exact-FP32 attention (shipped)** | **loses by +64.7 … +183.7 ms** (ratio 0.8884–0.9559) | 5 strict-bucket cohorts; the +183.7 `base55-025059` row is in the table below and must not be dropped from the range |
-| **FP16 attention (opt-in lever)** | **wins by −87.1 ms** (cohort median of the 1-GHz subset, ratio 1.0665; raw medians 1319.2 / 1397.7 = **1.0595**, oNPU sd 71.8 ms, rival launched at 56.4 °C, 2/5 trials at 800 MHz) | 1 cohort, strict bucket |
-| FP16 attention, standalone | 1287.9 ms sd 1.5 | different window, corroborates the direction |
+| **FP16 attention (opt-in lever)** | **wins by 91.4 ms** (1304.326 vs pooled RKLLM 1395.741 ms, **1.0701×**; decode 6.160 vs 5.923 tok/s, **1.0400×**) | `cohort-224828`; experimental, default-OFF, output diverges |
+| FP16 attention, standalone | 1287.9 ms sd 1.5 | different window; not the paired qualification result |
 
-**⇒ "oNPU won" is true only for the FP16-attention build. The shipped default build loses by ~65–99 ms
-on prefill.** Both statements are measurements; they differ by which attention path is enabled.
+**The shipped exact-FP32 build loses prefill by +64.7…+183.7 ms across five strict-bucket cohorts.
+The experimental FP16-attention build wins timing in `cohort-224828`, but emits 4 distinct ids/64
+(period-2); the post-prefill divergence cause is UNIDENTIFIED. This is not a quality-qualified or
+shipped-build win.**
 
-## Why the bracketed sandwich could not complete — a real hardware limit
+## Why these bracketed-sandwich attempts did not produce a clean after-pass
 
-`rk_after` is **structurally impossible to measure cleanly on this box**:
+The three attempts documented here did not produce a clean `rk_after`. In this run shape, the oNPU
+arm's memory use evicted the `.rkllm` page cache, making the after-pass cold and confounded:
 
 | item | size |
 |---|---:|
@@ -58,12 +63,11 @@ cache is warm) and deliberately runs **no `rk_after`**, with the reason recorded
 
 | requirement | verdict |
 |---|---|
-| beat RKLLM on prefill **with the shipped build** | **NO — loses 64–99 ms** |
-| beat RKLLM on prefill **with FP16 attention** | **YES — wins 87 ms (1.0665×)** |
-| beat RKLLM on decode | **YES** — 6.111 vs 5.893 tok/s (+3.7 %) |
-| numeric agreement | **92.2 % top-1, mean│Δlogit│ 0.30** |
-| identical tokens | **no** — rival's `repeat_penalty=1.1` changes its first token |
+| prefill with shipped exact-FP32 build | **NO — loses +64.7…+183.7 ms** across five strict-bucket cohorts |
+| FP16-attention timing | **YES in `cohort-224828` — 1304.3 vs 1395.7 ms (1.0701×)**; experimental, default-OFF |
+| FP16-attention decode timing | **6.160 vs 5.923 tok/s (1.0400×)** in the same experimental cohort |
+| output quality | **not qualified** — 4 distinct generated IDs/64, period-2; cause UNIDENTIFIED |
+| token parity with RKLLM | **not checkable from the saved rival artifacts**; they contain no `generated_ids` |
 
-**The win is real but it is conditional on enabling `ONPU_ATTN_FP16_NPU`, which is default-OFF and
-which degenerates the text (4 distinct tokens/64).** So the prefill *speed* objective is met by a build
-whose *quality* is not shippable. That is the accurate summary, and it is not the same as "we won".
+The FP16 path's timing advantage is measured, but it is withheld from shipped-build claims because
+its output divergence is unexplained. Keep `ONPU_ATTN_FP16_NPU` default-OFF.

@@ -1,5 +1,9 @@
 # Qualification: vendor-style FP16 NPU attention for MiniCPM3 prefill
 
+**Status (2026-11-14): this historical qualification process did not approve the current FP16 output.**
+The experimental path remains default-OFF, and its divergence cause is unidentified; see
+`../wiring/merged/MANIFEST.md` and `PUBLISH.md` for current status.
+
 Independent verifier deliverable (2026-11-10 16:20, CPU-only). Owner: verifier. This
 document replaces the old "64 generated ids must be bit-identical" gate (authorized
 change: the user explicitly approved the vendor-style FP16 NPU attention for prefill;
@@ -78,9 +82,12 @@ marker `0x47524d4d`, **version 8**. Runtime (`tinygrad/runtime/ops_rockchip.py`)
 4 plans/layer x 62 layers = **248 submits/prefill**; 40 tasks/plan x 4 x 62 =
 **9,920 tasks** - matches the claimed numbers (and equals the vendor's own dom1 task
 count, but with 248 instead of the vendor's 9,923 dom1 submits, i.e. the design batches
-per-head work into 40-group plans). The report's "current prefill 932 submits" is the
-oNPU baseline; the vendor's measured prefill stream is 12,890 submits - both numbers are
-internally consistent, but do not mix them in one comparison.
+per-head work into 40-group plans). The earlier oNPU baseline report records **932 submits**; the
+vendor trace has 12,890 event rows. These are different run/measurement sources and are not a
+controlled submit-count comparison. In the later selected `F32W2-ON1` profile, the 932 submit
+counter differs from its 934 captured/native NPU-label calls by two; the retained artifacts do not
+explain that difference. Keep submit-event counts separate from label-call counts and do not infer a
+direct comparison.
 
 ### 1.5 Host-cost model - canonical numbers corrected by npu-fuse (central delta **-373 ms**, not -491)
 

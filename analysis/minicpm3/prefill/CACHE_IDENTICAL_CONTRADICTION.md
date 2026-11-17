@@ -1,8 +1,8 @@
 # cache_k is IDENTICAL between builds — and that deepens the contradiction rather than resolving it
 
-Round 20 (continued). Ran the single-target test from the previous analysis. It **refuted the last
-remaining suspect**, which means my probes are still not measuring the arm's actual execution. Recording
-that honestly instead of inventing a fifth hypothesis.
+Round 20 (continued). This test **refuted a cache-difference hypothesis**, but did not resolve the
+contradiction between the FP16 arm's generated token and the standalone dump. Later evidence places
+the divergence after prefill; its cause remains unidentified.
 
 ## The test
 
@@ -15,30 +15,35 @@ Hashed **all 62 `cache_k` tensors** after a real `_hidden_from_embeddings` prefi
 
 **Identical: 62. Differing: 0. Errors: 0.**
 
-## The five measured facts, which now cannot all be true of the same computation
+## Observations from different paths that remain unreconciled
 
-1. **exact ARM** → `generated[0] = 59320`
-2. **fp16 ARM** → `generated[0] = 1544`
-3. **exact dump and fp16 dump, with and without pool** → last-position argmax **59320**
-4. **`cache_k` after prefill** → **identical** (62/62 sha match)
-5. **JIT=0 vs JIT=1** on the fp16 arm → **identical ids**
+1. **exact generated arm** → `generated[0] = 59320`
+2. **fp16 generated arm** → `generated[0] = 1544`
+3. **direct exact/fp16 dumps, with and without pool** → last-position argmax **59320**
+4. **direct-probe `cache_k` after prefill** → **identical** (62/62 sha match)
+5. **JIT=0 vs JIT=1** on the fp16 generated arm → **identical ids**
 
-**If the prefill logits agree AND `cache_k` agrees, the decode start state is the same, so the first
-token must be the same.** Facts 1 and 2 say it is not. **⇒ at least one probe is still not measuring what
-the arm does.**
+These observations come from different execution paths, so they are not five facts about one
+computation. Matching prefill logits and direct-probe `cache_k` do not establish that `generate()`
+uses the same hook path or decode-consumed state as the standalone probe. The arm and probe still
+disagree; the actual generated-arm path must be observed rather than inferred from these tensors.
 
-## What has been ruled out, with evidence
+## What the probes rule out (not necessarily generated-arm behavior)
 
 | hypothesis | verdict | how |
 |---|---|---|
-| lever silently inactive | **refuted** | 62 vs 124 hook fires; TTFT −406 ms |
-| guard falls back under symbolic shapes | **refuted** | 0 FALLBACK lines either path |
+| hook inactive in the direct probe | **refuted in that probe only** | 62 vs 124 hook fires; the historical −406 ms A/B does not establish the generated arm's hook path |
+| guard falls back under symbolic shapes in the direct probe | **not observed in that probe** | 0 FALLBACK lines in the captured probe paths |
 | tracing causes it | **refuted** | JIT=0 ids byte-identical to JIT=1 |
-| pool path differs | **refuted** | pooled dump bit-identical to unpooled (max│Δ│ 0.0000) |
-| dump unfaithful for exact | **refuted** | exact arm 59320 = exact dump 59320 |
-| **`cache_k` differs** | **refuted** | **62/62 identical** |
+| pooled vs unpooled direct-probe result differs | **refuted in that probe** | pooled dump bit-identical to unpooled (max│Δ│ 0.0000) |
+| exact direct probe is unfaithful | **refuted for this probe** | exact arm 59320 = exact dump 59320 |
+| **`cache_k` differs in this probe** | **refuted for this probe** | **62/62 identical** |
 
-## The most likely resolution now
+The probe results do not establish whether the divergent `generate()` arm selects the same hook,
+falls back, or consumes the same state. Those generated-arm decisions remain unobserved until the
+instrumented hardware trace is captured.
+
+## Bound-PARAM guard check
 
 The probes exercise `_hidden_from_embeddings` **directly**, whereas the arm goes through
 `generate()`. In `generate` the prefill is invoked as
@@ -49,28 +54,31 @@ The probes exercise `_hidden_from_embeddings` **directly**, whereas the arm goes
 hidden, _ = model._hidden_from_embeddings(x, 0)     # literal int 0
 ```
 
-**If the hook behaves differently for a bound-UOp start than for a literal int**, the probes would see the
-"exact-like" result while the arm sees the FP16 result — precisely the observed split. The hook's guard
-explicitly special-cases this: `_static_start(start)` returns an int for `Ops.CONST` or a **PARAM with
-`arg.val` set**, and returns `None` otherwise (→ `return None` → fall back to CPU).
+The `_static_start` helper explicitly accepts a **PARAM with `arg.val` set**, in addition to a literal
+integer or `Ops.CONST`. Its CPU-only unit test passes for both `v.bind(0)` and `v.bind(128)`:
+`test/runtime/test_rockchip_mla_npu_attn.py::test_static_start_resolution` (**1 passed**). This rules
+out the simple explanation that the guard rejects every bound-PARAM start.
 
-**So the probes may be *falling back* while the arm *fires***, or vice versa — and the "identical
-cache_k + identical logits" result is then the *CPU-fallback* result in the probes. That is a concrete,
-falsifiable claim: run the probe with the **same bound-PARAM invocation as the arm** and see whether its
-result changes.
+This helper test does **not** prove that the full `generate()` capture takes the same hook path as the
+arm, or that its captured start argument has the expected `arg.val`. A default-off trace now records
+the actual start UOp, hook selection, and return/fallback during generation on isolated branch
+`codex/minicpm3-fp16-trace-20261114` (`~/tg-minicpm3-fp16-trace`). It must still be captured on
+hardware and compared with the exact build; do not infer hook activation from CPU tests alone.
 
 ## Honest status
 
 | item | state |
 |---|---|
-| divergence location | **not localised** — cache_k refuted too |
+| divergence location | **post-prefill**; the equal `cache_k` result rules out a cache-content difference in this probe |
 | cause | **unidentified** |
-| probes faithful to the arm | **not established** for the `start_pos` call convention |
-| speed result | unaffected: fp16 arm is **−406 ms** vs exact (both arms measured identically) |
+| bound-PARAM start resolver | **unit-tested** for bound values 0 and 128 |
+| full generated arm takes the same hook path | **not established**; trace implementation exists, hardware capture pending |
+| speed result | the **−406 ms** value is a historical controlled A/B, not the current qualifying timing cohort |
 
-**I have now falsified five hypotheses in five rounds.** The pattern is consistent and points at my test
-harness, not the lever: **every probe agrees with the exact build, and only the arm disagrees.** The next
-test must reproduce the arm's *call convention* (bound PARAMs, `generate()`), not write a sixth theory.
+The cause remains unknown. The bound-PARAM resolver unit test accepts values 0 and 128, but does not
+establish that the full generated arm takes the same hook path. Run the instrumented divergent
+`generate()` call with `ONPU_ATTN_FP16_TRACE=1`, retain stderr, and inspect the start argument, hook
+selection, and fallback result.
 
 ## Process note
 

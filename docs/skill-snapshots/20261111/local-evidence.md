@@ -286,8 +286,9 @@ analogue, and closed the only measured-winning lever.** Verified replacement:
   reference** (`analysis/minicpm3/recorded_reference.json`, sha `69d2b997…`).
 - Compare **timing** against RKLLM. Compare **quality** by coherence and logit distance.
 
-**Verified final cohort `cohort-224828` (2026-11-12 22:48, every gate passed — prewarm 4.9 GB/s, 44 °C
-before each arm, 0/15 trials below 1 GHz, both comparator medians within 5.5 ms):**
+**Verified final cohort `cohort-224828` (2026-11-12 22:48, 0/15 trials below 1 GHz, both comparator
+medians within 5.4 ms; the thermal record is partial — rival starts 48.1 / 50.8 °C, oNPU launch
+temperature not retained, no prewarm rate in `run.log`):**
 
 | phase | oNPU | RKLLM | ratio |
 |---|---:|---:|---:|
@@ -296,7 +297,7 @@ before each arm, 0/15 trials below 1 GHz, both comparator medians within 5.5 ms)
 
 **Caveat, stated in the same breath:** that prefill win requires `ONPU_ATTN_FP16_NPU=1` (default-OFF), and
 that build emits **4 distinct tokens/64**. The shipped exact-FP32 build **loses** prefill by
-**64.7–98.5 ms** across five cohorts. Measurements on this box must also respect a hard constraint:
+**64.7–183.7 ms** across five strict-bucket cohorts. Measurements on this box must also respect a hard constraint:
 **15 GB RAM vs oNPU-arm 9.4 GB RSS + 4.51 GB `.rkllm`** ⇒ a rival pass *after* the oNPU arm is
 cold-cache invalid, so comparator passes must run **before** it.
 

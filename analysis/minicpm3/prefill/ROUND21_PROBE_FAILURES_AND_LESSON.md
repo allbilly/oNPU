@@ -1,5 +1,10 @@
 # Round 21: four probe attempts, all blocked — and the lesson is about what NOT to build
 
+**Status (2026-11-14): historical probe-failure record.** Its −406 ms FP16 comparison, old decode
+and logit rows, and proposed next instrument are not the current cohort or root-cause verdict.
+Current status: default-OFF FP16 output divergence is post-prefill and unexplained; shipped exact-FP32
+prefill loses by +64.7…+183.7 ms across five strict-clock cohorts.
+
 Round 21 tried to make a probe reproduce the **arm's own** execution. Every attempt failed for a
 different technical reason, and the runner has been returned to its pristine state. Recording the failures
 because the *pattern* is the finding.
@@ -40,24 +45,13 @@ Combined with rounds 18–20, the **full evidence set** is:
 
 ## The honest conclusion
 
-**I cannot yet explain the divergence, and I have exhausted the cheap probe paths.** The remaining
-explanations are structural and each needs a heavier instrument:
-
-1. **The arm's prefill is not a single `_hidden_from_embeddings` call.** `generate()` may split the 128-token
-   prompt across multiple graph invocations, so the arm's *last* logits come from a graph whose cache
-   state was written in an earlier invocation. My probes do it in **one** call.
-2. **The lever may corrupt state *between* generate calls** (across trials), which the first-token
-   stability across trials argues against — but the within-run chunking has not been checked.
-
-**The only reliable next instrument is the arm's own output, not a parallel re-computation.** That means
-either (a) instrument the *hook itself* to log its inputs `q_npu/c_kv` values **when realised inside the
-arm**, or (b) diff the arm's `onpu.json` label profile between the two builds to see *which* host labels
-changed — i.e. stop trying to re-run the model and instead compare the profiles the arm already emits.
-
-**(b) is cheap and I have not done it.** Both arms already emit full per-label profiles; a label-set
-diff between exact and fp16 would show whether an unexpected extra kernel (or a missing one) appears —
-the same technique that previously exposed `ONPU_SWIGLU_PACK_STATIC_LAYOUT` silently disabling the
-residual fold.
+The failed probes in this round remain historical observations, not a current causal diagnosis.
+Later evidence places divergence after prefill, finds fp16-vs-exact prefill top-1 agreement at 128/128
+and bit-identical `cache_k`, and leaves the cause unidentified. A default-off trace now records the
+actual FP16 `generate()` start UOp, hook selection, and return/fallback decision. The trace is
+implemented on isolated branch `codex/minicpm3-fp16-trace-20261114` in `~/tg-minicpm3-fp16-trace`;
+the hardware observation remains pending. The older proposed profile diff is not the next step for
+this divergence question.
 
 ## Process note
 
@@ -70,9 +64,10 @@ prefer instruments that read the arm's own artifacts over instruments that re-ru
 
 | item | state |
 |---|---|
-| speed (fp16 lever) | **ahead −406 ms**, measured in a controlled A/B |
-| speed (shipped exact build) | **behind +64.7…+98.5 ms**, 5 cohorts |
-| decode | **ahead** 6.111 vs 5.893 tok/s |
-| logit agreement vs RKLLM | **92.2 % top-1, mean │Δ│ 0.2984** |
-| token divergence cause | **unexplained after 7 rounds**; probes exhausted |
-| next instrument | **label-profile diff between the two arms** (cheap, uses arm's own output) |
+| speed (fp16 lever) | historical controlled A/B: **−406 ms**; not the current qualifying cohort |
+| speed (shipped exact build) | **behind +64.7…+183.7 ms**, 5 strict-bucket cohorts |
+| current experimental timing cohort | **1304.3 vs 1395.7 ms (1.0701×)** prefill; **6.160 vs 5.923 tok/s (1.0400×)** decode |
+| FP16 output | **4 distinct IDs/64, period-2**; default-OFF |
+| prefill evidence | fp16-vs-exact top-1 **128/128**, max │Δ│ 0.0064; cache tensors bit-identical |
+| token-divergence cause | **UNIDENTIFIED**; evidence locates it after prefill |
+| next instrument | run with `ONPU_ATTN_FP16_TRACE=1` on hardware and retain stderr; no trace capture has run |

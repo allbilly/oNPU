@@ -1,12 +1,10 @@
-# MiniCPM3-4B prefill — current measured decomposition (2026-11-10, latest)
+# MiniCPM3-4B prefill — native-replay profile and optimization history (2026-11-10)
 
-Corrects the earlier budget: `PREFILL_BUDGET.md` §2/§6 used the *only* recorded
-per-label prefill profile (`docs/benchmark-minicpm3-profile-v1.json`, Nov-2),
-which was a NON-native 32-second prefill (label sum 32455 ms) — its NPU share was
-scaled up to the 2407 ms cohort. On the current stack the native prefill replay
-engages and the NPU phase is **~462 ms, not ~1486 ms**; host work dominates.
-The "host-only can never beat RKLLM" conclusion from that budget does NOT hold
-for the current stack; prefill is a host-optimisation problem now.
+This records an intermediate-stack native-replay profile and successive optimizations. Its
+component timings are profile attribution, not a decomposition of the later paired cohorts.
+For the current build-qualified verdict use `benchmark.md` and `FINAL_SPEED_VERDICT.md`.
+The profile measured a ~462 ms NPU phase; later raw-path and SDK-style experiments did not
+establish a faster NPU implementation.
 
 Profile: `prefill/profile-current/` (ONPU_REPLAY_PROFILE, full levers + MLA
 head-block on; TTFT 1911 ms; label sum ≈ TTFT, prefill is additive).
@@ -22,8 +20,13 @@ head-block on; TTFT 1911 ms; label sum ≈ TTFT, prefill is additive).
 | CPU dequantize | 38.9 | 376 calls |
 | other CPU (E_* labels, rmsnorm, …) | ~140 | E_28toks2A256029 36, E_64_40_16_4 29, E_40_128_16_2 29, E_40_128_64_4 27, E_40_128_16_4 18, E_128_640_4 14, rmsnorm 16, … |
 | COPY | 51.4 | 703+ downloads, uploads |
-| **NPU submits** | **461.7** | 932 submits/token (largest single label 64_12288_2560 208 ms) |
+| **NPU submits** | **461.7** | 932 profile submit events / 2,802 tasks (largest single label 64_12288_2560 208 ms) |
 | label total | ~1950 | ≈ TTFT 1911 (additive) |
+
+The profile counter is **932 submits / 2,802 tasks** (`profile.jsonl`, record 0). Counting its
+`ROCKCHIP:` labels gives **934 NPU label calls**; `minicpm3-backend.json` records 934 captured
+program calls for prefill. The two-call difference is unresolved. Keep submit-event and label-call
+counters separate; the 932 figure is not a label-call count.
 
 ## Head-blocked MLA for prefill (measured A/B, same session)
 
@@ -56,8 +59,9 @@ Ranked by measured size (need roughly −300…−390 ms):
 5. swiglu pack 76 + quantize 58 + dequantize 39 = 173 ms — same fusion playbook
    as ChatGLM (wide raw pack), at prefill row counts.
 6. copies 51 ms — borrow/alias for the prefill upload/download pattern.
-7. NPU 462 ms — the prefill submits are already batched at m=64 rows; further
-   gains need the SDK-style tiling work (unchanged, model-specific).
+7. NPU 462 ms in this profile — the tested bit-exact 128-row K-split added 150 ms
+   of NPU time, and the existing SDK-path extension did not produce a valid faster
+   run. See `K128_REJECTED.md` and `SDK_EXTENSION_REJECTED.md`.
 
 ## Update (2026-11-10, round 9): qk + softmax fused (ONPU_MLA_QK_SOFTMAX=1)
 
@@ -101,7 +105,8 @@ Remaining host work (~1706 vs local RKLLM ~1461.6; need ~-245 ms):
 2. the residual other-host items (swiglu pack 76, quantize 57, dequantize 39,
    copies ~50, rmsnorm 16),
 3. padded-score/probability tail traffic in the remaining buffers,
-4. NPU phase 462 ms (needs SDK tiling; K-split empirically rejected).
+4. NPU phase 462 ms in this profile; the bit-exact K-split and SDK-path extension
+   did not yield a faster measured NPU phase.
 
 ## Update (2026-11-10, round 11): fused query split (ONPU_MLA_FUSED_QUERY=1)
 
@@ -117,7 +122,8 @@ and q_nope pad labels disappear. Exactness: CPU uint32 equality of both outputs
 
 Prefill trajectory: 2407 recorded -> 2300 -> 1911 -> 1850 -> 1799 -> 1706 -> **1684 ms**.
 
-Remaining measured host items after the fusions: f16->f32 residual cast (39 ms,
-source not yet localised), E_* layout reshapes (~55 ms), swiglu pack (76),
-quantize (57), dequantize (39), copies (~50), projection (255, near peak),
-NPU (462, needs SDK tiling).
+At this stage, the measured host candidates were f16->f32 residual cast (39 ms,
+source not yet localised), E_* layout reshapes (~55 ms), SwiGLU pack (76),
+quantize (57), dequantize (39), copies (~50), and projection (255, near peak).
+The ~462 ms NPU profile did not establish available headroom: the tested K-split
+was slower, and the SDK-path extension did not produce a valid faster run.

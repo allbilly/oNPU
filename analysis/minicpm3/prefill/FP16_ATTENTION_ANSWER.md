@@ -1,5 +1,9 @@
 # "Why not FP16 NPU attention — isn't RKLLM doing the same?" — and the one middle path nobody tried
 
+**Status (2026-11-14): the proposed route was implemented and timed, but is not quality-qualified.**
+`cohort-224828` measures 1304.3 vs 1395.7 ms; the FP16 flag remains default-OFF because output
+divergence is unexplained. See `FINAL_VALID_PAIRED_COHORT.md` and the current owner in `PUBLISH.md`.
+
 The user's premise is **correct**: the vendor runs MLA QK+PV as FP16 CNA matmuls on the NPU. Our
 `ONPU_ATTN_FP16_NPU` lever copies exactly that. The reason it is CUT is not that the vendor is wrong —
 it is that **we copied one stage of the vendor's pipeline into an otherwise INT8 pipeline**.

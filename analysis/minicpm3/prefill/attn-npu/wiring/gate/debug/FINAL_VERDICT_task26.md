@@ -41,15 +41,14 @@ NO-GO on quality parity; do not ship as parity and do not mint a reference from 
 `HANDOFF_task26.md`, verifier QUALIFICATION §10-11, parity captures `/tmp/minicpm/parity/`.
 Frozen tree untouched, 12/12; all experiments in throwaway copies.
 
-## Final quality record wording (verifier-approved, commit 50adac9)
-"MiniCPM3-4B FP16-attention prefill lever: **speed WIN** (TTFT 1333.2 ms in-session vs RKLLM
-1462.5 ms), **quality NO-GO**. The authorized FP16 path degenerates on the competitor-parity prompt
-(128-token continuation: 4 distinct tokens, max run 123, period-1 attractor) while RKLLM W8A8 produces
-coherent prose (36 distinct, max run 2) on the same prompt; teacher-forced same-prefix logits drift
-beyond the injected-noise envelope, device plans are certified correct, and an iid-noise control
-preserves 64/64 reference ids — so the lossiness is inherent systematic fp16 rounding accumulation,
-not a wiring/plan bug. The lever is closed; the shipped exact-FP32 attention is retained; no new
-reference or quality soak was minted."
+## Current quality record (updated 2026-11-13)
+
+The FP16-attention timing win is measured in `cohort-224828` (1304.3 ms vs RKLLM 1395.7 ms,
+1.0701×), but the build emits 4 distinct IDs/64 with a period-2 pattern. FP16-vs-exact prefill logits
+are top-1 identical at 128/128, and the attention pool plus 62/62 `cache_k` tensors are bit-identical.
+The divergence is post-prefill; its cause is **UNIDENTIFIED**. The earlier certification of inherent
+FP16-rounding accumulation is not supported by these later measurements. Keep the flag default-OFF
+and do not claim quality parity with RKLLM.
 
 Notes: RKLLM generator emitted 129 ids for new_tokens=128 (FINISH callback repeat); stats use the
 first 128 ids and the formal scorer truncates to the protocol window — verdict unchanged (fixed

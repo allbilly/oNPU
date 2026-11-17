@@ -1,5 +1,11 @@
 # Phase decomposition tables, measured fills, and bluff-free forecasts
 
+> **Historical snapshot (2026-11-11), not current policy or MiniCPM3 evidence.** Its old vendor
+> phase totals, forced-fill table rule, direct device-speed ratio, and comparator-mode diagnosis were
+> corrected by the Nov-14 trace review. Use `analysis/minicpm3/prefill/PREFILL_TABLE_CPU_NPU.md`
+> for trace boundaries, `FINAL_SPEED_VERDICT.md` for paired timing, and current project instructions
+> for operating rules. Keep this file only as dated forecasting-method history.
+
 This reference exists because a forecast can look rigorous while being worthless. The failure mode is
 **deriving a number from a roofline and presenting it as a path**: `floor / 0.85` is arithmetic, not an
 optimization, and no one has an instruction to delete that makes it real. The method below was forced
@@ -17,23 +23,20 @@ Keep host and device in *separate* tables with the competitor in each. Mixing th
 device win hide a host loss (and vice versa), which is exactly how a "we are 1.7× faster" claim gets
 made about a phase that does not decide the result.
 
-### HARD RULE: no empty cells — measure the rival at the resolution its evidence supports
+### HARD RULE: report only what the evidence resolves
 
-A blank or `UNKNOWN` cell in a comparison table is a defect. The user's instruction is explicit: **measure
-oNPU vs RKLLM and fill in every cell.** Two things make that possible without inventing anything:
+A blank or `UNKNOWN` cell is appropriate when the evidence cannot resolve a quantity. Do not invent a
+number or relabel an unallocated wall residual as a measured phase total. Two useful practices remain:
 
-1. **State the rival's measured phase total in every row it cannot be split into.** If the rival's
-   evidence does not carry per-kernel labels for the host phase, then the cell holds its *measured host
-   total* and the note column says **why** it cannot be finer. This is a measurement, not a gap.
+1. **Name the measured quantity and its boundary.** If the trace does not carry per-kernel labels,
+   report only the interval it actually measures; do not call a derived remainder a host-phase total.
 2. **Resolve the rival as far as its own trace genuinely goes — and name the resolution.** For RKLLM,
-   the ioctl trace carries only `dom / core_mask / task_number / hw_ns / t0_ns / t1_ns`. There is **no
-   kernel name in it**, so a per-kernel rival host breakdown is unobtainable; but per-`(dom,task_number)`
-   **device** classes *are* obtainable and sum exactly to the measured burst (here 183.3 + 146.5 + 14.9
-   + 34.3 = **379.0 ms**, matching the independently measured wall−host).
+    the ioctl trace carries only `dom / core_mask / task_number / hw_ns / t0_ns / t1_ns`. There is **no
+    kernel name in it**, so it does not support per-kernel host attribution. Submit classes describe
+    the trace but do not by themselves establish an operation-level timing allocation.
 
-So the discipline is: **fill every cell with either (a) a measurement at the row's resolution, (b) the
-rival's measured phase total, plus a note giving the reason it cannot be finer, or (c) a count/id that
-means "not per-call". Never a blank, and never an invented number to avoid one.**
+So the discipline is: **use a measurement at the row's resolution, `UNKNOWN` with the missing
+evidence named, or a count/id that means "not per-call". Never invent a number to avoid an unknown.**
 
 The `—` in a *count* column is legitimate (it means "this row is not counted in calls"), and must be
 distinguished from an empty *data* cell. Verify before publishing: count `| |` occurrences in the table
@@ -74,50 +77,42 @@ Rules for filling the table:
 
 ### Filling unknowns: measure, or mark the row unmeasured
 
-The user's rule is blunt: **fill in all the unknown and measure the inferred.** Concretely:
+Measure when the retained trace supports it; otherwise mark the quantity unknown and name what would
+be needed. Concretely:
 
-- If a competitor row is blank, the acceptable fills are (a) a measured trace derivation, (b) a
-  measured experiment, or (c) `UNKNOWN — would need X`. An estimate from the rival's published TOPS,
-  a roofline, or "should be about the same" is **not** an acceptable fill.
-- Deriving the competitor's CPU time from an ioctl trace must state the definition. Example that
-  worked: `gap = t0(i+1) − t1(i)` on the same `core_mask` stream gives the host interval between
-  consecutive submits — that is a *measured* acquisition, not an estimate, and it must be labelled
-  with its formula.
+- An estimate from the rival's published TOPS, a roofline, or "should be about the same" is not a
+  measured fill.
+- Deriving an inter-submit interval from an ioctl trace must state the formula. For example,
+  `gap = t0(i+1) − t1(i)` on the same `core_mask` stream measures the interval between consecutive
+  submits; it is not a complete host-phase total or a named CPU operation.
 - Verify the arithmetic independently of the tool that produced it. Comparable figures quoted from
   different cohorts (oNPU from today, rival from a recorded run last week) are **not a comparison**;
   the rival's own level drifted +16.5 ms between two cohorts on this board.
 
-### Table 2: device time, and the question "should we move more work to the NPU?"
+### Historical example: device measures are not automatically comparable
 
 | | oNPU | RKLLM | note |
 |---|---:|---:|---|
-| device total | 466.3 | 777.5 | oNPU 1.67× faster on its own device phase |
-| per-class submits | | | rival's classes sum to its wall once divided by the parallel core count |
+| device measure | 466.3 | 777.5 | profile-label sum vs per-core driver-busy estimate; different estimators |
+| per-class submits | `UNKNOWN` | count/ID | submit classes do not establish operation-level timing |
 
-Two conclusions this table repeatedly produces, both counter-intuitive:
+The old arithmetic did not establish a direct phase-speed ratio. Two cautions remain:
 
-- **A large device win does not imply an overall win.** Being 1.67× faster on the NPU phase coexists
-  with losing the request, because the host phase is the critical path.
-- **Idle device time is not transferable.** Measure the serialization: if `sum(labels) ≈ wall`, the
-  phases are serial and the device is idle for `wall − device`. Before proposing migration, check
+- **A profile-label sum and a per-core driver-busy estimate are different measurements.** Do not
+  divide them into a phase-speed ratio or infer an overall winner.
+- **A wall-minus-device remainder is not automatically transferable idle time.** Measure serialization
+  and scheduling boundaries before proposing migration. Before proposing overlap, check
   whether overlap is even possible: `CONFIG_ROCKCHIP_RKNPU_FENCE` unset means no fence to poll, and
   `RKNPU_JOB_NONBLOCK` sets `RKNPU_JOB_ASYNC` but the driver never fills `args->task_counter` in that
   branch and exposes no completion-query ioctl ⇒ **no asynchronous submission on this kernel**.
-- **Integer vs float decides whether migration can be exact.** INT8×INT8→INT32 accumulation is exact
-  and order-independent — that is *why* the existing NPU matmuls are bit-exact under any tiling, and
-  why porting the vendor's tiling recipe cannot change their result. Everything left on the CPU is
-  float accumulation with a fixed bit order; NPU FP16 CNA accumulates in a different order and
-  precision, so **float work cannot migrate and stay bit-exact**. Say this explicitly instead of
-  proposing the migration again.
+- **Qualify numerical claims with end-to-end evidence.** MiniCPM3's experimental FP16-attention path
+  remains default-OFF because its output defect is unexplained; do not generalize a kernel-level
+  numerical observation into a universal impossibility or approval.
 
 ### Using the rival's captured registers
 
-Answer the "should we use the dumped vendor registers?" question with the device table, not with
-enthusiasm. If oNPU already wins its own device phase, porting the rival's register recipe has **no
-upside there** — and if the op is INT32-accumulating, its tiling recipe cannot change the result at
-all. The registers' durable value is: (a) proving what the rival *trades* (e.g. device attention in
-exchange for host time), and (b) providing the implementation reference for any option the numerics
-rule out but the forecast needs. State that role explicitly.
+Use dumped registers to establish what the vendor's device program does. They do not by themselves
+prove a host-time trade, role-level timing, or speed advantage. State those evidence limits explicitly.
 
 ## The forecast: mechanism-backed or it counts zero
 
@@ -189,27 +184,21 @@ If the honest sum does not reach a win, **say so**. Do not add a withdrawn row b
 total close. The valuable output in that case is the statement "the bit-exact path is bounded at
 +Y ms behind" plus the one or two experiments that could change it, not another fractional path.
 
-## Before choosing a statistical rule, check whether the COMPARATOR is bimodal
+## Historical comparator snapshot: soak v6 (2026-11-12)
 
-A cohort can be formally INCONCLUSIVE for a reason that has nothing to do with the engine under test.
-On this board RKLLM's **prefill** phase has two modes: normal **1399.8 ms** (n=5, sd **3.2**) and slow
-**1559.5 ms** (n=2), while its **decode** is flat at 5.80-5.90 tok/s in *every* arm. The slow arms
-started **cooler** than the normal ones and the single-owner gate passed, so it is intrinsic rival
-behaviour, not environment.
+In soak v6, five of seven RKLLM arms were near 1398–1406 ms and two were near 1549–1571 ms. Decode
+was comparatively steady. This small sample establishes high spread in that window, not two
+universal modes or a root cause; the slower arms' start temperatures do not identify a mechanism.
 
-**Within one process the rival is stable**: 7 measured trials gave median 1467.6 with sd **4.0 ms**
-(0.28 % CV). A soak that runs **`RUNS=1` per arm in fresh processes** samples *between-process* variance,
-which is what makes a 3.5 % effect unresolvable while the engine under test is stable to 0.3 %.
+One separate seven-trial, single-process run had median 1467.6 ms and sd 4.0 ms. That observation
+does not characterize other windows or establish that across-process spread is an engine property.
 
-Mandatory before fixing a rule:
+Measurement guidance:
 
-1. **Run >= 5 measured trials in one process per arm** and use the arm's internal median. One trial per
-   fresh process measures process-start variance, not the engine.
-2. **Split the comparator by phase** before quoting a spread - one engine's decode can be rock-stable
-   while its prefill is bimodal, and a single TTFT sd hides exactly that.
-3. **Pre-declare which mode you compare against, and pick the stronger one.** Using the rival's bad mode
-   flatters your engine and will be caught. Here the honest claim is `1466.1 vs 1399.8 = +66.3 ms behind`,
-   not the +55.8 an all-arms median produced.
+1. Keep competitor and oNPU trials paired in the same window.
+2. Report prefill and decode separately.
+3. Apply the pre-registered rule to all qualifying trials; do not select a cluster post hoc or infer a
+   cause from a small sample.
 
 ## The stale-document rule
 

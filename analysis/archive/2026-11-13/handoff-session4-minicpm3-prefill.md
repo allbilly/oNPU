@@ -59,7 +59,7 @@ comparison. Do not present the others as w8a8-vs-w8a8 parity.
 
 ### What the MiniCPM3 numbers therefore mean
 
-`cohort-224828` (every gate passed) measured **prefill 1.0701× and decode 1.0400×** for *these two
+`cohort-224828` (clock-valid; partial thermal record) measured **prefill 1.0701× and decode 1.0400×** for *these two
 artifacts*. **That is a real measurement of the two things on this box — it is not a claim that oNPU's
 w8a8 beats RKLLM's w8a8**, because we never ran our own w8a8.
 
@@ -70,7 +70,7 @@ w8a8 beats RKLLM's w8a8**, because we never ran our own w8a8.
 phase; this was *not* an OOM). It needs **F16/F32 input**, so each audited conversion is:
 
 ```
-HF weights (7.6 GB pytorch_model.bin is present) → F16 GGUF → w8a8 .rkllm
+HF weights (`pytorch_model.bin`, 8.15 GB / 7.59 GiB) → F16 GGUF → w8a8 `.rkllm`
 ```
 
 - **LFM's QEMU build took 2 h 08 m** for a 450M model.
@@ -86,7 +86,7 @@ HF weights (7.6 GB pytorch_model.bin is present) → F16 GGUF → w8a8 .rkllm
 
 ### Prerequisites for the conversion are ALL verified present
 
-HF weights 7.6 GB ✅ · converter image `qwen3-rkllm-converter:1.3.1-local` (2.74 GB) ✅ · Docker working ✅
+HF weights 8.15 GB (7.59 GiB) ✅ · converter image `qwen3-rkllm-converter:1.3.1-local` (2.74 GB) ✅ · Docker working ✅
 · working recipe `run_lfm_convert.sh` (`--platform=linux/amd64 --entrypoint=/qemu` + python3.10) ✅
 · 14.5 GB RAM free + 7.8 GB zram ✅. **Docker supplies the QEMU emulation, so the absent host
 `qemu-x86_64` is irrelevant.**

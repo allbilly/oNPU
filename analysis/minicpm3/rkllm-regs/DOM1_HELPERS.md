@@ -1,9 +1,14 @@
-# What the 9,923 domain-1 helper tasks actually are (MiniCPM3 prefill)
+# Decoded domain-1 helper tasks — vendor NPU attention path (historical capture)
 
 Offline decode of the deterministic capture (`bo/gem5.bin` + `bo/gem6.bin` +
 `submits/run1.jsonl`) and the vendor timing stream. CPU-only. Prior art read:
 `analysis/npufuse-task8-20261110.md` (DPU-only 69-word task = data movement, DPU
 stage/register map, chained DPU→CNA proven on hardware).
+
+**Scope:** program identities and task geometry from this capture. The earlier host-time
+counterpart, offload-saving ceiling, and per-phase comparison are not supported by the trace
+boundaries. Current derived timing measures are in
+`../prefill/PREFILL_TABLE_CPU_NPU.md`.
 
 ## TL;DR
 
@@ -15,14 +20,14 @@ preceded by a 69-word **DPU-only staging/format-conversion** task in the same ch
   x (QK + PV) x 2 chunks; 80 per layer-chunk (matches the vendor timing cycles).
 * 12 byte-identical programs = **4 FP16 matmul geometries x 3 per-core scratch sets**;
   each is a 2-task chain `[DPU 69-word movement/convert] -> [CNA FP16 matmul 108-word]`.
-* Device time: 250.2 ms for the helpers (+18.6 ms for the 3-submit lm_head tail) =
-  269 ms of dom1 `hw_elapse`, inside the vendor's ~1.47 s prefill. Per chunk ~2.0 ms.
-* oNPU equivalent CPU work: the fused MLA attention, **553 ms** of the prefill host
-  budget. That is the host gap this stream explains.
-* **Exactness: NOT bit-exact.** The attention matmuls are FP16 CNA, oNPU's CPU MLA
-  attention is exact FP32. The DPU staging part is data movement/format conversion
-  (the class npu-fuse proved chainable/exact), but it exists only to feed the FP16
-  matmuls.
+* The old capture reported 250.2 ms of aggregate helper `hw_elapse` plus 18.6 ms for the
+  3-submit lm_head tail. This is the sum over submitted tasks, not a wall-time phase or a
+  host/device reconciliation.
+* The decode establishes that the vendor uses FP16 CNA QK/PV programs. It does not measure
+  the corresponding oNPU CPU work or establish a host-time saving.
+* FP16 CNA and FP32 CPU attention use different arithmetic, but this capture alone does not
+  establish the cause of the later output divergence. The FP16 path remains default-OFF;
+  current output evidence says the divergence is post-prefill and its cause is unidentified.
 
 ## 1. Census of the dom1 submit stream
 
@@ -95,41 +100,17 @@ Interpretation (fits MiniCPM3 MLA: 40 heads, key_length 96, two 64-token chunks)
   q or P; the same 12 byte-identical programs are re-submitted per head, so per-head
   addressing/data is supplied by the surrounding pipeline (open detail, see §6).
 
-## 4. Where the 250 ms goes / mapping to oNPU CPU labels
+## 4. Timing and operation-allocation limits
 
-| vendor dom1 work | chains/layer | device ms (total) | oNPU CPU counterpart (prefill budget) | host ms |
-|---|---:|---:|---|---:|
-| QK fp16 (ctx 64 + 128) | 80 | ~125 | `CPU:rockchip_cpu_mla_qk` inside the fused attention | ~553 combined |
-| PV fp16 (ctx 64 + 128) | 80 | ~125 | `CPU:rockchip_cpu_mla_pv` inside the fused attention | (fused label 553) |
-| DPU staging | 160 (in-chain) | (inside the 250) | layout/copy/convert part of the same attention path (`E_*`, copies) | small |
-| (CPU softmax, vendor) | - | 0 on NPU | `rockchip_cpu_mla_softmax` part of the fused 553 | - |
-| lm_head tail (3 submits) | 1 | 18.6 | oNPU lm_head int8 on NPU | 0 |
+The decoded program sequence supports identifying the vendor's FP16 QK/PV attention path. It does
+not assign measured elapsed time to QK, PV, softmax, or host-side preparation. The reported
+`hw_elapse` sum is accumulated across parallel per-core submits; it is not a wall-time saving or a
+direct counterpart to an oNPU CPU profile label. See `../prefill/PREFILL_TABLE_CPU_NPU.md` for the
+separate vendor gap and busy estimators.
 
-oNPU prefill host budget (Lead's decomposition): fused CPU MLA attention **553 ms**,
-projection **255 ms**, other host **~430 ms** (rockchip_dequantize 38.9,
-rockchip_quantize 58.1, int8_swiglu_pack 76.4, cpu_rmsnorm 16, E_* ~55, copies ~51).
-The dom1 stream only addresses the **attention 553 ms**; it contains no
-projection-sized geometry (no k=2560 matmuls except the 3-submit lm_head tail), so the
-255 ms projection and the ~295 ms of dequant/quant/swiglu/rmsnorm/E_*/copy labels are
-NOT covered here - vendor also runs most of those on the CPU (its ~690 ms host share).
-
-## 5. Offload-ceiling table (dom1-class work only)
-
-| item | host saving ceiling (oNPU prefill) | NPU cost if offloaded | exactness verdict |
-|---|---:|---|---|
-| QK + PV attention matmuls | up to ~553 ms gross (the fused CPU MLA attention); realistically ~500-550 minus the CPU softmax/staging that would remain | ~+250 ms device time (~83 ms/core at the measured 2.0 ms/chunk; vendor NPU is at ~53% utilisation so there is headroom) | **NOT bit-exact**: FP16 CNA arithmetic vs oNPU's exact FP32 attention. Cannot be adopted under the "identical generated_ids" bar without empirical ID verification, and it changes the attention numeric basis. |
-| DPU staging / layout+format movement | small (part of the 553) | included above | data-movement class is bit-exact-compatible (npu-fuse proved DPU-only chains); but it is only staging for the FP16 matmuls, so it is not independently useful. |
-| lm_head int8 tail | 0 (oNPU already does int8 lm_head on NPU) | - | exact int8 |
-
-Fairness note: the vendor reaches its prefill time with **FP16 attention on the NPU**.
-The current "W8A8 vs W8A8" comparison therefore has oNPU computing attention in exact
-FP32 on the CPU while the vendor computes it in FP16 on the NPU. If the benchmark keeps
-the bit-exact bar for oNPU, this lever has a **host ceiling of ~0 ms** (numerics would
-change); the actionable host targets remain the CPU attention/softmax itself (553 ms)
-and the projection (255 ms), i.e. host-side optimisation, not NPU offload.
-If the team decides that matching the vendor's numerics is acceptable, the offload
-ceiling is ~550 ms of host time for ~+250 ms of NPU device time - by far the largest
-single lever left on prefill.
+The declared timing basis is oNPU Q8_0 GGUF versus RKLLM w8a8. Timing equivalence does not establish
+output quality. The experimental FP16-attention path remains default-OFF because its generated output
+defect is unexplained; no offload-saving ceiling is counted as a current projection.
 
 ## 6. Open details
 

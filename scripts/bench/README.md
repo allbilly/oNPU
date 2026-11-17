@@ -33,12 +33,34 @@ Verified-good state:
 oscillated 408 MHz–1.2 GHz, which would distort every memory-bound number (the `E_*`/`r_toks` rows and
 the quantize analysis are all bandwidth-derived).
 
-## Why the comparator is measured three times
+## Why the comparator must be same-window
 
-RKLLM produced a high regime (~1688–1699 ms) twice and a normal one (~1395–1401) four times. Root
-cause: contaminated cohorts (the slow ones actually ran **cooler**, so it is not thermal). Three
-independent passes in the same window, agreeing to sd ≤3.1 ms, is the control that makes the comparator
-trustworthy.
+Historical RKLLM prefill cohorts ranged from about **1401 ms** to **1688–1699 ms**. Cold, quiet-start
+trials also measured **1395–1396 ms**, but the retained records do not establish a single cause for
+the cross-window variation. Do not call the slower cohorts contaminated or treat the faster result
+as a universal mode. Keep each comparator measurement paired with the oNPU arms from its own window;
+never combine medians across windows. See `../../analysis/minicpm3/prefill/RKLLM_MODE_ROOTCAUSE.md`.
+
+## Validate a retained soak receipt
+
+Run the offline, read-only gate against the `soak.json` emitted by
+`scripts/run_soak_coldstart.py`:
+
+```bash
+python3 scripts/bench/validate_soak_report.py /path/to/soak.json
+```
+
+It checks the prompt file hash and all 128 IDs against the oNPU input, per-trial output counts and
+clocks, stable oNPU output IDs, source-hash records, sampler consistency, and the runner's
+temperature-pair acceptance list. NPU finishing clocks are retained in 800 MHz / 1 GHz buckets;
+only pairs with matching whole-trial clock distributions are listed as whole-distribution matched.
+Other buckets remain visible for within-bucket analysis.
+
+`PASS` means the saved evidence is structurally consistent; it is **not** a performance or quality
+qualification. The current RKLLM report stores decode counts but not emitted IDs, so cross-engine
+quality remains `NOT_ASSESSED`. Historical receipts whose sampler metadata conflicts with the
+selected RKLLM runner are rejected, not silently repaired. Hash fields establish recorded provenance
+only; this command does not re-hash historical source trees or authenticate which code was executed.
 
 ## Harness C files
 

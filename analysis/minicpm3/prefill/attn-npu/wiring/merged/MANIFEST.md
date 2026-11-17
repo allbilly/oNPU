@@ -1,16 +1,21 @@
-# Merged patch set - MLA FP16 NPU attention prefill (CLOSED / CUT - quality NO-GO, 2026-11-10)
+# Merged patch set - MLA FP16 NPU attention prefill (CLOSED / CUT - withheld, post-prefill divergence UNIDENTIFIED, 2026-11-10)
 
-**FINAL STATUS (2026-11-10 evening, supersedes "FINAL/FROZEN" below): CLOSED - CUT.** The patch set
-remains hash-locked and is retained as a documented provable-negative; it is NOT shipped and the
-flag stays default OFF. Speed is a real, reproducible win (TTFT 1289.2/1305.4/1319.7 ms median
-1305.4 vs in-session RKLLM 1440.1/1462.5/1579.1 ms median 1462.5; decode unchanged 6.02 tok/s),
-but competitor parity FAILS on quality: on `r1_wikitext` (128-token greedy continuation) this build
-gives 4 distinct tokens/128, max run 123, a period-1 attractor while local RKLLM W8A8 gives 36
-distinct, max run 2, coherent English prose; `r2_wikitext` reproduces it. Root cause is certified
-inherent systematic FP16-rounding accumulation (no wiring/plan bug). Shipped exact-FP32 attention
-is retained; no reference or quality soak was minted. Detail + evidence chain:
-`../gate/debug/FINAL_VERDICT_task26.md` (sha `9975c958...`), `../../verify/QUALIFICATION.md`
-SS10-SS12, `~/oNPU/benchmark.md` (MiniCPM3 prefill section) and `~/oNPU/progress.md` SS10.
+**CURRENT STATUS (2026-11-13): CLOSED / CUT; flag remains default-OFF.** The gated FP16 timing cohort
+`cohort-224828` measured 1304.3 ms vs pooled RKLLM 1395.7 ms (1.0701×) and 6.160 vs 5.923 tok/s
+(1.0400×). The build emits 4 distinct IDs/64 (period-2); FP16-vs-exact prefill logits are top-1
+identical at 128/128, and the attention pool plus all 62 `cache_k` tensors are bit-identical. The
+divergence is post-prefill and its cause is **UNIDENTIFIED**. The 2026-11-10 certification of
+"inherent systematic FP16-rounding accumulation" is not supported by the later evidence. Keep the
+exact-FP32 path as the shipped default. Current evidence: `THREE_WAY_LOGITS.md`,
+`POOL_REFUTED_DIVERGENCE_IS_POST_PREFILL.md`, `CACHE_IDENTICAL_CONTRADICTION.md`, and
+`~/oNPU/benchmark.md` (MiniCPM3 prefill section).
+
+The cohort JSON does not serialize `ONPU_ATTN_FP16_NPU`; runtime activation is supported by the
+measured signature of 1180 prefill submits on all measured trials. The frozen path adds four NPU
+matmuls for each of 62 MLA blocks (248 submits) to the 932-submit baseline, and the receipt's
+source hashes match the cleaned experimental tree. Treat this as runtime-path evidence, not as a
+logged environment-variable value. The local RKLLM receipt also has conflicting sampling metadata;
+the comparison supports timing only, not sampling or output parity.
 
 ---
 

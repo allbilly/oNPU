@@ -1,5 +1,9 @@
 # PROBE RESULT: both paths fire the hook, but with different call counts — the paradox is explained
 
+**Status (2026-11-14): the Round-16 “paradox is explained” attribution is superseded.** Later
+evidence places the output divergence after prefill, refutes a cache difference, and leaves the cause
+unidentified. The call-count observations remain specific to this probe.
+
 Round 16. Instrumented the FP16 hook to log `ENTER` / `FIRE` / `FALLBACK` per call, then ran **both
 instruments** with the probe on. This settles round 15's contradiction.
 

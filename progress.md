@@ -15,13 +15,15 @@
   **+3.89%**, ids bit-exact, gates PASS.
 - s11 re-verify of the full stack: oNPU **6.1244/6.1298** vs RKLLM
   5.8915/5.8545, paired median **1.0433 (+4.33%)**, sd 0.0053, 312
-  submits/token, all trials 1 GHz, gates PASS.
+  submissions per decode step, all trials 1 GHz, gates PASS. This is a
+  different cohort with a different rival from hb-v1; quote it with its own
+  rival, never as a ratio between hb-v1's two displayed medians.
 Decisive levers: head-blocked MLA decode kernels (`ONPU_MLA_HEAD_BLOCK=4`, qk
 8.09->7.46, pv 8.07->4.11 ms/token) plus the session-2/3 host stack.
 
 **MiniCPM3-4B prefill — current answer is build-dependent. The shipped EXACT-FP32
-build trails; the default-OFF fp16 build WINS 1.0701× (`cohort-224828`, every gate
-passed).** This block records the **exact-FP32** measurement only — it is not a
+build trails; the default-OFF fp16 build WINS 1.0701× on the clock (`cohort-224828`,
+clock-valid but with a partial thermal record).** This block records the **exact-FP32** measurement only — it is not a
 rebuttal of the win and it must never be quoted as "MiniCPM3 prefill lost".
 soak-v5 (2026-11-11, pre-registration committed `788719f` BEFORE any arm, n=7 ABBA
 pairs, 55 °C start gate, per-arm single-owner gate `owner=0 load=0.35–1.96`, ids 64/64
@@ -55,7 +57,8 @@ FP16 CNA attention QK+PV on the NPU (`ONPU_ATTN_FP16_NPU=1`, 12-file patch set,
 default OFF). It measured TTFT 1289.2/1305.4/1319.7 ms (median 1305.4) vs
 in-session RKLLM 1440.1/1462.5/1579.1 (median 1462.5) and left decode unchanged
 at 6.02 tok/s — a real prefill speed win. The decisive same-window cohort is
-`cohort-224828` (2026-11-12 22:48, every gate passed): prefill **1304.3 ms** (sd
+`cohort-224828` (2026-11-12 22:48, 0/15 throttled trials and DDR/NPU pinned; no per-arm
+launch temperature or prewarm rate retained): prefill **1304.3 ms** (sd
 1.5; trials 1307.6/1304.1/1304.2/1306.1/1304.3) vs RKLLM **1395.7 ms** pooled
 (`rk_before` 1397.748 + `rk_before2` 1392.293, merging to 5.4 ms) ⇒ **1.0701×
 faster**; decode in the same cohort **6.160 vs 5.923 tok/s ⇒ 1.0400×**. Both
@@ -100,84 +103,29 @@ are archived at `analysis/archive/2026-11-13/` as
 `handoff-session4-minicpm3-prefill.md` and `HANDOFF-session2-chatglm-decode.md`. Read §11
 before quoting any cross-scheme number.
 
-**Session-5 update (2026-11-10 evening): the prefill gap is fully measured and the
-premise is corrected; the user authorised the vendor-style FP16 NPU attention.**
-A direct measurement of the stock RKLLM runner (LD_PRELOAD `ioctl` shim reading the
-driver's `hw_elapse_time`; reference-only, oNPU never calls librknnrt) gives vendor
-prefill = **1468 ms wall = ~780 ms NPU busy/core (690 matmul + 90 attention) + ~690 ms
-host**, vs oNPU = **462 ms NPU + ~1222 ms host** (TTFT 1683.9). The vendor's NPU is
-*slower* than ours, so the gap is host-side. Two premises are refuted at the register
-level: the vendor has **no m=128 deep-K tile** (executed prefill is 2x64-row A16/C4
-M-chains 14+50; weights stream twice, exactly like oNPU) and the *SDK M128/A16-C4
-tiling port* is at best an ioctl-count lever (~-11 ms, measured: `ONPU_SDK_DEEPK`
-gave 1826/1699 ms vs baseline 1749/1695, a wash/regression). The real vendor advantage
-is that it runs MLA attention **QK+PV as FP16 CNA matmuls on the NPU** (dom1 helper
-stream: 160 chains/layer = 40 heads x (QK+PV) x 2 chunks, 250 ms device; softmax stays
-on the CPU), while oNPU runs exact FP32 attention on the CPU (553 ms). Evidence:
-`analysis/minicpm3/rkllm-regs/{vendor-timing/VERIFY.md,DOM1_HELPERS.md}`,
-`analysis/minicpm3/prefill/HOST_GAP_STRATEGY.md`.
-Bit-exact margins measured/landed: `ONPU_PREFILL_QUANT_REUSE=1` (-11 ms, 64/64 ids
-identical), `ONPU_MLA_VALUE_ROWMAJOR + ONPU_INT8_ROW_FOLD` (~-35 ms, byte-identical),
-residual fold parked on a symbolic-shape guard crash. The user then authorised the
-vendor-style FP16 NPU attention for prefill (generated_ids will change; quality parity
-vs the FP32 reference + a new recorded reference become the gate). GO cost model:
--491 ms central / -330 pessimistic; design and wiring plan in
-`analysis/minicpm3/prefill/attn-npu/REPORT.md`, implementation in progress.
-Negative results banked this session: m=128/128-row K-split and the SDK deep-K chain
-(wash/regression), FP16 NPU absorbed projections (ids diverge at token 3 -> rejected
-under the exact gate, reintroduced only as part of the authorised attention path).
+## 0.5 MiniCPM3 vendor trace and FP16-attention status (current disposition: 2026-11-14)
 
-**FP16 NPU attention landing (2026-11-10 evening, authorised basis).** The vendor-style
-prefill attention is implemented and measured on hardware (12-file patch set, flag
-`ONPU_ATTN_FP16_NPU=1`, default OFF; see
-`analysis/minicpm3/prefill/attn-npu/{REPORT.md,wiring/merged/MANIFEST.md}`):
-unabsorbed MLA form with two grouped FP16 expansion matmuls (k_nope/v from the latent
-cache), QK (40 groups, m=128, n=128, k=96) and PV (k=128, n=64) as version-9/10
-row-major FP16 grouped plans on the NPU, and the exact-order CPU softmax (pool-
-parallel, byte-identical to the serial path) in between; decode untouched.
-**SPEED measured, and that win now stands: cohort-224828 reads prefill 1.0701×
-(1304.3 vs 1395.7 ms) and decode 1.0400×. The 2026-11-10 quality read (`QUALITY_STATUS_20261110.md`)
-called the 64-token greedy sequence degenerate (repetition of 73440/1217 after token 2
-vs the FP32 reference's normal sequence) and attributed it to an implementation bug;
-that attribution is **SUPERSEDED** — the divergence is post-prefill with cause
-UNIDENTIFIED (top of this file). The build stays default-OFF: the number is measured
-and gated, not shipped.**
-Measured (clean paired sequence, 2-token prefill probe, same session, clocks pinned):
-oNPU baseline **1697.3 ms** TTFT, vendor RKLLM **1462.5/1440.1/1579.1 ms** (median
-1462.5), FP16-attention build **1319.7 ms** (earlier clean run 1289.2) -> **-377.6 ms
-vs our own baseline (-22.2%) and -142.8 ms vs in-session RKLLM (prefill 9.7% faster;
-+11.8% vs the recorded 1461.6 ms reference)**. Prefill submits 932 -> 1180 (=932+248
-attention) with native prefill replay; label sum 1738.1 -> 1282.8 ms; the pooled
-softmax pack 338.3 -> 87.3 ms; decode unchanged 6.02 tok/s (still the verified +3.9%).
-This is the prefill speed win on the AUTHORISED basis:
-FP16 QK/PV/expansion operands change generated_ids (first token [1544,59324] vs
-[59320,0]), so the exact-id gate is replaced by the pre-registered quality criterion
-v2 (`attn-npu/verify/QUALIFICATION.md` §3: BUG/NOISE-CONSISTENT/GREY bands on per-step
-logit deltas vs top-1/top-2 margins, two-capture determinism, held-out 128-token
-prompts). That v2 gate was then read as a failure and is now **SUPERSEDED**: see the
-top of this file (divergence is post-prefill, cause UNIDENTIFIED).
-The old bit-exact prefill levers remain available as margin: `ONPU_PREFILL_QUANT_REUSE`
-(-11 ms measured), `ONPU_MLA_VALUE_ROWMAJOR`+`ONPU_INT8_ROW_FOLD` (~-35 ms), and the
-bit-exact row-paired attention kernel in `analysis/minicpm3/prefill/attn3/` (-95 ms).
-Bug fixes required in the set: `mla_exp2v` needed the shipped `rockchip_exp2_vector`
-|x|>=125 guard (the unguarded fast path produced 84,684/655,360 NaN probabilities on
-real scores), and the replay needed the row-major weight-gate exemption for per-forward
-pack operands (ABI 9/10) or native prefill capture refuses to engage (2q evidence:
-2548 ms = eager fallback).
+The Nov-10 host/device decomposition and path-to-win forecast are not supported by the vendor trace
+boundaries. Current measurements from `analysis/minicpm3/rkllm-regs/vendor-timing/` are same-core
+inter-submit gaps **634.359 / 630.002 / 673.973 ms** (mean **646.111 ms**), per-core `hw_ns` busy
+means **780.806 / 778.065 / 773.579 ms** (mean **777.483 ms**), and mean JSONL span **1449.062 ms**.
+The **25.468 ms** residual is unallocated; neither estimator is a complete vendor host/device wall
+decomposition. The decoded programs establish the vendor's FP16 CNA attention path, not operation-level
+timing or a host-time saving. See `analysis/minicpm3/prefill/PREFILL_TABLE_CPU_NPU.md`.
 
-The gap is now **−2.2 ms/token in oNPU's favour** (195.3 vs 197.5 ms), from +11.74 ms
-against it at session start.
+The shipped exact-FP32 MiniCPM3 prefill remains behind by **+64.7…+183.7 ms** across five
+strict-clock cohorts. The experimental FP16-attention path measured **1304.3 vs 1395.7 ms** prefill
+and **6.160 vs 5.923 tok/s** decode in `cohort-224828`, but emitted **4 distinct IDs/64** with a
+period-2 cycle. Its output defect remains **UNIDENTIFIED**; the path is default-OFF and not approved
+as a quality-qualified or shipped-build win.
 
-Path: session start 4.7711 tok/s (soak-v3, gap 11.74 ms) → soak-v13 4.9611
-(−1.76%) → session-2 parity 4.96→5.05 (§0.3–0.4e) → **session-3 win 5.124
-(+1.72%)**. The winning lever is the **block-major weight placement**
-(`ONPU_BLOCK_DOMAIN_ORDER`, §0.4f): it removed ~107 of the 111 IOMMU-domain
-switches the blocking submit path was paying per token.
-
-Every step is bit-exact: `generated_ids` identical to the reference, 64 tokens,
-on every trial and every soak. This file is the honest scoreboard; the detailed
-reasoning and every closed route live in `CHATGLM_DECODE_ANALYSIS.md`.
-
+The old “systematic FP16-rounding accumulation” diagnosis is unsupported: prefill top-1 agrees
+128/128, the attention pool and all 62 `cache_k` tensors are bit-identical, and the divergence is
+post-prefill. Do not use the former `wall − busy = host` arithmetic, role-level NPU allocation, or
+summed roofline estimates as current evidence. Rejected: unlike trace estimators and isolated lever
+projections do not establish an operation-level speedup or a path to parity. Integrated exact-FP32
+candidate effects require a pre-registered same-window cohort. The current ChatGLM decode result is
+tracked in §0.4f rather than duplicated here.
 ---
 
 ## 0. Session 2 (2026-11-10) — corrected model and a proven 2 ms lever
@@ -826,9 +774,9 @@ rounding-point emulation predicts only 2.7e-4 relative per-block error. The
 2026-11-12 measurements **refute that**: fp16-vs-exact **prefill** logits differ by
 max │Δ│ 0.0064 / mean 0.0005 with top-1 128/128, and the attention pool plus all
 62 `cache_k` tensors are bit-identical, so the divergence is **post-prefill with
-cause UNIDENTIFIED**. Double-fp16 expansion operands (hi/lo) would remove the
-largest single rounding source at ~+54 ms NPU prefill but P/v FP16 stays
-irreducible in the CNA path — low ceiling, not pursued.
+cause UNIDENTIFIED**. A historical **projection, not a measurement**, estimated
+double-fp16 expansion operands (hi/lo) at ~+54 ms NPU prefill; it is not a current
+repair plan and P/v FP16 remains unqualified.
 
 **Outcome.** exact-FP32 attention is still the shipped default; the fp16 lever is
 default-OFF. The measured speed win is **withheld for an unexplained defect**, not
@@ -840,8 +788,8 @@ not sum them.
 Artifacts: `analysis/minicpm3/prefill/attn-npu/wiring/gate/debug/
 FINAL_VERDICT_task26.md` (`9975c958…`), `.../debug/OFFLINE_BLOCK0_ANALYSIS.md` §5,
 `.../debug-dump/artifacts/FINAL_STAGE_ANSWER.md` (`3402e770…`),
-`.../verify/QUALIFICATION.md` §10–§12 + `FIX_GATE_v2_1_AMENDMENT.md` §12, parity
-inputs/outputs in `/tmp/minicpm/parity/`.
+`.../verify/QUALIFICATION.md` §10–§12 + `FIX_GATE_v2_1_AMENDMENT.md` §12.
+Temporary parity traces are not the current source of truth; no durable `/tmp` artifact is cited.
 
 ### Bit-exact prefill follow-up (round 18): −115 ms, ids still bit-exact
 
@@ -969,12 +917,11 @@ validity test either.
 peak would be 8.45 GB/s and RKLLM's own measured 31.32 GB/s would be 371 % of the bus —
 impossible. Cross-check against physics (§11) rather than trusting the field.
 
-**Trap 3 — "cool to 55 °C" is not sufficient.** A cohort can start cool and still be
-contaminated by residual state from the previous arm (page cache, MEM/SLAB, IRQ affinity).
-The correct comparator control is a **longer quiet gap before the rival arm** (~5+ min of
-no benchmark) *and* two comparator passes to prove reproducibility; this is what
-`scripts/bench/sandwich_cohort.sh` does, with **both rival passes before the oNPU arm**
-(see §12.5).
+**Trap 3 — start temperature alone does not describe all run state.** Page-cache residency,
+MEM/SLAB, and IRQ affinity are possible residual-state factors, but they are not established as
+the cause of the historical soak-v6 prefill spread. Keep the comparator protocol's two same-window
+passes and quiet gap as controls, not as proof of a particular mechanism. The current
+`scripts/bench/sandwich_cohort.sh` runs **both rival passes before the oNPU arm** (see §12.5).
 
 **Trap 4 — pre-warm before a cold-start soak.** If the first arm starts below the target
 temperature while its paired arm starts at it, the `>2 °C` start-gap gate rejects the pair
@@ -1056,80 +1003,42 @@ Run these before believing any number:
 | resolution floor | paired-ratio sd 0.0027–0.0056 = **0.6–1.1 ms** of wall. Below that is **UNRESOLVED, not null** — stack small wins before soaking. |
 | profiling cost | per-label profiling adds ~1.5–2 ms to the wall; use unprofiled runs for timing, profiled runs for attribution. |
 
-## 14. Phase decomposition — the rival trace correction (a real retraction, not a footnote)
+## 14. Phase measurements — separate estimators (2026-11-14)
 
-Three phases must be tabulated per engine: **(1) CPU compute, (2) submission plumbing, (3)
-device.** Never two mixed columns.
+**Scope.** The oNPU figures below are profile-label sums from `analysis/minicpm3/prefill/arms/F32W2-ON1/profile.jsonl` (wall 1488.0 ms). Each RKLLM trace has 12,890 submit event rows; trial 2's summary counters disagree with its row count, as documented in `vendor-timing/VERIFY.md`. These ledgers have different measurement boundaries and do not establish a CPU or NPU phase winner.
 
-**The rival trace.** From the **full 12,890-submit** recording
-(`analysis/minicpm3/rkllm-regs/submits/run1.jsonl`, not a first burst): rival **host
-655.4 ms** and **device 777.5 ms** (Σhw/3, three concurrent `core_mask` streams), which
-matches the independently reported vendor 777.5. The earlier figures — rival host
-**301.7** / device **379.0** — came from a **half-burst error** (6,439 of 12,890 submits)
-and are **wrong**. Consequently:
+### TABLE 1 — CPU labels and measured mean per-core inter-submit gap sums
 
-| claim | was | corrected |
-|---|---|---|
-| rival host | 301.7 | **655.4** |
-| rival device | 379.0 | **777.5** |
-| "oNPU host is 3.29× the rival" | 3.29× | **1.46×** |
-| "oNPU device is 1.23× the rival" | 1.23× slower | oNPU is **1.68× FASTER** (462.58 vs 777.5) |
+| measurement | oNPU | RKLLM | basis / limit |
+|---|---:|---:|---|
+| CPU profile-label sum / mean per-core gap sum | **969.252 ms** | **646.111 ms** | different boundaries; gap is not a complete host total or named CPU work |
+| copies | **42.119 ms** | not separately measured | keep outside the CPU label sum |
 
-The rival's two host columns are **different categories of work**: its ~50.8 µs/submit is
-*submission plumbing* (the 34.6 µs per-ioctl cost plus IOMMU switches), while our ~1029.9
-µs/submit on 932 submits is *actual CPU compute* (attention 461 + projection 196). Row-matching
-them as "the same work in a different place" is a category error.
+For each RKLLM trial, `gap_i = t0(i+1) − t1(i)` is summed within each of the three `core_mask` streams (1/2/4); the reported value is the mean of those three sums. Trial means are **634.359 / 630.002 / 673.973 ms**. Summing all three streams gives about 1.89–2.02 s and is not a wall-time phase. Do not allocate gaps to individual operations.
 
-**The placement trade, stated arithmetically** (the honest form of "we lost"):
+### TABLE 2 — NPU labels and vendor driver-busy estimate
 
-```
-host  : rival 655.4  vs oNPU  959.89  →  oNPU  +304.5 more host
-device: rival 777.5  vs oNPU  462.58  →  rival +314.9 more device
-                                       ──────────────────────
-                          net ≈ −10.4 ms  →  the measured +68.1 deficit (exact build)
-```
+| measurement | oNPU | RKLLM | basis / limit |
+|---|---:|---:|---|
+| NPU profile-label sum / mean per-core `hw_ns` busy | **466.317 ms** | **777.483 ms** | different estimators; indicative, not role-by-role |
 
-We do **few large submits** and lots of CPU compute; the vendor does **many small device
-submits** and little CPU compute. That trade — who computes MLA attention — *is* the
-deficit, and it is why moving attention onto the NPU is the only route that clears it.
+RKLLM per-core busy means are **780.806 / 778.065 / 773.579 ms** in trials 1–3. The traces and decoded plan establish the vendor's NPU attention path, but not an operation-level attention-time allocation. The mean per-core gap sum plus mean per-core busy is **1423.595 ms**, versus mean JSONL span **1449.062 ms**; the **25.468 ms mean per-core residual** is unallocated. Do not label `wall − busy` as host CPU time.
 
-**The rival's "two modes" were a hot-box artefact.** RKLLM appeared in two regimes
-(~1401 vs ~1688–1699) with no clock or temperature discriminator, and the slow cohorts
-actually ran **cooler** (73.9–81.3 °C) than the fast one (81.3–84.1 °C) at identical
-clocks. The discriminator is **what ran immediately before** (residual state after an
-~9.4 GB oNPU arm). From a hard-cooled 45 °C quiet start, RKLLM reproduces **1395.3 /
-1396.2 ms with sd 1.5** — the fast regime is the valid comparator. **The two "oNPU wins
-~220 ms" cohorts (`base55b-054215` 1698.7, `base55c-050734` 1688.4) are RETRACTED as
-contaminated**, not a second engine mode; do not cite them.
+The oNPU labels reconcile to **1477.687 ms** (CPU + NPU + copies) versus its 1488.0 ms profile wall, leaving **10.313 ms**. Keep the residuals explicit; do not force either engine into a host/device wall decomposition.
 
-**Cores.** "Three of four big cores are idle during prefill" is **RETRACTED**: the 45 s
-`/proc/stat` sample covered the **49 s single-threaded `prepare`**, not prefill. Phase-gated
-utilisation by the workload's own markers is **cpu4 27.8 %, cpu5 88.7 %, cpu6 70.7 %,
-cpu7 80.5 %, cluster ≈67 %**, so "use the idle cores" is **CLOSED**.
+The current shipped-build timing verdict is in `analysis/minicpm3/prefill/FINAL_SPEED_VERDICT.md`: exact-FP32 prefill remains behind by **+64.7…+183.7 ms** across five strict-clock cohorts. The FP16-attention timing cohort is experimental and its output defect remains unidentified; it stays default-OFF.
 
-## 15. Retraction list — do not re-quote
+## 15. Retired phase claims
 
-| claim | status |
-|---|---|
-| rival host **301.7 ms**, device **379.0 ms** | **WRONG** — half-burst error; correct **655.4 / 777.5**. |
-| "oNPU host is **3.29×** the rival" | **WRONG** → **1.46×**. |
-| "oNPU device is 1.23× the rival" | **WRONG** → oNPU is **1.68× faster** (462.58 vs 777.5). |
-| `base55c` "transient" / "two RKLLM modes" / "thermal ladder" | **WRONG** — contaminated cohorts from residual prior-arm state; a hard 45 °C quiet control reproduces 1395–1396 ms. |
-| "three of four cores idle during prefill" | **RETRACTED** — the sample measured `prepare`, not prefill. |
-| softmax `/sum` scalar fdiv, 22–45 ms | **REFUTED** — clang already emits `fdiv v1/v2`; measured 1.3 ms/prefill (17× over-costed). |
-| `E_*`/`r_toks`, pack, quantize, projection, PV loop-order, roofline rows | **CLOSED / WITHDRAWN**, 0 ms each. |
-| "oNPU wins MiniCPM3 prefill by ~220 ms" | **RETRACTED** (hot-box rival, §14). |
-| "the FP16 lever is inherently degenerate fp16 rounding" | **SUPERSEDED** (top of this file): divergence is post-prefill, cause UNIDENTIFIED. |
-| exact-build prefill "≈ −13 %" and 1683.9/1685.1 ms | **SUPERSEDED** by the paired cohorts; never compare across cohorts (the rival median moves ±16.5 ms between them). |
-| "+0.52 % rms_all win" | **RETRACTED** — bad A/B anchor (`base` omitted `grouped_down`). |
-| soak-v11 "arm improved" | **RETRACTED** — sign error; 4.9111 → 4.9004 is a decrease. |
+- `wall − per-core driver-busy` is an unallocated wall residual, not a measured vendor CPU total.
+- Per-submit-class busy totals do not support allocating exact time to individual model operations.
+- Historical RKLLM cohort variability has no single established cause here; only paired same-window measurements are comparable.
+- The FP16-attention output divergence is post-prefill; its cause is **UNIDENTIFIED**, not a certified rounding limit.
 
-## 16. Next actions, ranked with honest tags
+## 16. Next actions and gates
 
-| # | action | value | tag |
-|---|---|---|---|
-| 1 | Explain the **post-prefill divergence** of `ONPU_ATTN_FP16_NPU=1` (logits differ max │Δ│ 0.0064 with pool + 62/62 `cache_k` bit-identical ⇒ the difference is introduced after prefill) | converts a gated win into a shippable one | OPEN |
-| 2 | Candidate repair already designed: **QK-only fp16 on the NPU in the unabsorbed form** (`QK_ONLY_IS_EXACT.md`, `QK_ONLY_DESIGN_CONSTRAINT.md`) — qk-only error is 9.8×10⁻⁸…1.03×10⁻⁷ with realistic fp32 inputs, but **only unabsorbed**; the absorbed form costs 2.9–3.5×10⁻⁴ | could pass the 64/64 gate | HYPOTHESIS (measured offline, not on hardware) |
-| 3 | Bit-exact prefill margin on the shipped build: row-paired attention −95, `E_*` layouts ~−55, f16→f32 cast fold ~−39, value-rowmajor+row-fold ~−35, quant reuse −11 | closes part of +64.7…+183.7 | MEASURED individually, **overlap never measured — do not sum** |
-| 4 | Zeroing deletion `ONPU_MLA_ATTN_ZERO_CAP` (tail-only zeroing of the 5.24 MB output) | −8.9…−9.5 ms, bit-exact | MEASURED + IMPLEMENTED |
-| 5 | packed transpose into the parallel phase | −2.3 ms (bounded 1.0–3.1) | HYPOTHESIS |
+The authoritative current ranking is `analysis/problems-20261113/PROBLEMS_AND_TODOS_FINAL.md` §F–G. Offline documentation and trace accounting were reconciled in the 2026-11-14 closeout audit. Remaining hardware work requires a manual root clock preflight, an exclusive hardware window, and (for quality capture) adequate disk headroom. Protected-document review, push scope, and archival or untracked-artifact actions require human review/authorization.
+
+Longer-term defaults and search remain **PLAN ONLY** (not implemented):
+[`docs/plan-fast-defaults-and-search-20261110.md`](docs/plan-fast-defaults-and-search-20261110.md).
+This ledger and `PUBLISH.md` own current status; `plan.md` is retained as dated historical context.

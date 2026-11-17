@@ -1,5 +1,9 @@
 # Why the FP16 build diverges at step 2 — and what that means for the repair
 
+**Status (2026-11-14): the Round-3 cause attribution is superseded.** Later evidence shows matching
+prefill top-1 logits and bit-identical cache tensors; divergence is post-prefill, but its cause
+remains unidentified. Do not treat this as the current explanation.
+
 Round 3 finding. This reframes the whole quality problem and it changes the plan.
 
 ## The observation

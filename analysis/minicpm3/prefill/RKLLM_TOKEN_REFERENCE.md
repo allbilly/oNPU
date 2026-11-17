@@ -1,5 +1,9 @@
 # RKLLM now emits tokens — and they do not match oNPU. Here is why, and what it takes.
 
+**Status (2026-11-14): historical custom token/logit exploration, not a rival benchmark receipt.**
+The current RKLLM benchmark JSONs do not contain generated IDs; do not cite this experiment as
+competitor-token parity or as the source of the timing rows.
+
 **User direction:** reference tokens to RKLLM, config as close to RKLLM as possible, and use its dumped
 CPU/NPU programs where they are better. This file executes the first half: obtaining the reference.
 

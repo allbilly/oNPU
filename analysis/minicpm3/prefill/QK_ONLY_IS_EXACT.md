@@ -1,5 +1,9 @@
 # The stage ablation that solves the quality problem: **QK-only fp16 is numerically FREE**
 
+**Status (2026-11-14): the numerical “free” conclusion in this historical Round-4 title is
+retracted.** `NUMERIC_ABLATION_RETRACTED.md` owns the corrected result; this file does not establish
+that QK-only FP16 is exact or solves the output-quality problem.
+
 Round 4. C1' (M=64 row chunking) was **wrong and is withdrawn before building it** — chunking rows
 changes which rows are processed together, not how many terms any output sums (the accumulation is over
 `c`, depth 96, either way). The vendor chunks because its A16/C4 output surface holds 64 rows, a **tiling**

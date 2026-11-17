@@ -1,9 +1,9 @@
-# Competitor-stability audit — does the soak-v6 bimodality undermine any delivered win?
+# Historical competitor-variability audit — soak v6 (2026-11-12)
 
-Written because soak v6 (2026-11-12) returned a formally INCONCLUSIVE phase verdict **only because the
-competitor flipped between two modes** inside one window. The obvious follow-up question is whether the
-wins this campaign has already delivered rest on the same unstable footing. Audited each pre-registered
-cohort's **trial-level** competitor spread, which is the sharpest available test.
+**Historical snapshot.** Soak v6 had a wide RKLLM prefill spread and an inconclusive phase verdict.
+This audit described the seven observations as two clusters, but that description does not establish
+a cause or a universal comparator mode. Use same-window paired measurements; see
+`RKLLM_MODE_ROOTCAUSE.md` for the current interpretation.
 
 ## Method
 
@@ -27,41 +27,41 @@ distribution supports even a small margin.
 **Conclusion: the ChatGLM decode win is real and needs no revision.** A +1.15% margin is small, but it is
 measured against a competitor whose own variation is 0.11 %, and it is positive in every pair.
 
-## Result 2 — MiniCPM3 prefill soak v6: **BIMODAL, and it is the reason the verdict is INCONCLUSIVE**
+## Result 2 — MiniCPM3 prefill soak v6: **high variability; cause not established**
 
 | engine | range (ms) | sd (ms) |
 |---|---:|---:|
 | oNPU | 1455.2 – 1509.3 | **18.1** |
 | **RKLLM** | 1398.5 – **1570.9** | **77.5** |
 
-RKLLM had five arms in a ~1398–1406 cluster and **two arms ~150 ms slower** (1548.6, 1570.9). The
-pre-registered rule could not fire because the CI spanned zero — a competitor artefact, not an oNPU
-improvement. On the five normal-mode pairs oNPU loses **+59.7 ms, sign 0/5**.
+RKLLM had five arms in a ~1398–1406 cluster and **two arms ~150 ms slower** (1548.6, 1570.9).
+The pre-registered rule could not fire because the CI spanned zero. This establishes high spread in
+that cohort, not a mechanism or a universally valid fast mode.
 
-## Why the two cohorts differ, and what it means for the apparatus
+## What the cohort spread does and does not establish
 
-| cohort | rival sd | verdict quality |
+| cohort | observed rival spread | what the record supports |
 |---|---:|---|
-| ChatGLM decode v18 | **0.0057 tok/s (0.11 %)** | **trustworthy** |
-| MiniCPM3 prefill v5 | 77.5 ms (5.5 %) on median, arms 1398–1570 | **the CI could never resolve a 50 ms effect** |
-| MiniCPM3 prefill v6 | 77.5 ms | same, and it fired INCONCLUSIVE |
+| ChatGLM decode v18 | **0.0057 tok/s sd (0.11 %)** | tight spread in this cohort |
+| MiniCPM3 prefill v6 | **77.5 ms sd**; five arms near 1398–1406 ms and two near 1549–1571 ms | the pre-registered interval spans zero; this cohort is inconclusive |
 
-**A 5.5 % competitor spread cannot resolve a 3.5 % effect.** That is the real limitation of the MiniCPM3
-prefill measurements: not that oNPU is slow, but that the comparator is too noisy in this window for
-any rule to decide. Two consequences, both now in the skill:
+The large observed spread limits the conclusion from this particular soak-v6 cohort; it does not
+establish a general resolution limit or replace the later build-qualified five-cohort verdict. Two
+measurement lessons remain:
 
 1. **Before choosing a statistical rule, measure the competitor's own trial spread in the same window.**
-   If `sd/rival_mean` is comparable to the effect size, the cohort cannot decide anything and the honest
-   output is "inconclusive — comparator unstable", not a WIN/LOSE verdict.
+   If spread is large relative to the effect being tested, apply the pre-registered decision rule and
+   report its result; do not infer a root cause from the spread alone.
 2. **Never let a lever test and a phase test share a statistic.** Soak v6's rule 4 required the *median
-   pair delta* to fall while that statistic also moves when the **rival** drifts (−26 ms between v5 and
+   pair delta* to fall while that statistic also moves when the **rival** drifts (−24.3 ms between v5 and
    v6). The lever was in fact **positive** (oNPU 1477.5 → 1466.1, −11.4 ms) and the rule could not see it.
 
 ## What this audit does NOT say
 
-It does **not** rescue the MiniCPM3 prefill deficit. The deficit is real: **+55.8 ms median** in v6 and
-**+59.7 ms sign 0/5** on the competitor's normal-mode pairs. The audit only separates "oNPU lost" from
-"the comparator could not resolve it", and establishes that the *delivered* wins (LFM2.5-VL both phases,
+It does **not** change the current MiniCPM3 prefill verdict. In soak v6, the median gap was **+55.8 ms**;
+the five-arm cluster was an exploratory subset, not a substitute for the full paired result. The
+current shipped-build verdict is **+64.7…+183.7 ms** across five strict-clock cohorts. The audit also
+records that the *delivered* wins (LFM2.5-VL both phases,
 ChatGLM3-6B both phases, MiniCPM3 decode) were measured against competitors that were stable in their
 own windows.
 

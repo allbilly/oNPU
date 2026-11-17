@@ -89,8 +89,10 @@ captured `bo/gem5.bin` + `bo/gem6.bin` give the exact expected bytes for the 4 g
 
 ### 1c. Why QK-only (row 4b) and not full FP16 attention (row 4a)
 
-- **4a (QK+PV FP16) is MEASURED at −157.1 ms and CUT for quality** — 4 distinct ids/128, max run 123,
-  period-1 attractor vs the rival's coherent 36 / max run 2. Do not rebuild it.
+- **4a (QK+PV FP16) is MEASURED at −157.1 ms and CUT/withheld for output** — 4 distinct ids/128,
+  max run 123, period-1 attractor vs the rival's coherent 36 / max run 2. The later 64-token cohort
+  reproduces 4 distinct ids with longest run 2; post-prefill divergence is **UNIDENTIFIED**. Do not
+  rebuild it until that cause is found.
 - **4b (QK on NPU in FP16, PV exact on CPU)** is the untested middle: QK's error enters the **softmax**, where
   `exp()` is **contractive/saturating**, so it is **damped**; PV feeds the next residual and its rounding
   **compounds across 62 layers** — that is the path 4a exercised. The codebase already separates them:

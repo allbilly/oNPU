@@ -4,7 +4,7 @@ Tree: `/home/orangepi/tg-exp-rfproj` = five qualified bit-exact levers + the mer
 `ONPU_MLA_NPU_PROJECTION_PREFILL=1` patch (ABI-9 row-major grouped FP16, decode stays on CPU).
 Same-tree control arm differs only by that one flag.
 
-| arm | TTFT (measured trial) | prefill submits / tasks | ids vs reference |
+| arm | TTFT (measured trial) | prefill submit-event counter / task count | ids vs reference |
 |---|---:|---|---|
 | RFCOMBINED-CTRL (five levers, no NPU projection) | **1565.1 ms** | 932 / 2802 | **64/64 identical** |
 | RFCOMBINED (+ NPU projection) | **1568.5 ms** | 1056 / 7762 | **differ**: `[59320,0,1345,13361,2406,1377,1358,59320,…]` vs ref `[59320,0,1345,28191,1377,1358,2017,…]` |

@@ -1,7 +1,8 @@
-# Reproducing the oNPU numbers — exact commands
+# Reproducing selected oNPU/RKLLM results — commands and evidence
 
-**Purpose:** anyone with this board can re-derive every published number. No step requires
-interpretation. Where a step needs root, it says so.
+**Purpose:** re-derive the named timing claims from their retained receipts and reproduce the
+authoritative cohorts. This guide does not regenerate every historical scoreboard row; stale and
+unqualified results are labelled. Where a step needs root, it says so.
 
 ---
 
@@ -11,13 +12,16 @@ interpretation. Where a step needs root, it says so.
 # /tmp is tmpfs on this host — never put work there
 findmnt -no FSTYPE,SIZE /tmp
 
-# disk: this box runs near-full; conversions need ~15 GB free
+# disk: MiniCPM3 conversion estimate is ~13.5 GB (4.5 GB output + 9 GB F16 intermediate);
+#       current 12 GB free leaves ~1.5 GB short before any safety margin (receipt linked below)
 df -h /
 
 # box must be free: single-owner rule for hardware runs
 ls ~/oNPU/.hw-lock        # must be absent
 free -g                   # ~15 GB total; a 4B soak holds ~9.6 GB RSS
 ```
+
+Disk snapshot receipt: `analysis/audit-20261114/df-h-20261114.txt` (2026-11-14).
 
 **Clocks — REQUIRED before any timing claim.** Needs root, run manually:
 
@@ -45,17 +49,35 @@ Two traps, both measured:
 
 ```bash
 cd ~/oNPU
-python3 scripts/run_soak_coldstart.py --recipe <chatglm3|minicpm3> --pairs 3 --trials 5 --tokens 64
+OUT="runs/repro-chatglm3-$(date +%Y%m%d-%H%M%S)"
+python3 scripts/run_soak_coldstart.py --recipe chatglm3 --pairs 3 --runs 5 --tokens 64 \
+  --target-c 55 --prewarm --out "$OUT" --dry-run
+# After reviewing the printed commands and confirming all manual hardware gates:
+python3 scripts/run_soak_coldstart.py --recipe chatglm3 --pairs 3 --runs 5 --tokens 64 \
+  --target-c 55 --prewarm --out "$OUT"
 ```
 
-The script sets the full shipped env (see `RECIPES` in that file — the ChatGLM3 and MiniCPM3
-`onpu_env` blocks are the recorded references). Protocol it enforces:
-- prewarm the checkpoint page cache, then cooldown to the target before **each** arm
-- both comparator passes run **before** the oNPU arm (15 GB RAM cannot hold 9.4 GB oNPU RSS +
-  4.51 GB `.rkllm`, so an `rk_after` would start cold and is deliberately omitted)
-- gate checker rejects: temperature gap >2 °C, any trial below 1 GHz, non-identical ids
+The runner sets the recipe environment from `RECIPES` and performs each pair in fixed order:
+**oNPU, then RKLLM**. It cools before each arm, checks NPU `min_freq` and CPU6 before launch,
+and excludes pairs whose arm-start temperatures differ by more than `--max-temp-gap` (default 2 °C).
+`--prewarm` heats the SoC to the target before pair 1; it does **not** prewarm the checkpoint page
+cache. Use the printed `--dry-run` commands as a preflight, not as a benchmark.
 
-Its output dir contains `p<n>-onpu/*.json`, `p<n>-rkllm/*.json`, `gate.json`, `soak.json`.
+The runner does not run both comparator passes before oNPU, does not perform an ABBA order, and
+does not itself reject every below-1-GHz measured trial or require cross-engine identical IDs.
+It stores the raw trial reports; independently inspect clock buckets, output counts/IDs where
+available, checkpoint/source hashes and quality before accepting a result. Its summary is primarily
+paired decode throughput; derive TTFT from retained raw reports only with matching boundaries.
+Fixed engine order leaves time/order confounding. Do not describe this as a bracketed sandwich.
+The memory-safe `sandwich_cohort.sh` is a different runner and must not be conflated with this soak.
+
+Use a fresh `--out` for every run. The existing default output contains evidence and is refused
+unless `--force` is passed; never use `--force` to reuse an evidence directory. `--dry-run` may
+be run before authorization/preflight; the actual benchmark may not.
+
+Each pair writes `p<n>-onpu/backend.json` and `backend.log`, plus
+`p<n>-rkllm/rkllm-<runner>.json` and `run.log`; the top-level summary is `soak.json`.
+This runner does not create `gate.json`.
 
 ---
 
@@ -73,6 +95,29 @@ for i,pr in enumerate(d['pairs'],1):
         round(o['median_decode_tps'],4), round(r['median_decode_tps'],4))
 PY
 
+# MiniCPM3-4B shipped exact-build decode-only win (soak-minicpm3-hb-v1)
+python3 - <<'PY'
+import json, statistics
+d=json.load(open('/home/orangepi/oNPU/analysis/session3/minicpm3-hb-soak/soak.json'))
+ref=json.load(open('/home/orangepi/oNPU/analysis/minicpm3/recorded_reference.json'))['reference_ids']
+ratios=[]; onpu=[]; rkllm=[]; ids_ok=True
+assert d['accepted_pairs']==[1,2,3]
+for p in d['pairs']:
+  o=p['onpu']['raw']; r=p['rkllm']['raw']
+  onpu.append(o['median_decode_tps']); rkllm.append(r['median_decode_tps'])
+  ratios.append(o['median_decode_tps']/r['median_decode_tps'])
+  ids_ok &= all(t['generated_ids']==ref for t in o['trials'] if not t['warmup'])
+  print(p['pair'], round(o['median_decode_tps'],4), round(r['median_decode_tps'],4), round(ratios[-1],4))
+assert len(ratios)==3 and all(r>1 for r in ratios)
+print('paired median ratio:', statistics.median(ratios))
+print('ratio of medians:', statistics.median(onpu)/statistics.median(rkllm))
+assert ids_ok
+print('all measured oNPU IDs match recorded reference:', ids_ok)
+measured=[t for p in d['pairs'] for t in p['onpu']['raw']['trials'] if not t['warmup']]
+assert len(measured)==9 and all(t['decode_submits']==19656 for t in measured)
+print('decode submits:', sorted({t['decode_submits'] for t in measured}), 'per 63-step loop (312/step)')
+PY
+
 # MiniCPM3-4B fp16-attention win (cohort-224828)
 python3 -c "
 import json
@@ -82,12 +127,31 @@ r2=json.load(open('/home/orangepi/oNPU/analysis/minicpm3/prefill/cohort-224828/r
 print('oNPU ttft', o['median_first_token_ms'], 'decode', o['median_decode_tps'])
 print('rival', r1['median_prefill_ms'], r2['median_prefill_ms'])
 print('ids distinct:', len(set(o['trials'][0]['generated_ids'])))
+print('measured prefill submits:', [t['prefill_submits'] for t in o['trials'] if not t['warmup']])
 "
 ```
 
 Expected: ChatGLM3 prefill **1123.5 vs 1352.1** (0.831 ⇒ ≈1.20×), decode **5.1212 vs 5.0630**
 (1.0115×); MiniCPM3 **1304.3 vs 1397.748 / 1392.293** (1.0701×), decode **6.160 vs 5.921/5.930**
-(1.0400×), ids **4 distinct/64**.
+(1.0400×), ids **4 distinct/64**, and **1180 prefill submits in each of the five measured trials**.
+The separate MiniCPM3 shipped-build decode cohort gives **6.0195 vs 5.8260 tok/s**, paired median
+ratio **1.0389 (+3.89%)**, ratio of medians **1.0332**, and exact 64-token agreement with the
+recorded oNPU reference on all measured trials. Each measured trial has 19,656 submits across 63
+decode steps (**312 submits/step**); the first generated token is produced by prefill.
+
+The MiniCPM3 cohort JSON does not serialize the `ONPU_ATTN_FP16_NPU` environment variable. The
+runtime-path attribution is supported by the submit signature: the frozen hook issues four NPU
+matmuls for each of 62 MLA blocks, adding 248 submits to the **932-submit profile counter** (932 +
+248 = 1180). In that baseline profile the captured/native NPU-label counters are 934; the two-call
+difference is unresolved, so this arithmetic reconciles submit counts only. The receipt's source
+hashes match the cleaned experimental tree. Its generic `npu_mla_prefill: false` field does not
+describe this separate `npu_mla_prefill_attn` hook. The variable itself was not logged, so reproduce
+future runs with both the exact environment and an explicit hook/label witness recorded.
+
+The MiniCPM3 RKLLM receipts disagree internally: their `protocol` text says top_p=0.95,
+temperature=0.8, repeat_penalty=1.1, ignore_eos=false, while their `sampling` objects say
+top_p=1.0, temperature=0.0, ignore_eos=true and omit repeat_penalty. The timing rows are retained,
+but this pack makes no sampling-parity or competitor-output-parity claim.
 
 ---
 
@@ -105,66 +169,74 @@ for n in ('soak5-prefill-paired-20261111-164702','soak6-prefill-paired-20261112-
 
 Expected: soak-v5 **1477.5 vs 1427.3**, soak6 **1466.1 vs 1403.0**.
 
+Soak-v5's own receipt also records the phase verdict: `median_delta_ms` **54.704**, `sign_test`
+**0/7**, exact binomial p=0.015625; soak6's records `median_delta_ms` **55.789**, `sign_test`
+**2/7**, p=0.453 (five normal-mode pairs, **0/5**, +59.7 ms). Do not convert the raw median
+difference into a paired-median claim; they are different statistics.
+
 ---
 
-## 4. Backend comparison — CPU and Mali
+## 4. Backend comparison — exploratory LFM timing, not quality-qualified
 
-**tinygrad CPU on a real GGUF** (no NPU, safe):
+An exact-ID LFM workload bundle exists at `analysis/backend-matched-20261113/`. It records three
+oNPU, tinygrad CPU, tinygrad Mali, and llama.cpp CPU trials using the 128-token prompt and 64-token
+output. The oNPU and tinygrad receipts record the same checkpoint SHA and clock samples; the llama
+exact-run text records token counts and output IDs but **does not** record per-trial clocks or the
+checkpoint hash. Tinygrad exact-run JSONs also omit the source revision. Timing boundaries differ:
+the tinygrad runner was invoked with `--no-warmup`, so its measured first call includes JIT work,
+while the oNPU receipt has three warmups before its measured trials.
 
-```bash
-cd ~/tinygrad
-DEV=CPU ROCKCHIP_TEST=0 .venv/bin/python -m tinygrad.llm.cli \
-  --model ~/vlm-bench/baseline-20261021/checkpoints/LFM2.5-VL-450M/LFM2.5-VL-450M-Q8_0.gguf \
-  --no_chat_template --benchmark 64
-```
+The saved bundle derives exploratory median ratios: oNPU vs llama.cpp CPU **4.263× prefill / 1.076×
+decode**; vs tinygrad CPU **1029× / 56.0×**; vs tinygrad Mali **357.6× / 17.1×**. These are
+**exploratory timing measurements, not qualified speed or quality claims**: output IDs match among
+llama.cpp CPU and tinygrad CPU/Mali, but oNPU diverges at index 9; tinygrad includes first-call JIT
+while oNPU is warmed; precision paths differ; and per-engine provenance is incomplete. The
+`workload_match` field in `matched.json` is hard-coded by `summarize.py`; it is not an independent
+qualification gate. Do not use these ratios as portfolio evidence.
 
-Expected: prefill ~7588 ms; decode settles at **1.29 tok/s / 773 ms / 0.50 GB/s**.
-(`--no_chat_template` is required — the bundled LFM template fails to parse in jinja2.)
+For any new comparison, retain the exact GGUF SHA-256, source/build revision, prompt and prompt hash,
+tokenized input length, cache state, output-token count, runtime flags, clock state, raw per-trial
+records, and quality result. Use the same protocol on both engines; matching only the model name or
+nominal token counts is not enough.
 
-**Mali OpenCL matmul roofline:**
+### llama.cpp CPU
 
-```bash
-cd ~/tinygrad && DEV=CL .venv/bin/python -c "
-from tinygrad import Tensor, Device
-import time
-for n in (512,1024,2048):
-  a=Tensor.rand(n,n,device='CL'); b=Tensor.rand(n,n,device='CL')
-  for _ in range(3): (a@b).realize()
-  Device['CL'].synchronize(); t=time.perf_counter()
-  for _ in range(5): (a@b).realize()
-  Device['CL'].synchronize()
-  print(n, 'GFLOP/s', round(2*n**3/((time.perf_counter()-t)/5)/1e9,1))
-"
-```
+A separate LFM llama-bench receipt exists at
+`~/vlm-bench/baseline-20261021/main-task-20261023/lfm450-llama-cpu-20261101-v1/results/`:
+build 626, commit `0893ec9`, pp128 **376.85 ±29.83 tok/s** and tg64 **63.49 ±0.79 tok/s**.
+The exact-ID trial logs and runner are in `analysis/backend-matched-20261113/`; they provide timing
+and 64 output IDs, but omit per-trial clock and checkpoint-hash evidence. The output diverges from
+oNPU at token 9. Qwen3.5 has no matching llama-bench receipt; no llama.cpp CPU result is currently
+quality/provenance-qualified against oNPU.
 
-Expected: **22.2 / 24.6 / 25.3 GF/s** (fp32, generic CL kernels; G610 MP4 @1 GHz ≈ 512 GF/s peak).
-CPU reference from the same harness: **3.6 GF/s @512, 1.1 GF/s @1024**.
+### tinygrad CPU and Mali OpenCL
 
-**llama.cpp CPU** — *not currently quotable on this box*. All four trees
-(`ggml-org`, `alexinthesky`, `oRKLLM`, `Mojo24x7`) segfault on every model with exit 139 and empty
-stderr, because `build/bin/libllama-cli-impl.so` (Oct 3) is older than `libggml-cpu.so` (Nov 13).
-Fix by rebuilding that target, or a clean `cmake -S . -B build2`:
+The prior tinygrad CPU/Mali *draft ratios* remain withdrawn. A newer exploratory exact-ID LFM bundle
+is on disk at `analysis/backend-matched-20261113/`; it includes per-trial CPU/Mali JSON receipts,
+matching checkpoint hashes and clocks, but not tinygrad source revisions. Its output differs from
+oNPU at token 9; retain it as timing-only evidence, not a quality claim. Older descriptive baselines
+remain separate:
 
-```bash
-cd ~/rkllama/ggml-org_llama.cpp
-cmake --build build --target llama-cli --parallel 3      # then re-test
-# or clean:
-# cmake -S . -B build2 -DLLAMA_BUILD_TOOLS=ON -DCMake_BUILD_TYPE=Release && cmake --build build2 --target llama-cli --parallel 3
-```
+| run | value | file |
+|---|---|---|
+| tinygrad Mali OpenCL, LFM2.5-VL 450M | **7.18 tok/s** decode / **14.43 s** TTFT | `~/oNPU/docs/benchmark-results.json` (`lfm25vl-450m-cl-baseline.json`, sha `cc636ff7…`) |
+| tinygrad Mali OpenCL, ChatGLM3-6B | **1.51 tok/s** / **300.8 s** TTFT | same file |
+| tinygrad Mali OpenCL, MiniCPM3-4B | **0.19 tok/s** / **388.8 s** TTFT | same file |
+| tinygrad CPU, LFM2.5-VL 450M (older epoch) | **59.88–61.55 tok/s** decode, **DDR 528 MHz** | `~/oNPU/docs/benchmark-lfm450-options-models-v1-*.json`, `...-narrow-cbuf-models-v1-*-candidate.json` |
 
-**llama.cpp + Mali OpenCL** — not built; no Vulkan on this box at all:
+The older runs in this table report `model_speed_qualified: false`; they are not the exact-ID bundle.
+Do not mix them with it or infer quality from timing. Operator-only Mali numbers are likewise
+excluded; even a valid operator result would not establish model throughput.
 
-```bash
-# hardware: clinfo -> ARM Platform / Mali-LODX r0p0, 4 CUs @1000MHz, cl_arm_integer_dot_product_int8
-# vulkan: NO loader (/usr/lib/aarch64-linux-gnu/libvulkan.so absent), NO headers, NO ICD, no panvk
-cd ~/rkllama/ggml-org_llama.cpp
-cmake -S . -B build-cl -DGGML_OPENCL=ON -DLLAMA_BUILD_TOOLS=ON -DCMAKE_BUILD_TYPE=Release
-cmake --build build-cl --target llama-bench --parallel 3
-```
+To qualify a ratio, rerun both engines on the same GGUF, prompt, clock state, cache state and output
+length, with per-trial receipts, and capture the Mali device/build metadata.
 
-Reality check before spending time on it: `ggml-opencl` is authored for **Adreno** and has **no
-Mali-specific path** (`grep -ri mali ggml/src/ggml-opencl/` → 0 hits). The vendor blob is
-`libmali-valhall-g610-g6p0-x11-wayland-gbm.so` (OpenCL only, no Vulkan ICD).
+### llama.cpp Mali OpenCL
+
+No Mali model timing exists. A runtime `--list-devices` receipt at
+`analysis/backend-matched-20261113/mali-list-devices.txt` records that the checked llama.cpp build
+rejects `Mali-LODX r0p0` and lists no devices. This is evidence about that binary, not every build or
+a model-performance limit.
 
 ---
 
@@ -172,8 +244,7 @@ Mali-specific path** (`grep -ri mali ggml/src/ggml-opencl/` → 0 hits). The ven
 
 | number | do not claim |
 |---|---|
-| 1.087–1.465× vs published | that it is a controlled local experiment — published numbers are Level 1, cross-machine |
-| 1.0701× MiniCPM3 prefill | that it is shippable — needs `ONPU_ATTN_FP16_NPU=1`, default-OFF, output diverges |
-| 52× vs tinygrad CPU | that it is a competitor claim — CPU is the baseline, not a rival |
-| Mali 25 GF/s | that the GPU is a viable engine — it is generic CL with no INT8 tiling |
-| any llama.cpp number | anything at all, until the segfault is fixed |
+| published-table oNPU ratios | that these are local paired experiments; they are cross-machine comparisons |
+| 1.0701× MiniCPM3 prefill | that it is shippable — it requires default-OFF `ONPU_ATTN_FP16_NPU=1` and output divergence is unexplained |
+| any exploratory CPU/Mali timing ratio | a quality/provenance-qualified speed claim; outputs diverge and some per-run source/clock/hash provenance is missing |
+| llama.cpp + Mali source/runtime evidence | a model-performance result; the `--list-devices` runtime receipt shows no Mali model timing |

@@ -1,7 +1,8 @@
 # Recon 2026-11-13 — R1 (can the rival record ids?) and R2 (disk reclaim inventory)
 
-Read-only. No benchmarks, no compiles, no sudo, no NPU runs. Every figure below was read off
-the filesystem this session; nothing is quoted from memory.
+The filesystem recon below was captured read-only on 2026-11-13; no benchmarks, compiles, sudo, or
+NPU runs were used. A later 2026-11-14 status refresh is recorded in R2.5: the 25 `.mypy_cache`
+directories from the original inventory have been removed, and `/` has 12 GB free.
 
 ---
 
@@ -151,7 +152,7 @@ identical to the audited one. The only real work is re-running the cohort so ids
 `df -B1 /` at time of writing: **795,783,168 bytes free (0.74 GB)** of 249,342,058,496 (232 GB) — it
 has got *worse* than the 2.3 GB in the task. 100 % used, 13.86 M free inodes.
 
-## R2.1 Top-level (`du -x -d1`, completed in one pass, nothing skipped for timeout)
+## R2.1 Top-level snapshot from 2026-11-13 (`du -x -d1`, one pass)
 
 | GB | path |
 |---:|---|
@@ -165,7 +166,7 @@ has got *worse* than the 2.3 GB in the task. 100 % used, 13.86 M free inodes.
 | 4.50 | `~/rk3588` |
 | 3.49 | `~/.local` |
 | 2.38 | `~/npu` |
-| 11.56 | `~/tg-*` (29 worktrees; 25 of them carry a 405 MB `.mypy_cache`, total **6.20 GB**) |
+| 11.56 | `~/tg-*` (29 worktrees; at capture, 25 carried a 405 MB `.mypy_cache`, total **6.20 GB**) |
 
 `~/vlm-bench` = `baseline-20261021` 95.53 GB + `rkllm-target-reproduction-20261106` 21.40 GB + long tail.
 
@@ -174,7 +175,7 @@ has got *worse* than the 2.3 GB in the task. 100 % used, 13.86 M free inodes.
 | GB | path | note |
 |---:|---|---|
 | 12.99 | `~/.cache/tinygrad/cache.db` | JIT compile cache; `freelist_count = 0` ⇒ **no vacuum win**; no open fd now |
-| 7.59 | `…/rkllm-target-reproduction-20261106/hf-minicpm3-openbmb-d6b14dda/pytorch_model.bin` | **A1 conversion input** |
+| 7.59 GiB (8.15 GB) | `…/rkllm-target-reproduction-20261106/hf-minicpm3-openbmb-d6b14dda/pytorch_model.bin` | retained HF source weights; conversion out of current scope |
 | 6.18 | `…/checkpoints/ChatGLM3-6B/chatglm3-6b.Q8_0.gguf` | oNPU ckpt (KEEP) |
 | 6.08 | `…/artifacts/chatglm3-6b-rk3588-w8a8-opt0.rkllm` | comparable rival (KEEP) |
 | 5.99 | `…/baseline-20261021/telechat2-hf-source/` (4 bins) | HF source; its F16 GGUF already exists |
@@ -207,7 +208,7 @@ Containers 110.6 kB; Volumes 5 / 459 B / 0 reclaimable; **Build cache 1.193 GB (
 `qwen3-rkllm-converter:1.2.3-local` 2 GB, `onnc/vp` 2.97 GB, kafka/strimzi/akhq/zookeeper ≈3.3 GB
 (all unrelated to this project).
 
-## R2.3 Exact-duplicate pairs found by sha256 (the safest reclaim)
+## R2.3 Exact-duplicate pairs found by SHA-256 at the 2026-11-13 scan (review before reclaim)
 
 | GB | pair | sha256 |
 |---:|---|---|
@@ -228,38 +229,42 @@ Containers 110.6 kB; Volumes 5 / 459 B / 0 reclaimable; **Build cache 1.193 GB (
 MiniCPM3-4B_RK3588_w8a8, LFM2.5-VL-450M-*}.rkllm`; all 17 oNPU checkpoints under
 `~/vlm-bench/baseline-20261021/checkpoints/*` plus the root-level ones; `~/.dsh/sessions`;
 `~/.local/share/opencode/*.db`; `qwen3-rkllm-converter:1.3.1-local`;
-and **`…/hf-minicpm3-openbmb-d6b14dda/` (7.59 GB)** — the A1 conversion input (see below).
+and **`…/hf-minicpm3-openbmb-d6b14dda/` (8.15 GB / 7.59 GiB)** — retained HF source weights; any
+conversion is outside the current scope.
 
-## R2.5 RECLAIM candidates
+## R2.5 Historical reclaim candidates — not a current action list
 
-| path | GB | why redundant | risk | command |
+The table reflects the 2026-11-13 scan, not a current cleanup plan. The `.mypy_cache` candidates are
+already reclaimed; the remaining items have not been re-inventoried or authorized. Commands are
+retained as historical audit detail only—do not run them without a fresh inventory and explicit
+approval.
+
+| path | GB at scan | why redundant | status / risk | historical command (not authorization) |
 |---|---:|---|---|---|
-| `~/.cache/tinygrad/cache.db` | 12.99 | pure JIT artifact cache; regenerable; freelist 0 so no vacuum | **safe** (cost = recompiles) | `rm -f ~/.cache/tinygrad/cache.db` |
-| `~/tg-*/.mypy_cache` (25 dirs) | 6.20 | type-check cache, 405 MB × 25 | **safe** | `rm -rf /home/orangepi/tg-*/.mypy_cache` |
+| `~/.cache/tinygrad/cache.db` | 12.99 | pure JIT artifact cache; regenerable; freelist 0 so no vacuum | not re-inventoried; benchmark-warm and deletion needs review | `rm -f ~/.cache/tinygrad/cache.db` |
+| `~/tg-*/.mypy_cache` (25 dirs) | 6.20 reclaimed | type-check cache, 405 MB × 25 at the original scan | **DONE 2026-11-14** — all 25 dirs removed; current recount is zero | already reclaimed; no action |
 | `…/baseline-20261021/telechat2-hf-source/` | 5.99 | HF source whose output `TeleChat2-3B-f16.gguf` (5.72 GB) already exists on disk | needs confirmation | `rm -rf …/telechat2-hf-source` |
 | docker images (kafka/strimzi/akhq/zookeeper/onnc-vp/conv-1.2.3) | 5.70 | `docker system df` reclaimable; unrelated stacks | needs confirmation | `docker image rm tchiotludo/akhq zookeeper:3.7.2 wurstmeister/kafka quay.io/strimzi/kafka:0.23.0 onnc/vp qwen3-rkllm-converter:1.2.3-local` |
 | 8 non-comparable `.rkllm` (2×FP16 Qwen3, qwen3 w8a8, 2 vendor text, synthetic) | 4.13 | FP16 pairs are not the benchmark format; qwen3 has no oNPU ckpt; vendor text has no row | needs confirmation | see R2.2 table |
 | `~/.codex/sessions/` | 11.75 | superseded agent rollouts; `thread_history_1.sqlite` 3.81 GB also here | needs confirmation (history) | `find ~/.codex/sessions -name '*.jsonl' -mtime +30 -delete` |
 | `rkllama/models/Qwen3.5-0.8B-Q8_0.orkpack` | 1.21 | orkpack repack of weights also present as `.gguf` | risky | n/a |
-| logits exact-duplicate pairs (R2.3) | 0.27 | identical sha256 | **safe** | `rm …/rkllm_logits_run2.json …/onpu_logits_fp16.json` |
+| logits exact-duplicate pairs (R2.3) | 0.27 | identical sha256 at scan | not re-inventoried; verify and review before any deletion | `rm …/rkllm_logits_run2.json …/onpu_logits_fp16.json` |
 | `~/.cache/huggingface` (Qwen3-0.6B blob) | 1.40 | HF cache copy, but **not** identical to `matched/fp16-hf` | needs confirmation | `rm -rf ~/.cache/huggingface/hub/models--Qwen--Qwen3-0.6B` |
 
-**Totals.** Safe tier = **19.46 GB** (cache.db 12.99 + mypy 6.20 + dupes 0.27), no confirmation
-needed, touches **no** KEEP item. Confirmation tier ≈ **27.58 GB** more (telechat2 5.99 + docker 5.70 +
-non-comparable rkllm 4.14 + codex sessions 11.75). Grand total ≈ **47 GB**.
+**Current status (2026-11-14):** the 25 `.mypy_cache` directories have been reclaimed; the receipt
+`analysis/audit-20261114/df-h-20261114.txt` records 12 GB free of 233 GB. Other candidates in this
+2026-11-13 inventory have not been re-inventoried or authorized for deletion, so this document makes
+no current safe-reclaim total or 15-GB conversion-space projection. Recheck the filesystem and review
+an exact allowlist before any further cleanup. The `cache.db` remains a regenerable but benchmark-warm
+JIT store; do not remove it during a run.
 
-**15 GB is reachable from the safe tier alone (19.46 GB).** Two caveats: (i) `cache.db` is the
-benchmark-warm JIT store — deleting it makes the next run recompile (minutes, not hours), and it must
-not be deleted *during* a run; (ii) after any reclaim, re-check `df` — the 0.74 GB now free can vanish
-between sessions.
+## R2.6 Large protected source artifact — do not touch
 
-## R2.6 The one large item I would NOT touch
-
-**`…/rkllm-target-reproduction-20261106/hf-minicpm3-openbmb-d6b14dda/pytorch_model.bin` — 7.59 GB.**
-It looks like a duplicate of the 4.03 GB Q8_0 GGUF and is the single biggest non-KEEP file, but it is
-the **F16/F32 source that `convert_gguf.py` requires** (`Not support GGMLQuantizationType: MOSTLY_Q8_0`
-rejects the GGUF route). Deleting it removes the only legal input to the A1 conversion this task exists
-to unblock.
+**`…/rkllm-target-reproduction-20261106/hf-minicpm3-openbmb-d6b14dda/pytorch_model.bin` — 8.15 GB (7.59 GiB).**
+The retained HF weights are a separate source artifact from the 4.03 GB Q8_0 GGUF. The measured
+converter path rejects Q8_0 and requires F16/F32 input, but that does not establish that this `.bin`
+can be used directly. Conversion is not in the current scope. Keep the source artifact; do not delete
+it without a fresh reviewed allowlist and explicit authorization.
 
 ---
 
@@ -270,5 +275,6 @@ to unblock.
   **cannot** substitute (59320 → 1544 only after `1.1^15`, and later steps need the ids to build the
   penalty window). GET_LOGITS is a **different mode** returning pre-sampler logits, which is why it
   says 59320.
-- **R2: YES** — 19.46 GB safely reclaimable without touching any KEEP item; ~47 GB with confirmation;
-  the 15 GB target is comfortably reachable.
+- **R2:** the 2026-11-13 inventory identified candidates; the only cleanup confirmed since then is
+  removal of the 25 `.mypy_cache` directories. Current free space is 12 GB (2026-11-14); remaining
+  candidates need a fresh inventory and explicit review before any deletion.
