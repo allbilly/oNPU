@@ -68,6 +68,24 @@ mkdir -p "$OUT"
 cp=${CKPT[$key]:-}; tk=${TOK[$key]:-}
 [ -f "$cp" ] || { echo "NO CHECKPOINT for $key"; exit 2; }
 [ -f "$tk" ] || { echo "NO TOKENS for $key"; exit 2; }
+TARGET_PROMPT_TOKENS=128
+REPORT="$OUT/report.json"
+[ ! -e "$REPORT" ] || { echo "REFUSING to overwrite existing report: $REPORT"; exit 2; }
+[ ! -e "$OUT/run.log" ] || { echo "REFUSING to overwrite existing log: $OUT/run.log"; exit 2; }
+[ -f "$TREE/extra/rockchip/benchmark_inference.py" ] || {
+  echo "NO benchmark runner in TREE=$TREE"
+  exit 2
+}
+input_tokens=$(python3 - "$tk" <<'PY'
+from pathlib import Path
+import sys
+print(len(Path(sys.argv[1]).read_text().split()))
+PY
+)
+[ "$input_tokens" -eq "$TARGET_PROMPT_TOKENS" ] || {
+  echo "INVALID prompt: $tk has $input_tokens tokens, expected exactly $TARGET_PROMPT_TOKENS"
+  exit 2
+}
 
 # validity gates that need no root: NPU + DDR pinned, performance governor
 gate(){ local bad=0
@@ -104,16 +122,21 @@ echo "    temp $(($(cat /sys/class/thermal/thermal_zone0/temp)/1000))C  mem $(fr
     --cpu-prefill-pool --fused-ffn --defer-weight-realization --file-backed-cpu-weights \
     --fused-swiglu-ffn --fused-swiglu-decode --trim-preparation-cache --cpu-q8-embedding \
     ${EXTRA[$key]:-} \
-    --report "$OUT/report.json" > "$OUT/run.log" 2>&1
+    --report "$REPORT" > "$OUT/run.log" 2>&1
 ) ; rc=$?
 echo "    exit=$rc  temp_now=$(($(cat /sys/class/thermal/thermal_zone0/temp)/1000))C"
-[ $rc -eq 0 ] && python3 - "$OUT/report.json" "$key" <<'PY'
+if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+"$PY" /home/orangepi/oNPU/scripts/bench/qualify_retime_report.py \
+  "$REPORT" "$tk" "$TREE/extra/rockchip/benchmark_inference.py" \
+  --target "$TARGET_PROMPT_TOKENS" --warmups 3 --runs 5 || exit 4
+python3 - "$REPORT" <<'PY'
 import json,sys,statistics
-d=json.load(open(sys.argv[1])); key=sys.argv[2]
-pre=[r['first_token_ms'] for r in d['runs'] if not r.get('warmup')]
-dec=[r['decode_tps']  for r in d['runs'] if not r.get('warmup')]
-ids=[r.get('generated_ids') for r in d['runs'] if not r.get('warmup')]
+d=json.load(open(sys.argv[1]))
+pre=[r['first_token_ms'] for r in d['trials'] if not r.get('warmup')]
+dec=[r['decode_tps'] for r in d['trials'] if not r.get('warmup')]
+ids=[r.get('generated_ids') for r in d['trials'] if not r.get('warmup')]
+print(f"    QUALIFIED prompt_tokens={len(d['input_ids'])} cache={d['qualification']['cache_state']}")
 print(f"    prefill {statistics.median(pre):.1f} ms   decode {statistics.median(dec):.3f} tok/s"
       f"   ids_len={len(ids[0]) if ids and ids[0] else 'n/a'} distinct={len(set(ids[0])) if ids and ids[0] else 'n/a'}"
-      f"   npu_end={d['runs'][-1].get('clocks_after',{}).get('/sys/class/devfreq/fdab0000.npu/cur_freq')}")
+      f"   npu_end={d['trials'][-1].get('clocks_after',{}).get('/sys/class/devfreq/fdab0000.npu/cur_freq')}")
 PY
