@@ -1,11 +1,11 @@
 # oNPU publish pack — the four verification tiers.
 # `make check` is the one to put in front of a reviewer: it fails if a published ratio
-# stops following from its committed artifact. No hardware, no models.
+# stops following from its bundled artifact or any required evidence is missing. No hardware.
 
 .PHONY: help check test bench tier0 clean
 
 help:
-	@echo "make check   tier 0 — re-derive every published ratio from committed artifacts (2 s, no deps)"
+	@echo "make check   tier 0 — re-derive bundled claims; missing evidence fails (2 s, no hardware)"
 	@echo "make test    tier 0+1 — also run tinygrad's CPU tests for the rockchip kernels (~1 min)"
 	@echo "make bench   tier 2 — live paired cohort; REQUIRES pinned clocks (sudo) and the checkpoints"
 	@echo "make tier0   alias for check"
