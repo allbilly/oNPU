@@ -26,6 +26,7 @@ SAFETY: refuses to run if a benchmark is active; single-owner via a lockfile.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import statistics
@@ -342,11 +343,13 @@ def main() -> int:
     say(f"=== soak cold-start: {args.pairs} pairs, {args.runs} trials each, "
         f"target {args.target_c}C ===")
 
+    soak_runner = Path(__file__).resolve()
     results = {"recipe": args.recipe, "target_c": args.target_c, "runs": args.runs,
                "tree": str(Path(args.tree).resolve()), "tokens": args.tokens, "extra_env": args.env,
                "checkpoint": str(recipe["checkpoint"]), "checkpoint_sha256": recipe["checkpoint_sha256"],
                "tokens_file": str(recipe["tokens"]), "rkllm_model": str(recipe["rkllm"]),
-               "rkllm_runner": recipe["rkllm_runner"], "pairs": []}
+               "rkllm_runner": recipe["rkllm_runner"], "soak_runner": str(soak_runner),
+               "soak_runner_sha256": hashlib.sha256(soak_runner.read_bytes()).hexdigest(), "pairs": []}
     if args.prewarm:
         if not prewarm(args.target_c):
             say("ABORT: could not prewarm to target")

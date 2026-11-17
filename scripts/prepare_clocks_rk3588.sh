@@ -27,10 +27,10 @@
 # own thermal signal). It costs about 0.5% of decode throughput, so group
 # trials by the clock they finished at and compare arms within one bucket.
 #
-# Needs root. Usage:
+# Apply needs root; --check and --status are read-only. Usage:
 #   sudo ./prepare_clocks_rk3588.sh          # pin all domains to max
-#   sudo ./prepare_clocks_rk3588.sh --check  # report only, change nothing
-#   sudo ./prepare_clocks_rk3588.sh --status # show current state
+#   ./prepare_clocks_rk3588.sh --check       # report only, change nothing
+#   ./prepare_clocks_rk3588.sh --status      # show current state
 set -uo pipefail
 
 NPU=/sys/class/devfreq/fdab0000.npu
@@ -43,6 +43,19 @@ MODE=${1:-apply}
 
 say() { printf '%s\n' "$*"; }
 freq_mhz() { awk -v f="${1:-0}" 'BEGIN{printf "%.0f", f/1000}'; }
+
+# Return the highest advertised OPP, independent of the driver's list order.
+# Fall back to the current devfreq ceiling on drivers without available_frequencies.
+devfreq_target_max() {
+  local dev=$1 max
+  max=$(awk 'BEGIN{max=0} {for(i=1;i<=NF;i++) if (($i+0)>max) max=$i} END{if(max>0) printf "%.0f\n", max}' \
+    "$dev/available_frequencies" 2>/dev/null)
+  if [ -n "$max" ]; then
+    printf '%s\n' "$max"
+  else
+    cat "$dev/max_freq" 2>/dev/null
+  fi
+}
 
 show() {
   say "  NPU : cur=$(cat $NPU/cur_freq 2>/dev/null)  max=$(cat $NPU/max_freq 2>/dev/null)"
@@ -57,23 +70,23 @@ if [ "$MODE" = "--status" ]; then
   say "=== current clocks ==="; show; exit 0
 fi
 
-if [ "$(id -u)" -ne 0 ]; then
-  say "ERROR: needs root. Run: sudo $0 $*"
-  say "=== current state (read-only) ==="; show
-  exit 1
-fi
-
 if [ "$MODE" = "--check" ]; then
   say "=== current clocks (check mode) ==="; show
   say ""
   say "=== what apply would set ==="
-  say "  NPU min=max=$(cat $NPU/max_freq 2>/dev/null)"
-  say "  DDR min=max=$(cat $DMC/max_freq 2>/dev/null)"
-  say "  GPU min=max=$(cat $GPU/max_freq 2>/dev/null)"
+  say "  NPU min=max=$(devfreq_target_max "$NPU")"
+  say "  DDR min=max=$(devfreq_target_max "$DMC")"
+  say "  GPU min=max=$(devfreq_target_max "$GPU")"
   for p in "${CPUS[@]}"; do
     say "  $p: performance (max=$(cat $CPUROOT/$p/cpuinfo_max_freq 2>/dev/null))"
   done
   exit 0
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+  say "ERROR: apply mode needs root. Run: sudo $0"
+  say "=== current state (read-only) ==="; show
+  exit 1
 fi
 
 # 1. Disable cpuidle state1 on every core: it parks cores and skews latency.
@@ -86,7 +99,8 @@ done
 #    prevents the thermal cap from lowering max_freq mid-run.
 pin_devfreq() {
   local dev=$1 label=$2 max
-  max=$(cat "$dev/max_freq" 2>/dev/null) || { say "  $label: no max_freq, skipped"; return; }
+  max=$(devfreq_target_max "$dev")
+  [ -n "${max:-}" ] || { say "  $label: no usable frequency ceiling, skipped"; return; }
   if [ -w "$dev/userspace/set_freq" ]; then
     # userspace+set_freq alone is NOT enough: the NPU driver still lowers
     # max_freq to 800MHz under thermal load, which silently changes cur_freq.
@@ -101,10 +115,7 @@ pin_devfreq() {
       say "  $label: userspace set, but min_freq NOT pinned (thermal cap still possible)"
     fi
   else
-    # ensure max is the true hardware max before pinning min to it
-    local hwmax
-    hwmax=$(awk '{print $NF}' "$dev/available_frequencies" 2>/dev/null)
-    [ -n "${hwmax:-}" ] && max=$hwmax
+    # pin min=max to the highest advertised OPP
     echo "$max" > "$dev/max_freq" 2>/dev/null
     echo "$max" > "$dev/min_freq" 2>/dev/null
     if [ "$(cat "$dev/min_freq" 2>/dev/null)" = "$max" ]; then
