@@ -154,8 +154,10 @@ def test_selection_by_model_name_uses_the_loaded_session(tmp_path):
 
 def test_benchmark_keeps_its_model_when_chat_selection_changes(tmp_path, monkeypatch):
     called = []
+    captured = []
     async def generate(self, body):
         called.append(body["model"])
+        captured.append(body)
         pool.selected = "npu"
         channel = asyncio.Queue()
         await channel.put({"event": "done", "metrics": {"model": body["model"]}})
@@ -178,6 +180,41 @@ def test_benchmark_keeps_its_model_when_chat_selection_changes(tmp_path, monkeyp
         assert jobs[0]["state"] == "complete", jobs
         assert called == ["gpu", "gpu"]
         assert [r["model"] for r in jobs[0]["results"]] == ["gpu", "gpu"]
+        assert all(b["cache_prompt"] is True for b in captured)
+        assert all(b["messages"][0]["content"].startswith("Trial ") for b in captured)
+
+
+def test_benchmark_can_use_stable_uncached_prompt(tmp_path, monkeypatch):
+    captured = []
+
+    async def generate(self, body):
+        captured.append(body)
+        channel = asyncio.Queue()
+        await channel.put({"event": "done", "metrics": {"prompt_tokens": 128, "cached_tokens": 0}})
+        return "request", channel, {"event": "started"}
+
+    monkeypatch.setattr(Runtime, "generate", generate)
+    with client(tmp_path) as c:
+        pool = c.app.state.runtime
+        session = Runtime(pool.store, pool.backend)
+        session.model, session.profile, session.state = {"id": "npu", "name": "npu"}, "ROCKCHIP", "ready"
+        session.info = {"context": 512}
+        pool.sessions["npu"] = session
+        pool.selected = "npu"
+
+        response = c.post("/api/benchmarks", json={"prompt": "stable fixture", "max_tokens": 2, "repeats": 2,
+                                                   "cache_prompt": False, "trial_prefix": False})
+        assert response.status_code == 202
+        for _ in range(30):
+            jobs = c.get("/api/benchmarks").json()["jobs"]
+            if jobs[0]["state"] != "running":
+                break
+        assert jobs[0]["state"] == "complete", jobs
+        assert jobs[0]["cache_prompt"] is False
+        assert jobs[0]["trial_prefix"] is False
+        assert len(captured) == 2
+        assert all(b["messages"] == [{"role": "user", "content": "stable fixture"}] for b in captured)
+        assert all(b["cache_prompt"] is False for b in captured)
 
 
 def test_stop_scopes_request_after_the_same_model_has_started_a_new_reply(tmp_path, monkeypatch):

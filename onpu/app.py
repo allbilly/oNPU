@@ -77,6 +77,8 @@ class BenchmarkBody(BaseModel):
     prompt: str = Field(default="Explain why Rockchip single board computers are useful for local AI.", min_length=1, max_length=100000)
     max_tokens: int = Field(default=32, ge=2, le=1024)
     repeats: int = Field(default=3, ge=1, le=10)
+    cache_prompt: bool = True
+    trial_prefix: bool = True
 
 
 def create_app(backend: Path | None = None, data: Path | None = None, api_key: str | None = None) -> FastAPI:
@@ -421,9 +423,9 @@ def create_app(backend: Path | None = None, data: Path | None = None, api_key: s
         key = None
         try:
             for index in range(body.repeats):
-                # Unique suffix prevents reused prefixes from masquerading as uncached prefill.
-                request = ChatBody(model=job["model_id"], messages=[{"role": "user", "content": f"Trial {uuid.uuid4().hex[:8]}: {body.prompt}"}],
-                                   temperature=0, max_tokens=body.max_tokens)
+                prompt = f"Trial {uuid.uuid4().hex[:8]}: {body.prompt}" if body.trial_prefix else body.prompt
+                request = ChatBody(model=job["model_id"], messages=[{"role": "user", "content": prompt}],
+                                   temperature=0, max_tokens=body.max_tokens, cache_prompt=body.cache_prompt)
                 key, channel, _ = await start_request(request)
                 while True:
                     event = await channel.get()
@@ -455,9 +457,11 @@ def create_app(backend: Path | None = None, data: Path | None = None, api_key: s
         if runtime.state != "ready" or any(not t.done() for t in bench_tasks.values()):
             raise EngineError("Load a model and wait for it to be ready before benchmarking")
         job = {"id": uuid.uuid4().hex[:16], "state": "running", "model": runtime.model["name"], "model_id": runtime.model["id"],
-               "profile": runtime.profile, "context": runtime.info.get("context"), "revision": identity.get("revision"),
-               "kernel": hardware.snapshot(data)["kernel"], "options": runtime.options, "created": time.time(),
-               "repeats": body.repeats, "completed": 0, "results": [], "error": None, "qualification": "Performance only · quality not evaluated"}
+                "profile": runtime.profile, "context": runtime.info.get("context"), "revision": identity.get("revision"),
+                "kernel": hardware.snapshot(data)["kernel"], "options": runtime.options, "created": time.time(),
+                "repeats": body.repeats, "completed": 0, "results": [], "error": None,
+                "cache_prompt": body.cache_prompt, "trial_prefix": body.trial_prefix,
+                "qualification": "Performance only · quality not evaluated"}
         store.put("benchmarks", job)
         bench_tasks[job["id"]] = asyncio.create_task(benchmark(job, body))
         return job
